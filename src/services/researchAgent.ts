@@ -250,23 +250,27 @@ export async function runResearchAgentCycle(params: {
 
   let res: Response | null = null;
   for (const endpoint of candidates) {
-    const attempt = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${accessToken}`,
-      },
-      body: JSON.stringify({
-        focusArea: params.focusArea,
-        customTopic: params.customTopic || '',
-      }),
-    });
-    const ct = attempt.headers.get('content-type') || '';
-    if (ct.includes('application/json')) {
+    try {
+      const attempt = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${accessToken}`,
+        },
+        body: JSON.stringify({
+          focusArea: params.focusArea,
+          customTopic: params.customTopic || '',
+        }),
+      });
+      const ct = attempt.headers.get('content-type') || '';
+      if (ct.includes('application/json')) {
+        res = attempt;
+        break;
+      }
       res = attempt;
-      break;
+    } catch {
+      // Network error; continue to next candidate
     }
-    res = attempt;
   }
 
   const contentType = res?.headers.get('content-type') || '';

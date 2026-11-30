@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import {
   AlertOctagon,
   AlertTriangle,
+  ArrowUpRight,
   BellRing,
   CheckCheck,
   CheckCircle2,
@@ -18,6 +19,7 @@ import { DeltaStationBoard } from '../monitor/DeltaStationBoard';
 import { DeltaPixelOffice } from '../monitor/DeltaPixelOffice';
 import { MONITOR_STATIONS } from '../../services/deltaMonitor';
 import type {
+  ActiveModule,
   CmmsDelta,
   DeltaSeverity,
   DeltaStatus,
@@ -38,7 +40,20 @@ interface DeltaAlertModalProps {
   onTriggerSync: () => void;
   onUpdateStatus: (id: string, status: DeltaStatus) => void;
   onAcknowledgeAll: (stationId?: string | null) => void;
+  onOpenModule?: (module: ActiveModule, subTab?: string) => void;
 }
+
+const STATION_MODULE_TARGET: Record<
+  string,
+  { module: ActiveModule; subTab?: string; label: string }
+> = {
+  'assets-fleet': { module: 'assets', label: 'Open Asset Registry' },
+  'preventive-maint': { module: 'maintenance', label: 'Open Preventive Maint.' },
+  'helpdesk-triage': { module: 'helpdesk', label: 'Open Helpdesk' },
+  'parts-disposal': { module: 'parts', label: 'Open Parts & Disposal' },
+  'wifi-portal': { module: 'comms', subTab: 'wifi', label: 'Open Wi-Fi Vouchers' },
+  'comms-handover': { module: 'team', label: 'Open Team & Notes' },
+};
 
 type ModalViewMode = 'alerts' | 'pixel' | 'cards';
 type FilterTab = 'unacknowledged' | 'all' | 'resolved';
@@ -105,6 +120,7 @@ export const DeltaAlertModal: React.FC<DeltaAlertModalProps> = ({
   onTriggerSync,
   onUpdateStatus,
   onAcknowledgeAll,
+  onOpenModule,
 }) => {
   const [viewMode, setViewMode] = useState<ModalViewMode>('alerts');
   const [filterTab, setFilterTab] = useState<FilterTab>('unacknowledged');
@@ -274,14 +290,29 @@ export const DeltaAlertModal: React.FC<DeltaAlertModalProps> = ({
                 ({activeStation.role})
               </span>
             </div>
-            <button
-              type="button"
-              onClick={() => onSelectStationId(null)}
-              className="inline-flex items-center gap-1 font-medium text-orange-700 dark:text-orange-300 hover:text-orange-900 dark:hover:text-orange-100 transition-colors"
-            >
-              <X className="w-3.5 h-3.5" />
-              <span>Show all stations</span>
-            </button>
+            <div className="flex items-center gap-3">
+              {onOpenModule && STATION_MODULE_TARGET[activeStation.id] && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = STATION_MODULE_TARGET[activeStation.id];
+                    onOpenModule(target.module, target.subTab);
+                  }}
+                  className="inline-flex items-center gap-1 font-semibold text-stone-800 dark:text-stone-100 hover:text-orange-700 dark:hover:text-orange-300 transition-colors"
+                >
+                  <span>{STATION_MODULE_TARGET[activeStation.id].label}</span>
+                  <ArrowUpRight className="w-3.5 h-3.5" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => onSelectStationId(null)}
+                className="inline-flex items-center gap-1 font-medium text-orange-700 dark:text-orange-300 hover:text-orange-900 dark:hover:text-orange-100 transition-colors"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>Show all stations</span>
+              </button>
+            </div>
           </div>
         )}
 

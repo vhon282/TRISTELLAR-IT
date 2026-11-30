@@ -59,8 +59,23 @@ interface PreventiveMaintenanceModuleProps {
   onResetMaintenance: (payload: MaintenanceResetPayload) => void;
 }
 
+function getLocalDateStr(date: Date = new Date()): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
 function quarterFromDate(dateStr: string): Quarter {
-  const month = Number(dateStr.split('-')[1] || 11);
+  const parts = dateStr.split('-');
+  const month = parts.length >= 2 ? Number(parts[1]) : NaN;
+  if (!Number.isFinite(month) || month < 1 || month > 12) {
+    const localMonth = new Date().getMonth() + 1;
+    if (localMonth <= 3) return 'Q1';
+    if (localMonth <= 6) return 'Q2';
+    if (localMonth <= 9) return 'Q3';
+    return 'Q4';
+  }
   if (month <= 3) return 'Q1';
   if (month <= 6) return 'Q2';
   if (month <= 9) return 'Q3';
@@ -118,29 +133,23 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
   const [statusFilter, setStatusFilter] = useState<'ALL' | MaintenanceStatus>('ALL');
   const [searchQuery, setSearchQuery] = useState(initialSearch);
 
-  const yearOptions = useMemo(() => {
-    const years = new Set<number>([2024, 2025, 2026, 2027, 2028, 2029, 2030, 2031, 2032]);
-    tasks.forEach((t) => {
-      years.add(getTaskYear(t));
-    });
-    return Array.from(years).sort((a, b) => b - a);
-  }, [tasks]);
-
-  // Calendar month cursor (defaults to current Nov 2026)
-  const [calendarYear, setCalendarYear] = useState(2026);
-  const [calendarMonth, setCalendarMonth] = useState(10); // 0-indexed (10 = November)
+  // Calendar month cursor (defaults to current local month)
+  const [calendarYear, setCalendarYear] = useState(() => new Date().getFullYear());
+  const [calendarMonth, setCalendarMonth] = useState(() => new Date().getMonth());
 
   const [loggingTask, setLoggingTask] = useState<MaintenanceTask | null>(null);
   const [printingTask, setPrintingTask] = useState<MaintenanceTask | null>(null);
   const [isNewOpen, setIsNewOpen] = useState(false);
   const [isCsvOpen, setIsCsvOpen] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [editingDateTaskId, setEditingDateTaskId] = useState<string | null>(null);
+  const [inlineDateValue, setInlineDateValue] = useState<string>('');
 
   // Annual Rollover & Reset modal state
   const [isResetOpen, setIsResetOpen] = useState(false);
   const [resetMode, setResetMode] = useState<MaintenanceResetMode>('rollover');
   const [resetSourceYear, setResetSourceYear] = useState<'ALL' | 'FROM_ASSETS' | number>('ALL');
-  const [resetTargetYear, setResetTargetYear] = useState<number>(2027);
+  const [resetTargetYear, setResetTargetYear] = useState<number>(() => new Date().getFullYear() + 1);
   const [resetKeepHistory, setResetKeepHistory] = useState<boolean>(true);
   const [resetAssetDates, setResetAssetDates] = useState<boolean>(false);
   const [resetConfirmed, setResetConfirmed] = useState<boolean>(false);
@@ -156,21 +165,23 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
   // New Work Order form state (with full TriStell INF-SUP-PRMC-2025 checklist)
   const [newForm, setNewForm] = useState<MaintenanceTask>(() => {
     const first = assets[0];
-    const today = new Date().toISOString().slice(0, 10);
+    const today = getLocalDateStr();
+    const q = quarterFromDate(today);
+    const yr = Number(today.slice(0, 4)) || new Date().getFullYear();
     return {
       id: '',
       assetId: first?.id ?? '',
       assetCode: first?.assetCode ?? '',
       equipmentName: first?.equipmentName ?? '',
       branchLocation: first?.branchLocation ?? 'Main',
-      seqNumber: buildNextSeqNumber(tasks, 'Q4', 2026),
+      seqNumber: buildNextSeqNumber(tasks, q, yr),
       formCode: 'INF-SUP-PRMC-2025 / SUP-PRMC-2022-00',
       description: first ? `${first.brand} ${first.model}`.trim() || first.equipmentName : '',
       incharge: first?.assignedTo ?? '',
       position: '',
       department: '',
-      quarter: 'Q4',
-      year: 2026,
+      quarter: q,
+      year: yr,
       technician: 'Mac',
       scheduledDate: today,
       actualDate: '',
@@ -182,10 +193,21 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
     };
   });
 
+  const yearOptions = useMemo(() => {
+    const years = new Set<number>([2024, 2025, 2026, 2027, 2028, 2029, 2030, 2031, 2032]);
+    tasks.forEach((t) => {
+      years.add(getTaskYear(t));
+    });
+    if (newForm.year > 1990) years.add(newForm.year);
+    if (loggingTask?.year && loggingTask.year > 1990) years.add(loggingTask.year);
+    return Array.from(years).sort((a, b) => b - a);
+  }, [tasks, newForm.year, loggingTask?.year]);
+
   const openNewWorkOrderModal = (presetDate?: string) => {
-    const dateVal = presetDate || new Date().toISOString().slice(0, 10);
+    const isValidPreset = Boolean(presetDate && /^\d{4}-\d{2}-\d{2}$/.test(presetDate));
+    const dateVal = isValidPreset && presetDate ? presetDate : getLocalDateStr();
     const q = quarterFromDate(dateVal);
-    const yr = Number(dateVal.split('-')[0]) || 2026;
+    const yr = Number(dateVal.split('-')[0]) || new Date().getFullYear();
     const first = assets[0];
     setNewForm({
       id: '',
@@ -348,7 +370,7 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
     const nextStatus: MaintenanceStatus = task.status === 'Done' ? 'Pending' : 'Done';
     const nextDate =
       nextStatus === 'Done'
-        ? task.actualDate || new Date().toISOString().slice(0, 10)
+        ? task.actualDate || getLocalDateStr()
         : '';
     const updated: MaintenanceTask = {
       ...task,
@@ -362,6 +384,27 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
     onSaveTask(updated, nextStatus === 'Done');
   };
 
+  const handleInlineAssignDate = (task: MaintenanceTask, nextDate: string) => {
+    const trimmed = nextDate.trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+      setEditingDateTaskId(null);
+      return;
+    }
+    const nextQ = quarterFromDate(trimmed);
+    const nextY = Number(trimmed.slice(0, 4)) || getTaskYear(task);
+    onSaveTask(
+      {
+        ...task,
+        scheduledDate: trimmed,
+        quarter: nextQ,
+        year: nextY,
+      },
+      false
+    );
+    setEditingDateTaskId(null);
+    setResetNotice(`Assigned PM schedule date ${trimmed} (${nextQ} ${nextY}) for ${task.assetCode}.`);
+  };
+
   const handleSaveLoggingModal = (e: React.FormEvent) => {
     e.preventDefault();
     if (!loggingTask) return;
@@ -369,33 +412,52 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
       ...loggingTask,
       actualDate:
         loggingTask.status === 'Done'
-          ? loggingTask.actualDate || new Date().toISOString().slice(0, 10)
+          ? loggingTask.actualDate || getLocalDateStr()
           : loggingTask.actualDate,
     };
     onSaveTask(finalized, true);
     setLoggingTask(null);
+    setResetNotice(
+      `Saved PM work order for ${finalized.assetCode} (${finalized.scheduledDate || 'Unscheduled'}).`
+    );
   };
 
   const handleCreateWorkOrder = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newForm.assetCode.trim() && !newForm.equipmentName.trim()) return;
+    const safeAssetCode = newForm.assetCode.trim() || 'UNASSIGNED';
+    const safeEquipmentName =
+      newForm.equipmentName.trim() ||
+      newForm.description?.trim() ||
+      safeAssetCode;
 
     const created: MaintenanceTask = {
       ...newForm,
       id: generateUid('pm'),
+      assetCode: safeAssetCode,
+      equipmentName: safeEquipmentName,
       actualDate:
         newForm.status === 'Done'
-          ? newForm.actualDate || new Date().toISOString().slice(0, 10)
+          ? newForm.actualDate || getLocalDateStr()
           : newForm.actualDate,
     };
     onSaveTask(created, newForm.status === 'Done');
+    if (created.scheduledDate && /^\d{4}-\d{2}-\d{2}$/.test(created.scheduledDate)) {
+      const [yy, mm] = created.scheduledDate.split('-').map(Number);
+      if (yy > 1990 && mm >= 1 && mm <= 12) {
+        setCalendarYear(yy);
+        setCalendarMonth(mm - 1);
+      }
+    }
     setIsNewOpen(false);
+    setResetNotice(
+      `Scheduled PM work order for ${created.assetCode} on ${created.scheduledDate || 'TBD'} (${created.quarter} ${created.year}).`
+    );
   };
 
   const handleExportQuarterlyReport = () => {
     const qLabel = quarterFilter === 'ALL' ? 'Annual-Q1-Q4' : quarterFilter;
     exportToCsv(
-      `quarterly-maintenance-report-${qLabel}-${new Date().toISOString().slice(0, 10)}.csv`,
+      `quarterly-maintenance-report-${qLabel}-${getLocalDateStr()}.csv`,
       [
         { key: 'seqNumber', label: 'SEQ #' },
         { key: 'quarter', label: 'Quarter' },
@@ -979,9 +1041,46 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
                           {task.technician}
                         </td>
                         <td className="px-4 py-3 whitespace-nowrap font-mono tabular-nums">
-                          <div className="text-stone-600 dark:text-stone-300">
-                            Sched: {task.scheduledDate || '—'}
-                          </div>
+                          {editingDateTaskId === task.id ? (
+                            <div className="flex items-center gap-1">
+                              <input
+                                type="date"
+                                value={inlineDateValue}
+                                onChange={(e) => setInlineDateValue(e.target.value)}
+                                aria-label={`Assign scheduled date for ${task.assetCode}`}
+                                className="px-1.5 py-0.5 text-[11px] font-mono rounded border border-orange-400 bg-white dark:bg-stone-950 text-stone-900 dark:text-stone-100"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => handleInlineAssignDate(task, inlineDateValue)}
+                                className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-orange-600 text-white hover:bg-orange-700"
+                              >
+                                Save
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditingDateTaskId(null)}
+                                className="px-1 py-0.5 text-[10px] rounded border border-stone-300 dark:border-stone-700 text-stone-500 hover:bg-stone-100 dark:hover:bg-stone-800"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="flex items-center gap-1.5 text-stone-600 dark:text-stone-300">
+                              <span>Sched: {task.scheduledDate || '—'}</span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingDateTaskId(task.id);
+                                  setInlineDateValue(task.scheduledDate || getLocalDateStr());
+                                }}
+                                title="Assign or change scheduled date"
+                                className="text-[10px] font-sans font-semibold px-1.5 py-0.5 rounded border border-stone-200 dark:border-stone-700 text-orange-700 dark:text-orange-300 hover:bg-orange-50 dark:hover:bg-orange-950/40 transition-colors"
+                              >
+                                {task.scheduledDate ? 'Edit' : 'Assign'}
+                              </button>
+                            </div>
+                          )}
                           <div className="text-[11px] text-stone-500 dark:text-stone-400 mt-0.5">
                             Actual: {task.actualDate || 'Pending'}
                           </div>
@@ -1145,14 +1244,16 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
           {/* Calendar Cells */}
           <div className="grid grid-cols-7">
             {calendarData.cells.map((cell) => {
-              const isToday = cell.dateStr === new Date().toISOString().slice(0, 10);
+              const isToday = cell.dateStr === getLocalDateStr();
               return (
                 <div
                   key={cell.dateStr}
-                  className={`min-h-[120px] p-2 border-r border-b border-stone-200 dark:border-stone-800 flex flex-col gap-1.5 transition-colors ${
+                  onClick={() => openNewWorkOrderModal(cell.dateStr)}
+                  title={`Click to assign PM work order on ${cell.dateStr}`}
+                  className={`min-h-[120px] p-2 border-r border-b border-stone-200 dark:border-stone-800 flex flex-col gap-1.5 transition-colors cursor-pointer ${
                     cell.inCurrentMonth
-                      ? 'bg-white dark:bg-stone-900'
-                      : 'bg-stone-50/70 dark:bg-stone-950/60 text-stone-400 dark:text-stone-600'
+                      ? 'bg-white dark:bg-stone-900 hover:bg-orange-50/40 dark:hover:bg-stone-800/50'
+                      : 'bg-stone-50/70 dark:bg-stone-950/60 text-stone-400 dark:text-stone-600 hover:bg-stone-100/70 dark:hover:bg-stone-900/60'
                   }`}
                 >
                   <div className="flex items-center justify-between">
@@ -1169,7 +1270,10 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
                     </span>
                     <button
                       type="button"
-                      onClick={() => openNewWorkOrderModal(cell.dateStr)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openNewWorkOrderModal(cell.dateStr);
+                      }}
                       title={`Assign maintenance on ${cell.dateStr}`}
                       className="text-[11px] font-medium text-stone-400 hover:text-orange-600 dark:hover:text-orange-400 px-1 rounded hover:bg-orange-50 dark:hover:bg-orange-950/40 transition-colors"
                     >
@@ -1186,12 +1290,13 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
                         <button
                           key={task.id}
                           type="button"
-                          onClick={() =>
+                          onClick={(e) => {
+                            e.stopPropagation();
                             setLoggingTask({
                               ...structuredClone(task),
                               checklistItems: ensureFullChecklist(task.checklistItems),
-                            })
-                          }
+                            });
+                          }}
                           className={`w-full text-left px-2 py-1 rounded border text-[11px] leading-tight transition-colors ${
                             task.status === 'Done'
                               ? 'bg-emerald-50 border-emerald-200 text-emerald-900 hover:bg-emerald-100 dark:bg-emerald-950/40 dark:border-emerald-800/70 dark:text-emerald-200'
@@ -1646,9 +1751,20 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
                 <input
                   type="date"
                   value={loggingTask.scheduledDate}
-                  onChange={(e) =>
-                    setLoggingTask({ ...loggingTask, scheduledDate: e.target.value })
-                  }
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    const isValid = /^\d{4}-\d{2}-\d{2}$/.test(val);
+                    setLoggingTask({
+                      ...loggingTask,
+                      scheduledDate: val,
+                      ...(isValid
+                        ? {
+                            quarter: quarterFromDate(val),
+                            year: Number(val.slice(0, 4)) || loggingTask.year,
+                          }
+                        : {}),
+                    });
+                  }}
                   className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-950 text-stone-900 dark:text-stone-100"
                 />
               </div>

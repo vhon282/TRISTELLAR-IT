@@ -562,16 +562,17 @@ export default function App() {
     setDeltaSyncError(null);
     try {
       const result = await triggerMonitorSync();
-      if (result.skippedGemini || result.deltasFound === 0) {
+      if (result.upserted > 0 || !result.skippedGemini) {
         setDeltaSyncNotice(
-          result.message || 'No new or updated CMMS records since last check.'
-        );
-      } else {
-        setDeltaSyncNotice(
-          `Detected ${result.deltasFound} change(s) and updated ${result.upserted} delta alert(s).`
+          result.message ||
+            `Detected ${result.deltasFound} change(s) and updated ${result.upserted} delta alert(s).`
         );
         const refreshed = await fetchRecentDeltas(100);
         setCmmsDeltas((prev) => mergeCmmsDeltaLists(prev, refreshed));
+      } else {
+        setDeltaSyncNotice(
+          result.message || 'No new or updated CMMS records since last check.'
+        );
       }
       const nextState = await fetchMonitorState();
       if (nextState) {
@@ -1182,6 +1183,8 @@ export default function App() {
       let nextAssets = prev.assets;
 
       if (updateParentAsset) {
+        const now = new Date();
+        const localToday = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
         nextAssets = prev.assets.map((asset) => {
           const matches =
             asset.id === task.assetId ||
@@ -1194,7 +1197,7 @@ export default function App() {
             operationalStatus: task.setAssetStatusTo,
             lastMaintenanceDate:
               task.status === 'Done'
-                ? task.actualDate || new Date().toISOString().slice(0, 10)
+                ? task.actualDate || localToday
                 : asset.lastMaintenanceDate,
           };
         });
@@ -2111,6 +2114,10 @@ export default function App() {
         onTriggerSync={handleTriggerDeltaSync}
         onUpdateStatus={handleUpdateDeltaStatus}
         onAcknowledgeAll={handleAcknowledgeAllDeltas}
+        onOpenModule={(mod, sub) => {
+          setDeltaModalOpen(false);
+          handleNavigate(mod, sub);
+        }}
       />
 
       <ImprovementResearchModal
