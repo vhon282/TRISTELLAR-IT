@@ -318,3 +318,100 @@ ALTER TABLE public.team_chat_messages DISABLE ROW LEVEL SECURITY;
 ALTER TABLE public.it_notes DISABLE ROW LEVEL SECURITY;
 ALTER TABLE public.cmms_users DISABLE ROW LEVEL SECURITY;
 ALTER TABLE public.cmms_settings DISABLE ROW LEVEL SECURITY;
+
+-- 18. DELTA MONITOR WATERMARK STATE
+CREATE TABLE IF NOT EXISTS public.monitor_state (
+  id TEXT PRIMARY KEY,
+  last_checked_at TIMESTAMPTZ NOT NULL DEFAULT (NOW() - INTERVAL '24 hours'),
+  last_sync_status TEXT NOT NULL DEFAULT 'idle',
+  last_delta_count INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+INSERT INTO public.monitor_state (id, last_checked_at, last_sync_status, last_delta_count)
+VALUES ('cmms_default', NOW() - INTERVAL '24 hours', 'idle', 0)
+ON CONFLICT (id) DO NOTHING;
+
+-- 19. DELTA MONITOR STRUCTURED ALERTS
+CREATE TABLE IF NOT EXISTS public.cmms_deltas (
+  id TEXT PRIMARY KEY,
+  source_key TEXT NOT NULL UNIQUE,
+  source_table TEXT NOT NULL,
+  source_id TEXT NOT NULL,
+  category TEXT NOT NULL DEFAULT 'Operations',
+  severity TEXT NOT NULL DEFAULT 'info' CHECK (severity IN ('critical', 'warning', 'info')),
+  title TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'unacknowledged' CHECK (
+    status IN ('unacknowledged', 'acknowledged', 'resolved')
+  ),
+  acknowledged_by TEXT,
+  acknowledged_at TIMESTAMPTZ,
+  payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+  detected_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_cmms_deltas_status_detected
+  ON public.cmms_deltas (status, detected_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_cmms_deltas_detected
+  ON public.cmms_deltas (detected_at DESC);
+
+ALTER TABLE public.monitor_state DISABLE ROW LEVEL SECURITY;
+ALTER TABLE public.cmms_deltas DISABLE ROW LEVEL SECURITY;
+
+DO $$
+BEGIN
+  ALTER PUBLICATION supabase_realtime ADD TABLE public.cmms_deltas;
+EXCEPTION
+  WHEN duplicate_object OR undefined_object THEN NULL;
+END $$;
+
+DO $$
+BEGIN
+  ALTER PUBLICATION supabase_realtime ADD TABLE public.monitor_state;
+EXCEPTION
+  WHEN duplicate_object OR undefined_object THEN NULL;
+END $$;
+
+-- 20. CONTINUOUS IMPROVEMENT AI RESEARCH PROPOSALS
+CREATE TABLE IF NOT EXISTS public.improvement_research (
+  id TEXT PRIMARY KEY,
+  focus_area TEXT NOT NULL DEFAULT 'All Areas',
+  category TEXT NOT NULL DEFAULT 'Operations',
+  priority TEXT NOT NULL DEFAULT 'medium' CHECK (priority IN ('high', 'medium', 'low')),
+  title TEXT NOT NULL,
+  problem_observed TEXT NOT NULL,
+  recommendation TEXT NOT NULL,
+  expected_impact TEXT NOT NULL DEFAULT '',
+  implementation_steps JSONB NOT NULL DEFAULT '[]'::jsonb,
+  sources JSONB NOT NULL DEFAULT '[]'::jsonb,
+  status TEXT NOT NULL DEFAULT 'new' CHECK (
+    status IN ('new', 'planned', 'implemented', 'dismissed')
+  ),
+  reviewed_by TEXT,
+  reviewed_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_improvement_research_status_created
+  ON public.improvement_research (status, created_at DESC);
+
+INSERT INTO public.monitor_state (id, last_checked_at, last_sync_status, last_delta_count)
+VALUES ('research_agent', NOW() - INTERVAL '24 hours', 'idle', 0)
+ON CONFLICT (id) DO NOTHING;
+
+ALTER TABLE public.improvement_research DISABLE ROW LEVEL SECURITY;
+
+DO $$
+BEGIN
+  ALTER PUBLICATION supabase_realtime ADD TABLE public.improvement_research;
+EXCEPTION
+  WHEN duplicate_object OR undefined_object THEN NULL;
+END $$;
+
+
+

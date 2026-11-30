@@ -1365,7 +1365,7 @@ export const HelpdeskTicketLogPanel: React.FC<HelpdeskTicketLogPanelProps> = ({
         isOpen={importOpen}
         onClose={() => setImportOpen(false)}
         title="Paste or Import IT Helpdesk Ticket Log"
-        subtitle="Paste rows copied directly from Excel / Google Sheets (TSV) or upload a TSV/CSV file"
+        subtitle="Paste Excel / Google Sheets rows (TSV), upload CSV/TSV, or paste/upload a WhatsApp IT Helpdesk chat export (.txt)"
         maxWidthClass="max-w-2xl"
       >
         <div className="space-y-4 text-xs">

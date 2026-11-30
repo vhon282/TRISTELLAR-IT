@@ -188,8 +188,133 @@ function isStatusText(val: string): boolean {
   );
 }
 
+function formatLongUsDateFromTimestamp(mm: number, dd: number, yy: number): string {
+  const fullYear = yy < 100 ? 2000 + yy : yy;
+  const d = new Date(fullYear, mm - 1, dd);
+  if (Number.isNaN(d.getTime())) return `${mm}/${dd}/${fullYear}`;
+  return d.toLocaleDateString('en-US', {
+    month: 'long',
+    day: 'numeric',
+    year: 'numeric',
+  });
+}
+
+function mapChatSenderToTechnician(sender: string): string {
+  const s = sender.trim().toLowerCase();
+  if (s === 'you' || s.includes('vhon')) return 'VHON';
+  if (s.includes('francis')) return 'FRANCIS';
+  if (s.includes('patrick')) return 'PATRICK';
+  if (s.includes('mac')) return 'MAC';
+  return '';
+}
+
+function parseWhatsAppHelpdeskChat(rawText: string): HelpdeskTicket[] {
+  const msgRegex = /^\[(\d{1,2})\/(\d{1,2})\/(\d{2,4}),\s*[^\]]+\]\s*([^:]+):\s*(.*)$/;
+  interface ChatMsg {
+    dateStr: string;
+    sender: string;
+    body: string;
+  }
+  const messages: ChatMsg[] = [];
+  for (const rawLine of rawText.split(/\r?\n/)) {
+    const m = rawLine.match(msgRegex);
+    if (m) {
+      messages.push({
+        dateStr: formatLongUsDateFromTimestamp(
+          Number(m[1]),
+          Number(m[2]),
+          Number(m[3])
+        ),
+        sender: m[4].trim(),
+        body: m[5].trim(),
+      });
+    } else if (messages.length > 0 && rawLine.trim()) {
+      messages[messages.length - 1].body += `\n${rawLine.trim()}`;
+    }
+  }
+
+  const parsed: HelpdeskTicket[] = [];
+  let pendingQueue: HelpdeskTicket[] = [];
+
+  for (let i = 0; i < messages.length; i += 1) {
+    const msg = messages[i];
+    const cleanBody = msg.body
+      .replace(/\[Forwarded\]/gi, '')
+      .replace(/<image omitted>/gi, '')
+      .trim();
+    if (
+      !cleanBody ||
+      cleanBody === 'Waiting for this message. This may take a while.' ||
+      cleanBody === '<message_history_notice message>'
+    ) {
+      continue;
+    }
+
+    const statusMatch = cleanBody.match(/Status\s*:\s*(.+)/i);
+    const remarksMatch = cleanBody.match(/Remarks\s*:\s*(.+)/i);
+    if (statusMatch) {
+      const tech = mapChatSenderToTechnician(msg.sender);
+      const solution = (remarksMatch?.[1] || '').trim();
+      const targetIdx = pendingQueue.findIndex((p) => p.date === msg.dateStr);
+      if (targetIdx >= 0) {
+        const ticket = pendingQueue.splice(targetIdx, 1)[0];
+        ticket.attendedBy = tech || ticket.attendedBy;
+        ticket.solution = solution || ticket.solution;
+        ticket.dateFinish = msg.dateStr;
+        ticket.status = 'DONE / RESOLVED';
+      }
+      continue;
+    }
+
+    const concernMatch = cleanBody.match(/CONCERN\s*:\s*([^\n]+)/i);
+    const deptMatch = cleanBody.match(/DEPARTMENT\s*:\s*([^\n]+)/i);
+    const locMatch = cleanBody.match(/LOCATION\s*:\s*([^\n]+)/i);
+
+    if (concernMatch) {
+      const description = concernMatch[1].trim();
+      const department = (deptMatch?.[1] || 'OPERATION').trim();
+      const branchLocation = normalizeBranchLocation(locMatch?.[1] || '');
+      const classification = /\b(mouse|battery|keyboard|monitor|printer not open|ups|avr)\b/i.test(
+        description
+      )
+        ? 'Hardware'
+        : 'Software';
+      const category = suggestHelpdeskCategory(description, classification, '');
+      const ticket: HelpdeskTicket = {
+        id: `wa-${parsed.length + 1}-${i}`,
+        ticketNo: parsed.length + 1,
+        date: msg.dateStr,
+        branchLocation: branchLocation || 'CONCHU WAREHOUSE',
+        department,
+        description,
+        notedBy: msg.sender,
+        dateStart: msg.dateStr,
+        dateFinish: msg.dateStr,
+        attendedBy: '',
+        detailsOfNarration: description,
+        solution: '',
+        classification,
+        category,
+        natureOfWork: /\b(change|update|backdat|setup|add)\b/i.test(description)
+          ? 'Update/Adjustment'
+          : /\b(kiosk|access|shortcut)\b/i.test(description)
+            ? 'Provide Assistance'
+            : 'Troubleshoot',
+        remarks: '',
+        status: 'PENDING',
+        cost: '',
+      };
+      parsed.push(ticket);
+      pendingQueue.push(ticket);
+    }
+  }
+
+  return parsed;
+}
+
 /**
- * Parses tab-separated (Excel/Sheets paste) or comma-separated IT Maintenance Helpdesk logs.
+ * Parses tab-separated (Excel/Sheets paste), comma-separated IT Maintenance Helpdesk logs,
+ * or WhatsApp IT Helpdesk chat exports.
  * Automatically skips title preamble rows until the column header row is found,
  * or parses raw headerless rows matching the 17-column schema.
  */
@@ -197,6 +322,13 @@ export function parseHelpdeskTicketLog(rawText: string): HelpdeskTicket[] {
   const clean = rawText.replace(/^\uFEFF/, '');
   const rawLines = clean.split(/\r?\n/).filter((l) => l.trim().length > 0);
   if (rawLines.length === 0) return [];
+
+  if (
+    rawLines.some((l) => /^\[\d{1,2}\/\d{1,2}\/\d{2,4},\s*[^\]]+\]/.test(l)) &&
+    /CONCERN\s*:/i.test(clean)
+  ) {
+    return parseWhatsAppHelpdeskChat(clean);
+  }
 
   // Detect delimiter (TSV preferred if tabs exist in the header/data)
   const sampleLines = rawLines.slice(0, Math.min(10, rawLines.length));

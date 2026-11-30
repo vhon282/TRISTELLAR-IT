@@ -14,14 +14,19 @@ import {
   Pencil,
   Trash2,
   RotateCcw,
+  BellRing,
+  Lightbulb,
 } from 'lucide-react';
 import {
   ActiveModule,
   CmmsDatabase,
+  CmmsDelta,
   GoogleSheetLink,
   GoogleSheetTargetModule,
+  MonitorState,
   Quarter,
 } from '../../types/cmms';
+import { DeltaStationBoard } from '../monitor/DeltaStationBoard';
 import {
   BRANCHES,
   CATEGORIES,
@@ -40,6 +45,16 @@ interface ExecutiveDashboardProps {
   onEditSheetLink: (link: GoogleSheetLink) => void;
   onDeleteSheetLink: (id: string) => void;
   onRestoreDefaultSheets: () => void;
+  unacknowledgedDeltaCount?: number;
+  onOpenDeltaAlerts?: () => void;
+  deltas?: CmmsDelta[];
+  monitorState?: MonitorState | null;
+  deltaSyncing?: boolean;
+  onTriggerDeltaSync?: () => void;
+  onOpenDeltaAlertsForStation?: (stationId: string | null) => void;
+  researching?: boolean;
+  newResearchCount?: number;
+  onOpenResearchModal?: () => void;
 }
 
 export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
@@ -50,6 +65,16 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
   onEditSheetLink,
   onDeleteSheetLink,
   onRestoreDefaultSheets,
+  unacknowledgedDeltaCount = 0,
+  onOpenDeltaAlerts,
+  deltas = [],
+  monitorState = null,
+  deltaSyncing = false,
+  onTriggerDeltaSync,
+  onOpenDeltaAlertsForStation,
+  researching = false,
+  newResearchCount = 0,
+  onOpenResearchModal,
 }) => {
   const [selectedQuarter, setSelectedQuarter] = useState<'ALL' | Quarter>('ALL');
   const [selectedYear, setSelectedYear] = useState<'ALL' | number>('ALL');
@@ -244,14 +269,58 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
             Fleet health, quarterly preventive maintenance, parts urgency, and Wi-Fi voucher capacity across all branches.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={handleExportSummary}
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200 hover:bg-stone-50 dark:hover:bg-stone-800 transition-colors whitespace-nowrap shrink-0"
-        >
-          <Download className="w-3.5 h-3.5" />
-          <span>Export Branch Summary CSV</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {onOpenResearchModal && (
+            <button
+              type="button"
+              onClick={onOpenResearchModal}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                researching
+                  ? 'border-sky-300 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/50 text-sky-800 dark:text-sky-200'
+                  : newResearchCount > 0
+                    ? 'border-violet-300 dark:border-violet-800 bg-violet-50 dark:bg-violet-950/50 text-violet-800 dark:text-violet-200 hover:bg-violet-100 dark:hover:bg-violet-950'
+                    : 'border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200 hover:bg-stone-50 dark:hover:bg-stone-800'
+              }`}
+            >
+              <Lightbulb className={`w-3.5 h-3.5 ${researching ? 'animate-pulse text-sky-500' : ''}`} />
+              <span>{researching ? 'AI Researching...' : 'AI Research Agent'}</span>
+              {newResearchCount > 0 && (
+                <span className="font-mono tabular-nums text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-violet-600 text-white">
+                  {newResearchCount > 99 ? '99+' : newResearchCount}
+                </span>
+              )}
+            </button>
+          )}
+
+          {onOpenDeltaAlerts && (
+            <button
+              type="button"
+              onClick={onOpenDeltaAlerts}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                unacknowledgedDeltaCount > 0
+                  ? 'border-orange-300 dark:border-orange-800 bg-orange-50 dark:bg-orange-950/50 text-orange-800 dark:text-orange-200 hover:bg-orange-100 dark:hover:bg-orange-950'
+                  : 'border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200 hover:bg-stone-50 dark:hover:bg-stone-800'
+              }`}
+            >
+              <BellRing className="w-3.5 h-3.5" />
+              <span>Delta Alerts</span>
+              {unacknowledgedDeltaCount > 0 && (
+                <span className="font-mono tabular-nums text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-orange-600 text-white">
+                  {unacknowledgedDeltaCount > 99 ? '99+' : unacknowledgedDeltaCount}
+                </span>
+              )}
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={handleExportSummary}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200 hover:bg-stone-50 dark:hover:bg-stone-800 transition-colors whitespace-nowrap shrink-0"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>Export Branch Summary CSV</span>
+          </button>
+        </div>
       </div>
 
       {/* KPI Summary Cards */}
@@ -358,6 +427,42 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
           </p>
         </button>
       </div>
+
+      {/* Visual Agent Status & Delta Station Board */}
+      <section className="bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 rounded-xl p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-3">
+          <div>
+            <h2 className="text-sm font-semibold text-stone-900 dark:text-stone-100">
+              Agent Status & Station Board
+            </h2>
+            <p className="text-xs text-stone-500 dark:text-stone-400 mt-0.5">
+              Live monitoring stations reading from cmms_deltas and monitor_state. Click any station to filter and triage alerts.
+            </p>
+          </div>
+        </div>
+
+        <DeltaStationBoard
+          deltas={deltas}
+          monitorState={monitorState}
+          syncing={deltaSyncing}
+          researching={researching}
+          newResearchCount={newResearchCount}
+          onTriggerSync={onTriggerDeltaSync}
+          onOpenResearch={onOpenResearchModal}
+          onOpenAllAlerts={
+            onOpenDeltaAlertsForStation
+              ? () => onOpenDeltaAlertsForStation(null)
+              : onOpenDeltaAlerts
+          }
+          onSelectStation={(stationId) => {
+            if (onOpenDeltaAlertsForStation) {
+              onOpenDeltaAlertsForStation(stationId);
+            } else if (onOpenDeltaAlerts) {
+              onOpenDeltaAlerts();
+            }
+          }}
+        />
+      </section>
 
       {/* Google Sheets Source Files Quick Links Card */}
       <section className="bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 rounded-xl p-5">

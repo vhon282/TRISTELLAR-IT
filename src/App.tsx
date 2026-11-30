@@ -17,6 +17,8 @@ import {
   MessageSquareText,
   LogOut,
   Headset,
+  BellRing,
+  Lightbulb,
 } from 'lucide-react';
 import {
   ActiveModule,
@@ -25,15 +27,20 @@ import {
   AssetBundle,
   CctvEntry,
   CmmsDatabase,
+  CmmsDelta,
+  DeltaStatus,
   DisposalKeepItem,
   GlobalSearchResult,
   GoogleSheetLink,
   GoogleSheetTargetModule,
+  ImprovementProposal,
   ItNote,
   MaintenanceResetPayload,
   MaintenanceTask,
+  MonitorState,
   OnlinePresenceUser,
   RadioEntry,
+  ResearchStatus,
   SparePartRequest,
   TeamChatMessage,
   WifiAuthorizedDevice,
@@ -71,7 +78,9 @@ import {
 import { TeamNotesModule } from './components/modules/TeamNotesModule';
 import { HelpdeskReportModule } from './components/modules/HelpdeskReportModule';
 import { BackupRestoreModal } from './components/modals/BackupRestoreModal';
+import { DeltaAlertModal } from './components/modals/DeltaAlertModal';
 import { GoogleSheetLinkModal } from './components/modals/GoogleSheetLinkModal';
+import { ImprovementResearchModal } from './components/modals/ImprovementResearchModal';
 import { ScannedBundlePage } from './components/bundles/ScannedBundlePage';
 import { VoucherRegistrationPage } from './components/vouchers/VoucherRegistrationPage';
 import { LoginScreen } from './components/auth/LoginScreen';
@@ -82,6 +91,17 @@ import {
   saveAuthSession,
 } from './services/auth';
 import {
+  MONITOR_STATIONS,
+  acknowledgeManyDeltas,
+  fetchMonitorState,
+  fetchRecentDeltas,
+  mergeCmmsDeltaLists,
+  subscribeCmmsDeltas,
+  subscribeMonitorState,
+  triggerMonitorSync,
+  updateDeltaStatus,
+} from './services/deltaMonitor';
+import {
   applyVoucherSubmissions,
   deleteRemoteVoucherSubmission,
   fetchRemoteVoucherSubmissions,
@@ -90,6 +110,17 @@ import {
   readLocalVoucherSubmissions,
   subscribeVoucherSubmissions,
 } from './services/voucherSubmissions';
+import {
+  RESEARCH_FOCUS_AREAS,
+  fetchImprovementProposals,
+  fetchResearchAgentState,
+  loadAutoResearchPreference,
+  mergeImprovementProposals,
+  runResearchAgentCycle,
+  saveAutoResearchPreference,
+  subscribeImprovementResearch,
+  updateProposalStatus,
+} from './services/researchAgent';
 
 interface NavItem {
   id: ActiveModule;
@@ -194,6 +225,40 @@ export default function App() {
   const activeModuleRef = useRef<ActiveModule>(activeModule);
   const operatorNameRef = useRef<string>(authUser?.displayName || '');
 
+  // Delta Monitor alerts state (Supabase Realtime INSERT & UPDATE on cmms_deltas + monitor_state)
+  const [cmmsDeltas, setCmmsDeltas] = useState<CmmsDelta[]>([]);
+  const [monitorState, setMonitorState] = useState<MonitorState | null>(null);
+  const [selectedDeltaStationId, setSelectedDeltaStationId] = useState<string | null>(null);
+  const [deltaModalOpen, setDeltaModalOpen] = useState(false);
+  const [deltaSyncing, setDeltaSyncing] = useState(false);
+  const [deltaSyncNotice, setDeltaSyncNotice] = useState<string | null>(null);
+  const [deltaSyncError, setDeltaSyncError] = useState<string | null>(null);
+  const [deltaUpdatingIds, setDeltaUpdatingIds] = useState<string[]>([]);
+  const seenPopupDeltaIdsRef = useRef<Set<string>>(new Set());
+
+  // Continuous AI Improvement Research Agent state
+  const [improvementProposals, setImprovementProposals] = useState<ImprovementProposal[]>([]);
+  const [researchState, setResearchState] = useState<MonitorState | null>(null);
+  const [researchModalOpen, setResearchModalOpen] = useState(false);
+  const [researching, setResearching] = useState(false);
+  const [researchNotice, setResearchNotice] = useState<string | null>(null);
+  const [researchError, setResearchError] = useState<string | null>(null);
+  const [researchUpdatingIds, setResearchUpdatingIds] = useState<string[]>([]);
+  const [autoResearchEnabled, setAutoResearchEnabled] = useState<boolean>(
+    () => loadAutoResearchPreference().enabled
+  );
+  const [autoIntervalMinutes, setAutoIntervalMinutes] = useState<number>(
+    () => loadAutoResearchPreference().intervalMinutes
+  );
+  const researchFocusIndexRef = useRef(0);
+  const researchBusyRef = useRef(false);
+  const researchAuthHaltedRef = useRef(false);
+  const researchStateRef = useRef<MonitorState | null>(null);
+
+  useEffect(() => {
+    researchStateRef.current = researchState;
+  }, [researchState]);
+
   useEffect(() => {
     operatorNameRef.current = authUser?.displayName || '';
   }, [authUser]);
@@ -208,7 +273,7 @@ export default function App() {
   const [reloadingHelpdeskLog, setReloadingHelpdeskLog] = useState(false);
   const [reloadingVouchers, setReloadingVouchers] = useState(false);
 
-  const HELPDESK_SEED_KEY = 'tristellar_helpdesk_tickets_seeded_v4';
+  const HELPDESK_SEED_KEY = 'tristellar_helpdesk_tickets_seeded_v5';
   const WIFI_VOUCHER_SEED_KEY = 'tristellar_wifi_vouchers_seeded_v2';
 
   const handleReloadInitialVouchers = async () => {
@@ -286,11 +351,11 @@ export default function App() {
         setDb(loaded);
         setIsLoaded(true);
 
-        let alreadySeededV4 = false;
+        let alreadySeededV5 = false;
         try {
-          alreadySeededV4 = window.localStorage.getItem(HELPDESK_SEED_KEY) === '1';
+          alreadySeededV5 = window.localStorage.getItem(HELPDESK_SEED_KEY) === '1';
         } catch {
-          alreadySeededV4 = false;
+          alreadySeededV5 = false;
         }
 
         let alreadySeededVouchersV1 = false;
@@ -302,7 +367,7 @@ export default function App() {
         }
 
         const existingCount = loaded.helpdeskTickets?.length ?? 0;
-        if (existingCount === 0 || (!alreadySeededV4 && existingCount <= 1415)) {
+        if (existingCount === 0 || (!alreadySeededV5 && existingCount <= 1440)) {
           try {
             const seededTickets = await fetchSeedHelpdeskTickets();
             if (!cancelled && seededTickets.length > 0) {
@@ -310,9 +375,17 @@ export default function App() {
                 (r) => r.year === 2026
               );
               setDb((prev) => {
+                const existingNos = new Set(prev.helpdeskTickets.map((t) => t.ticketNo));
+                const nextTickets =
+                  prev.helpdeskTickets.length <= 1415
+                    ? seededTickets
+                    : [
+                        ...prev.helpdeskTickets,
+                        ...seededTickets.filter((t) => !existingNos.has(t.ticketNo)),
+                      ];
                 const next: CmmsDatabase = {
                   ...prev,
-                  helpdeskTickets: seededTickets,
+                  helpdeskTickets: nextTickets,
                   helpdeskReports: seed2026Report
                     ? prev.helpdeskReports.map((r) =>
                         r.year === 2026 ? seed2026Report : r
@@ -411,6 +484,343 @@ export default function App() {
       });
     });
   }, [authUser, voucherFormRoute]);
+
+  // Load recent unacknowledged deltas & monitor_state on mount + subscribe to INSERT/UPDATE Realtime
+  useEffect(() => {
+    if (!authUser || voucherFormRoute) {
+      setCmmsDeltas([]);
+      setMonitorState(null);
+      setSelectedDeltaStationId(null);
+      seenPopupDeltaIdsRef.current.clear();
+      return;
+    }
+
+    let cancelled = false;
+
+    const markUnseenAndAutoOpen = (items: CmmsDelta[]) => {
+      let hasNewUnacknowledged = false;
+      for (const item of items) {
+        if (item.status === 'unacknowledged' && !seenPopupDeltaIdsRef.current.has(item.id)) {
+          seenPopupDeltaIdsRef.current.add(item.id);
+          hasNewUnacknowledged = true;
+        }
+      }
+      if (hasNewUnacknowledged) {
+        setDeltaModalOpen(true);
+      }
+    };
+
+    fetchRecentDeltas(100)
+      .then((initial) => {
+        if (cancelled) return;
+        setCmmsDeltas((prev) => mergeCmmsDeltaLists(prev, initial));
+        markUnseenAndAutoOpen(initial);
+      })
+      .catch(() => undefined);
+
+    fetchMonitorState()
+      .then((state) => {
+        if (!cancelled && state) {
+          setMonitorState(state);
+        }
+      })
+      .catch(() => undefined);
+
+    const unsubscribeDeltas = subscribeCmmsDeltas({
+      onInsert: (delta) => {
+        if (cancelled) return;
+        setCmmsDeltas((prev) => mergeCmmsDeltaLists(prev, [delta]));
+        markUnseenAndAutoOpen([delta]);
+      },
+      onUpdate: (delta) => {
+        if (cancelled) return;
+        setCmmsDeltas((prev) => mergeCmmsDeltaLists(prev, [delta]));
+      },
+    });
+
+    const unsubscribeMonitor = subscribeMonitorState((nextState) => {
+      if (!cancelled) {
+        setMonitorState(nextState);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      unsubscribeDeltas();
+      unsubscribeMonitor();
+    };
+  }, [authUser, voucherFormRoute]);
+
+  const unacknowledgedDeltaCount = useMemo(
+    () => cmmsDeltas.filter((d) => d.status === 'unacknowledged').length,
+    [cmmsDeltas]
+  );
+
+  const handleTriggerDeltaSync = async () => {
+    setDeltaSyncing(true);
+    setDeltaSyncNotice(null);
+    setDeltaSyncError(null);
+    try {
+      const result = await triggerMonitorSync();
+      if (result.skippedGemini || result.deltasFound === 0) {
+        setDeltaSyncNotice(
+          result.message || 'No new or updated CMMS records since last check.'
+        );
+      } else {
+        setDeltaSyncNotice(
+          `Detected ${result.deltasFound} change(s) and updated ${result.upserted} delta alert(s).`
+        );
+        const refreshed = await fetchRecentDeltas(100);
+        setCmmsDeltas((prev) => mergeCmmsDeltaLists(prev, refreshed));
+      }
+      const nextState = await fetchMonitorState();
+      if (nextState) {
+        setMonitorState(nextState);
+      }
+    } catch (err) {
+      setDeltaSyncError(
+        err instanceof Error ? err.message : 'Unable to run Delta Monitor sync.'
+      );
+    } finally {
+      setDeltaSyncing(false);
+    }
+  };
+
+  const handleUpdateDeltaStatus = async (id: string, status: DeltaStatus) => {
+    setDeltaUpdatingIds((prev) => [...prev, id]);
+    setDeltaSyncError(null);
+    try {
+      const updated = await updateDeltaStatus(
+        id,
+        status,
+        authUser?.displayName || 'IT Operator'
+      );
+      if (updated) {
+        setCmmsDeltas((prev) => mergeCmmsDeltaLists(prev, [updated]));
+      }
+    } catch (err) {
+      setDeltaSyncError(
+        err instanceof Error ? err.message : 'Failed to update alert status.'
+      );
+    } finally {
+      setDeltaUpdatingIds((prev) => prev.filter((itemId) => itemId !== id));
+    }
+  };
+
+  const handleAcknowledgeAllDeltas = async (stationId?: string | null) => {
+    const stationDef = stationId
+      ? MONITOR_STATIONS.find((s) => s.id === stationId) || null
+      : null;
+    const allowedTables = stationDef ? new Set(stationDef.sourceTables) : null;
+
+    const targetIds = cmmsDeltas
+      .filter(
+        (d) =>
+          d.status === 'unacknowledged' &&
+          (!allowedTables || allowedTables.has(d.sourceTable))
+      )
+      .map((d) => d.id);
+    if (targetIds.length === 0) return;
+
+    setDeltaUpdatingIds((prev) => Array.from(new Set([...prev, ...targetIds])));
+    setDeltaSyncError(null);
+    const operatorName = authUser?.displayName || 'IT Operator';
+    try {
+      await acknowledgeManyDeltas(targetIds, 'acknowledged', operatorName);
+      const nowIso = new Date().toISOString();
+      setCmmsDeltas((prev) =>
+        prev.map((item) =>
+          targetIds.includes(item.id)
+            ? {
+                ...item,
+                status: 'acknowledged',
+                acknowledgedBy: operatorName,
+                acknowledgedAt: nowIso,
+                updatedAt: nowIso,
+              }
+            : item
+        )
+      );
+    } catch (err) {
+      setDeltaSyncError(
+        err instanceof Error ? err.message : 'Failed to acknowledge alerts.'
+      );
+    } finally {
+      setDeltaUpdatingIds((prev) => prev.filter((id) => !targetIds.includes(id)));
+    }
+  };
+
+  // Load AI improvement proposals & research state + subscribe to Supabase Realtime
+  useEffect(() => {
+    if (!authUser || voucherFormRoute) {
+      setImprovementProposals([]);
+      setResearchState(null);
+      return;
+    }
+
+    let cancelled = false;
+
+    fetchImprovementProposals(60)
+      .then((initial) => {
+        if (!cancelled) {
+          setImprovementProposals((prev) => mergeImprovementProposals(prev, initial));
+        }
+      })
+      .catch(() => undefined);
+
+    fetchResearchAgentState()
+      .then((state) => {
+        if (!cancelled && state) {
+          setResearchState(state);
+        }
+      })
+      .catch(() => undefined);
+
+    const unsubscribeResearch = subscribeImprovementResearch({
+      onInsert: (proposal) => {
+        if (!cancelled) {
+          setImprovementProposals((prev) => mergeImprovementProposals(prev, [proposal]));
+        }
+      },
+      onUpdate: (proposal) => {
+        if (!cancelled) {
+          setImprovementProposals((prev) => mergeImprovementProposals(prev, [proposal]));
+        }
+      },
+      onStateChange: (nextState) => {
+        if (!cancelled) {
+          setResearchState(nextState);
+        }
+      },
+    });
+
+    return () => {
+      cancelled = true;
+      unsubscribeResearch();
+    };
+  }, [authUser, voucherFormRoute]);
+
+  const newResearchCount = useMemo(
+    () => improvementProposals.filter((p) => p.status === 'new').length,
+    [improvementProposals]
+  );
+
+  const handleRunResearch = async (
+    focusArea: string,
+    customTopic?: string,
+    silentBackground = false
+  ) => {
+    if (researchBusyRef.current) return;
+    if (!silentBackground) {
+      researchAuthHaltedRef.current = false;
+    } else if (researchAuthHaltedRef.current) {
+      return;
+    }
+    researchBusyRef.current = true;
+    setResearching(true);
+    if (!silentBackground) {
+      setResearchNotice(null);
+      setResearchError(null);
+    }
+
+    try {
+      const result = await runResearchAgentCycle({ focusArea, customTopic });
+      if (result.proposals && result.proposals.length > 0) {
+        setImprovementProposals((prev) =>
+          mergeImprovementProposals(prev, result.proposals)
+        );
+      } else {
+        const refreshed = await fetchImprovementProposals(60);
+        setImprovementProposals((prev) => mergeImprovementProposals(prev, refreshed));
+      }
+      const nextState = await fetchResearchAgentState();
+      if (nextState) {
+        setResearchState(nextState);
+      }
+      setResearchNotice(
+        `Generated ${result.generated ?? result.proposals.length} improvement proposal(s) for ${result.focusArea || focusArea}.`
+      );
+      setResearchError(null);
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Unable to run AI Improvement Research cycle.';
+      if (
+        msg.includes('authentication failed') ||
+        msg.includes('GEMINI_API_KEY') ||
+        msg.includes('401') ||
+        msg.includes('403') ||
+        msg.includes('static host')
+      ) {
+        researchAuthHaltedRef.current = true;
+      }
+      if (!silentBackground) {
+        setResearchError(msg);
+      }
+    } finally {
+      researchBusyRef.current = false;
+      setResearching(false);
+    }
+  };
+
+  // Continuous background Auto-Research loop while signed in
+  useEffect(() => {
+    if (!authUser || voucherFormRoute || !autoResearchEnabled) return;
+
+    const rotatingAreas = RESEARCH_FOCUS_AREAS.slice(1);
+    const maybeRunScheduledResearch = () => {
+      if (researchBusyRef.current || researchAuthHaltedRef.current) return;
+      const lastCheckedIso = researchStateRef.current?.lastCheckedAt;
+      const lastCheckedMs = lastCheckedIso ? new Date(lastCheckedIso).getTime() : 0;
+      const elapsedMs = Date.now() - (Number.isFinite(lastCheckedMs) ? lastCheckedMs : 0);
+      const dueMs = autoIntervalMinutes * 60_000;
+      if (elapsedMs < dueMs) return;
+
+      const idx = researchFocusIndexRef.current % rotatingAreas.length;
+      researchFocusIndexRef.current += 1;
+      void handleRunResearch(rotatingAreas[idx], undefined, true);
+    };
+
+    const startupTimer = window.setTimeout(maybeRunScheduledResearch, 4000);
+    const intervalId = window.setInterval(maybeRunScheduledResearch, 60_000);
+
+    return () => {
+      window.clearTimeout(startupTimer);
+      window.clearInterval(intervalId);
+    };
+  }, [authUser, voucherFormRoute, autoResearchEnabled, autoIntervalMinutes]);
+
+  const handleToggleAutoResearch = (enabled: boolean) => {
+    setAutoResearchEnabled(enabled);
+    saveAutoResearchPreference({ enabled, intervalMinutes: autoIntervalMinutes });
+  };
+
+  const handleChangeAutoInterval = (minutes: number) => {
+    setAutoIntervalMinutes(minutes);
+    saveAutoResearchPreference({ enabled: autoResearchEnabled, intervalMinutes: minutes });
+  };
+
+  const handleUpdateProposalStatus = async (id: string, status: ResearchStatus) => {
+    setResearchUpdatingIds((prev) => [...prev, id]);
+    setResearchError(null);
+    try {
+      const updated = await updateProposalStatus(
+        id,
+        status,
+        authUser?.displayName || 'IT Operator'
+      );
+      if (updated) {
+        setImprovementProposals((prev) => mergeImprovementProposals(prev, [updated]));
+      }
+    } catch (err) {
+      setResearchError(
+        err instanceof Error ? err.message : 'Failed to update research proposal.'
+      );
+    } finally {
+      setResearchUpdatingIds((prev) => prev.filter((itemId) => itemId !== id));
+    }
+  };
 
   // Initial Team Chat/Notes load + Supabase Realtime subscription & Presence when signed in
   useEffect(() => {
@@ -1260,6 +1670,57 @@ export default function App() {
 
             <button
               type="button"
+              onClick={() => {
+                setResearchError(null);
+                setResearchModalOpen(true);
+              }}
+              aria-label="Open AI Improvement Research Agent"
+              title="AI Improvement Research Agent"
+              className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                researching
+                  ? 'border-sky-300 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/50 text-sky-800 dark:text-sky-200'
+                  : newResearchCount > 0
+                    ? 'border-violet-300 dark:border-violet-800 bg-violet-50 dark:bg-violet-950/50 text-violet-800 dark:text-violet-200 hover:bg-violet-100 dark:hover:bg-violet-950'
+                    : 'border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200 hover:bg-stone-50 dark:hover:bg-stone-800'
+              }`}
+            >
+              <Lightbulb className={`w-3.5 h-3.5 ${researching ? 'animate-pulse text-sky-500' : ''}`} />
+              <span className="hidden md:inline">
+                {researching ? 'Researching...' : 'AI Research'}
+              </span>
+              {newResearchCount > 0 && (
+                <span className="font-mono tabular-nums text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-violet-600 text-white">
+                  {newResearchCount > 99 ? '99+' : newResearchCount}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setDeltaSyncError(null);
+                setSelectedDeltaStationId(null);
+                setDeltaModalOpen(true);
+              }}
+              aria-label="Open Delta Monitor Alerts"
+              title="Delta Monitor Alerts"
+              className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                unacknowledgedDeltaCount > 0
+                  ? 'border-orange-300 dark:border-orange-800 bg-orange-50 dark:bg-orange-950/50 text-orange-800 dark:text-orange-200 hover:bg-orange-100 dark:hover:bg-orange-950'
+                  : 'border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200 hover:bg-stone-50 dark:hover:bg-stone-800'
+              }`}
+            >
+              <BellRing className="w-3.5 h-3.5" />
+              <span className="hidden md:inline">Delta Alerts</span>
+              {unacknowledgedDeltaCount > 0 && (
+                <span className="font-mono tabular-nums text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-orange-600 text-white">
+                  {unacknowledgedDeltaCount > 99 ? '99+' : unacknowledgedDeltaCount}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
               onClick={() => setBackupModalOpen(true)}
               className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-medium rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200 hover:bg-stone-50 dark:hover:bg-stone-800 transition-colors whitespace-nowrap shrink-0"
             >
@@ -1323,6 +1784,27 @@ export default function App() {
                   onEditSheetLink={handleOpenEditSheetLink}
                   onDeleteSheetLink={handleDeleteSheetLink}
                   onRestoreDefaultSheets={handleRestoreDefaultSheets}
+                  unacknowledgedDeltaCount={unacknowledgedDeltaCount}
+                  onOpenDeltaAlerts={() => {
+                    setDeltaSyncError(null);
+                    setSelectedDeltaStationId(null);
+                    setDeltaModalOpen(true);
+                  }}
+                  deltas={cmmsDeltas}
+                  monitorState={monitorState}
+                  deltaSyncing={deltaSyncing}
+                  onTriggerDeltaSync={handleTriggerDeltaSync}
+                  onOpenDeltaAlertsForStation={(stationId) => {
+                    setDeltaSyncError(null);
+                    setSelectedDeltaStationId(stationId);
+                    setDeltaModalOpen(true);
+                  }}
+                  researching={researching}
+                  newResearchCount={newResearchCount}
+                  onOpenResearchModal={() => {
+                    setResearchError(null);
+                    setResearchModalOpen(true);
+                  }}
                 />
               )}
 
@@ -1613,6 +2095,43 @@ export default function App() {
         defaultModuleTarget={sheetDefaultTarget}
         onClose={() => setSheetModalOpen(false)}
         onSave={handleSaveSheetLink}
+      />
+
+      <DeltaAlertModal
+        isOpen={deltaModalOpen}
+        onClose={() => setDeltaModalOpen(false)}
+        deltas={cmmsDeltas}
+        monitorState={monitorState}
+        selectedStationId={selectedDeltaStationId}
+        onSelectStationId={setSelectedDeltaStationId}
+        syncing={deltaSyncing}
+        syncNotice={deltaSyncNotice}
+        syncError={deltaSyncError}
+        updatingIds={deltaUpdatingIds}
+        onTriggerSync={handleTriggerDeltaSync}
+        onUpdateStatus={handleUpdateDeltaStatus}
+        onAcknowledgeAll={handleAcknowledgeAllDeltas}
+      />
+
+      <ImprovementResearchModal
+        isOpen={researchModalOpen}
+        onClose={() => setResearchModalOpen(false)}
+        proposals={improvementProposals}
+        researchState={researchState}
+        researching={researching}
+        researchNotice={researchNotice}
+        researchError={researchError}
+        updatingIds={researchUpdatingIds}
+        autoResearchEnabled={autoResearchEnabled}
+        autoIntervalMinutes={autoIntervalMinutes}
+        onToggleAutoResearch={handleToggleAutoResearch}
+        onChangeAutoInterval={handleChangeAutoInterval}
+        onRunResearch={(focusArea, customTopic) =>
+          void handleRunResearch(focusArea, customTopic, false)
+        }
+        onUpdateProposalStatus={(id, status) =>
+          void handleUpdateProposalStatus(id, status)
+        }
       />
     </div>
   );

@@ -377,3 +377,95 @@ export interface MaintenanceResetPayload {
   keepHistory: boolean;
   resetAssetLastPmDate: boolean;
 }
+
+export type DeltaSeverity = 'critical' | 'warning' | 'info';
+export type DeltaStatus = 'unacknowledged' | 'acknowledged' | 'resolved';
+
+export interface CmmsDelta {
+  id: string;
+  sourceKey: string;
+  sourceTable: string;
+  sourceId: string;
+  category: string;
+  severity: DeltaSeverity;
+  title: string;
+  summary: string;
+  status: DeltaStatus;
+  acknowledgedBy?: string;
+  acknowledgedAt?: string;
+  payload?: Record<string, unknown>;
+  detectedAt: string;
+  updatedAt: string;
+}
+
+export interface MonitorSyncResponse {
+  synced: boolean;
+  skippedGemini: boolean;
+  deltasFound: number;
+  upserted: number;
+  previousWatermark: string;
+  lastCheckedAt: string;
+  message?: string;
+}
+
+export interface MonitorState {
+  id: string;
+  lastCheckedAt: string;
+  lastSyncStatus: string;
+  lastDeltaCount: number;
+  lastError?: string;
+  updatedAt: string;
+}
+
+export type StationLiveStatus = 'Idle' | 'New Deltas' | 'Needs Triage';
+
+export interface MonitorStationSnapshot {
+  id: string;
+  name: string;
+  role: string;
+  sourceTables: string[];
+  status: StationLiveStatus;
+  unacknowledgedCount: number;
+  criticalOrWarningCount: number;
+  resolvedCount: number;
+  totalCount: number;
+  latestDelta: CmmsDelta | null;
+  lastActivityAt: string | null;
+}
+
+export type ResearchPriority = 'high' | 'medium' | 'low';
+export type ResearchStatus = 'new' | 'planned' | 'implemented' | 'dismissed';
+
+export interface ResearchSource {
+  title: string;
+  uri: string;
+}
+
+export interface ImprovementProposal {
+  id: string;
+  focusArea: string;
+  category: string;
+  priority: ResearchPriority;
+  title: string;
+  problemObserved: string;
+  recommendation: string;
+  expectedImpact: string;
+  implementationSteps: string[];
+  sources: ResearchSource[];
+  status: ResearchStatus;
+  reviewedBy?: string;
+  reviewedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ResearchRunResponse {
+  ok: boolean;
+  generated: number;
+  proposals: ImprovementProposal[];
+  researchedAt: string;
+  focusArea: string;
+}
+
+
+
