@@ -467,5 +467,41 @@ export interface ResearchRunResponse {
   focusArea: string;
 }
 
+export type AgentChatId =
+  | 'all'
+  | 'assets-fleet'
+  | 'preventive-maint'
+  | 'helpdesk-triage'
+  | 'parts-disposal'
+  | 'wifi-portal'
+  | 'comms-handover'
+  | 'research-agent';
 
+export type AgentChatRole = 'user' | 'model';
 
+export interface AgentExecutedAction {
+  tool: string;
+  summary: string;
+  affectedCount: number;
+  items?: string[];
+}
+
+export interface AgentChatMessage {
+  id: string;
+  role: AgentChatRole;
+  text: string;
+  timestamp: string;
+  agentId: AgentChatId;
+  error?: boolean;
+  actions?: AgentExecutedAction[];
+}
+
+export interface AgentChatResponse {
+  ok: boolean;
+  agentId: AgentChatId;
+  agentName: string;
+  reply: string;
+  answeredAt: string;
+  actions?: AgentExecutedAction[];
+  authorized?: boolean;
+}

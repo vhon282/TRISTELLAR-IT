@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   ArrowUpRight,
   BellRing,
+  Bot,
   CheckCheck,
   CheckCircle2,
   Clock,
@@ -41,6 +42,7 @@ interface DeltaAlertModalProps {
   onUpdateStatus: (id: string, status: DeltaStatus) => void;
   onAcknowledgeAll: (stationId?: string | null) => void;
   onOpenModule?: (module: ActiveModule, subTab?: string) => void;
+  onAskAgent?: (stationId?: string | null) => void;
 }
 
 const STATION_MODULE_TARGET: Record<
@@ -121,6 +123,7 @@ export const DeltaAlertModal: React.FC<DeltaAlertModalProps> = ({
   onUpdateStatus,
   onAcknowledgeAll,
   onOpenModule,
+  onAskAgent,
 }) => {
   const [viewMode, setViewMode] = useState<ModalViewMode>('alerts');
   const [filterTab, setFilterTab] = useState<FilterTab>('unacknowledged');
@@ -176,6 +179,16 @@ export const DeltaAlertModal: React.FC<DeltaAlertModalProps> = ({
             {activeStation ? `in ${activeStation.name}` : 'total recorded'}
           </span>
           <div className="flex items-center gap-2">
+            {onAskAgent && (
+              <button
+                type="button"
+                onClick={() => onAskAgent(selectedStationId)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200 hover:bg-stone-50 dark:hover:bg-stone-800 transition-colors whitespace-nowrap"
+              >
+                <Bot className="w-3.5 h-3.5 text-orange-600 dark:text-orange-400" />
+                <span>{activeStation ? `Ask ${activeStation.name}` : 'Chat with Agent'}</span>
+              </button>
+            )}
             {unacknowledgedCount > 0 && (
               <button
                 type="button"
@@ -291,6 +304,16 @@ export const DeltaAlertModal: React.FC<DeltaAlertModalProps> = ({
               </span>
             </div>
             <div className="flex items-center gap-3">
+              {onAskAgent && (
+                <button
+                  type="button"
+                  onClick={() => onAskAgent(activeStation.id)}
+                  className="inline-flex items-center gap-1 font-semibold text-orange-700 dark:text-orange-300 hover:text-orange-900 dark:hover:text-orange-100 transition-colors"
+                >
+                  <Bot className="w-3.5 h-3.5" />
+                  <span>Ask Agent</span>
+                </button>
+              )}
               {onOpenModule && STATION_MODULE_TARGET[activeStation.id] && (
                 <button
                   type="button"

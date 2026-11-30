@@ -24,9 +24,73 @@ export interface CmmsStorageAdapter {
   reset(): Promise<CmmsDatabase>;
 }
 
+const SYNC_BROADCAST_CHANNEL = 'tristellar-cmms-state-sync';
+const LOCAL_TAB_CHANNEL = 'tristellar_cmms_sync_v1';
+const CLIENT_SYNC_ID =
+  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `tab-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+function parseIsoMs(iso: unknown): number {
+  if (typeof iso !== 'string' || !iso) return 0;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
 /** Shared CMMS snapshot stored in Supabase; localStorage is used only once to import legacy data. */
 class SupabaseCmmsAdapter implements CmmsStorageAdapter {
   readonly providerName = 'supabase';
+  private lastKnownUpdatedAtMs = 0;
+  private pendingSaves = 0;
+  private saveQueue: Promise<void> = Promise.resolve();
+  private activeRealtimeChannel: ReturnType<ReturnType<typeof getSupabaseClient>['channel']> | null =
+    null;
+
+  getLastKnownUpdatedAtMs(): number {
+    return this.lastKnownUpdatedAtMs;
+  }
+
+  hasPendingSaves(): boolean {
+    return this.pendingSaves > 0;
+  }
+
+  setRealtimeChannel(
+    channel: ReturnType<ReturnType<typeof getSupabaseClient>['channel']> | null
+  ): void {
+    this.activeRealtimeChannel = channel;
+  }
+
+  private recordKnownTimestamp(iso: unknown): void {
+    const ms = parseIsoMs(iso);
+    if (ms > this.lastKnownUpdatedAtMs) {
+      this.lastKnownUpdatedAtMs = ms;
+    }
+  }
+
+  broadcastChanged(updatedAt?: string): void {
+    const stamp = updatedAt || new Date().toISOString();
+    this.recordKnownTimestamp(stamp);
+
+    if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
+      try {
+        const bc = new BroadcastChannel(LOCAL_TAB_CHANNEL);
+        bc.postMessage({ senderId: CLIENT_SYNC_ID, updatedAt: stamp });
+        bc.close();
+      } catch {
+        // ignore BroadcastChannel failures
+      }
+    }
+
+    if (this.activeRealtimeChannel) {
+      void this.activeRealtimeChannel
+        .send({
+          type: 'broadcast',
+          event: 'cmms-state-updated',
+          payload: { senderId: CLIENT_SYNC_ID, updatedAt: stamp },
+        })
+        .catch(() => undefined);
+    }
+  }
 
   async load(): Promise<CmmsDatabase> {
     const supabase = getSupabaseClient();
@@ -38,12 +102,15 @@ class SupabaseCmmsAdapter implements CmmsStorageAdapter {
 
     const { data, error } = await supabase
       .from('cmms_state')
-      .select('payload')
+      .select('payload, updated_at')
       .eq('id', REMOTE_ROW_ID)
       .maybeSingle();
     if (error) throw error;
     if (data?.payload && typeof data.payload === 'object') {
-      return normalizeDatabase(data.payload as Partial<CmmsDatabase>);
+      const normalized = normalizeDatabase(data.payload as Partial<CmmsDatabase>);
+      this.recordKnownTimestamp(data.updated_at);
+      this.recordKnownTimestamp(normalized.updatedAt);
+      return normalized;
     }
 
     // Seed the shared row once. If this browser has the old local dataset, migrate it
@@ -59,33 +126,75 @@ class SupabaseCmmsAdapter implements CmmsStorageAdapter {
 
     const { data: winner, error: reloadError } = await supabase
       .from('cmms_state')
-      .select('payload')
+      .select('payload, updated_at')
       .eq('id', REMOTE_ROW_ID)
       .single();
     if (reloadError) throw reloadError;
-    return normalizeDatabase(winner.payload as Partial<CmmsDatabase>);
+    const normalizedWinner = normalizeDatabase(winner.payload as Partial<CmmsDatabase>);
+    this.recordKnownTimestamp(winner.updated_at);
+    this.recordKnownTimestamp(normalizedWinner.updatedAt);
+    return normalizedWinner;
   }
 
   async save(db: CmmsDatabase): Promise<void> {
-    const supabase = getSupabaseClient();
-    const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
-    if (sessionError) throw sessionError;
-    if (!sessionData.session) {
-      throw new Error('Sign in before saving changes to the shared CMMS workspace.');
-    }
+    this.pendingSaves += 1;
+    const runSave = async () => {
+      const supabase = getSupabaseClient();
+      const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
+      if (sessionError) throw sessionError;
+      if (!sessionData.session) {
+        throw new Error('Sign in before saving changes to the shared CMMS workspace.');
+      }
 
-    const payload: CmmsDatabase = {
-      ...normalizeDatabase(db),
-      version: 1,
-      updatedAt: new Date().toISOString(),
+      const nowIso = new Date().toISOString();
+      const payload: CmmsDatabase = {
+        ...normalizeDatabase(db),
+        version: 1,
+        updatedAt: nowIso,
+      };
+      const { data, error } = await supabase
+        .from('cmms_state')
+        .upsert({
+          id: REMOTE_ROW_ID,
+          payload,
+          updated_at: nowIso,
+          updated_by: sessionData.session.user.id,
+        })
+        .select('updated_at')
+        .maybeSingle();
+      if (error) throw error;
+      const persistedIso =
+        typeof data?.updated_at === 'string' && data.updated_at ? data.updated_at : nowIso;
+      this.recordKnownTimestamp(persistedIso);
+      this.recordKnownTimestamp(nowIso);
+      this.clearLegacyData();
+      this.broadcastChanged(persistedIso);
     };
-    const { error } = await supabase.from('cmms_state').upsert({
-      id: REMOTE_ROW_ID,
-      payload,
-      updated_by: sessionData.session.user.id,
-    });
-    if (error) throw error;
-    this.clearLegacyData();
+
+    const nextInQueue = this.saveQueue.then(runSave, runSave);
+    this.saveQueue = nextInQueue.then(
+      () => undefined,
+      () => undefined
+    );
+
+    try {
+      await nextInQueue;
+    } finally {
+      this.pendingSaves = Math.max(0, this.pendingSaves - 1);
+    }
+  }
+
+  async checkRemoteUpdatedAt(): Promise<string | null> {
+    const supabase = getSupabaseClient();
+    const { data: sessionData } = await supabase.auth.getSession();
+    if (!sessionData.session) return null;
+    const { data, error } = await supabase
+      .from('cmms_state')
+      .select('updated_at')
+      .eq('id', REMOTE_ROW_ID)
+      .maybeSingle();
+    if (error || !data?.updated_at) return null;
+    return String(data.updated_at);
   }
 
   async reset(): Promise<CmmsDatabase> {
@@ -239,7 +348,143 @@ function normalizeGoogleSheetLinks(raw: GoogleSheetLink[]): GoogleSheetLink[] {
     });
 }
 
-export const storageAdapter: CmmsStorageAdapter = new SupabaseCmmsAdapter();
+const supabaseAdapter = new SupabaseCmmsAdapter();
+export const storageAdapter: CmmsStorageAdapter = supabaseAdapter;
+
+export function notifyCmmsStateChanged(updatedAt?: string): void {
+  supabaseAdapter.broadcastChanged(updatedAt);
+}
+
+export function subscribeCmmsStateSync(
+  onRemoteChange: (freshDb: CmmsDatabase) => void
+): () => void {
+  const supabase = getSupabaseClient();
+  let disposed = false;
+  let pulling = false;
+
+  const pullIfNewer = async (hintUpdatedAt?: string) => {
+    if (disposed || pulling || supabaseAdapter.hasPendingSaves()) return;
+
+    const lastKnown = supabaseAdapter.getLastKnownUpdatedAtMs();
+    if (hintUpdatedAt) {
+      const hintMs = parseIsoMs(hintUpdatedAt);
+      if (hintMs > 0 && hintMs <= lastKnown + 200) {
+        return;
+      }
+    }
+
+    pulling = true;
+    try {
+      const remoteUpdatedAt = hintUpdatedAt || (await supabaseAdapter.checkRemoteUpdatedAt());
+      if (disposed || supabaseAdapter.hasPendingSaves()) return;
+      if (remoteUpdatedAt) {
+        const remoteMs = parseIsoMs(remoteUpdatedAt);
+        if (remoteMs > 0 && remoteMs <= supabaseAdapter.getLastKnownUpdatedAtMs() + 200) {
+          return;
+        }
+      }
+      const freshDb = await supabaseAdapter.load();
+      if (!disposed && !supabaseAdapter.hasPendingSaves()) {
+        onRemoteChange(freshDb);
+      }
+    } catch {
+      // Ignore transient offline/auth sync polling errors
+    } finally {
+      pulling = false;
+    }
+  };
+
+  const channel = supabase
+    .channel(SYNC_BROADCAST_CHANNEL, {
+      config: { broadcast: { self: false } },
+    })
+    .on('broadcast', { event: 'cmms-state-updated' }, ({ payload }) => {
+      if (disposed) return;
+      const body = (payload && typeof payload === 'object' ? payload : {}) as {
+        senderId?: string;
+        updatedAt?: string;
+      };
+      if (body.senderId && body.senderId === CLIENT_SYNC_ID) return;
+      void pullIfNewer(body.updatedAt);
+    })
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'cmms_state',
+        filter: `id=eq.${REMOTE_ROW_ID}`,
+      },
+      (payload) => {
+        if (disposed || supabaseAdapter.hasPendingSaves()) return;
+        const row = (payload.new || {}) as { payload?: unknown; updated_at?: unknown };
+        const remoteUpdatedAt =
+          typeof row.updated_at === 'string' ? row.updated_at : undefined;
+        const remoteMs = parseIsoMs(remoteUpdatedAt);
+        if (remoteMs > 0 && remoteMs <= supabaseAdapter.getLastKnownUpdatedAtMs() + 200) {
+          return;
+        }
+        if (row.payload && typeof row.payload === 'object') {
+          const normalized = normalizeDatabase(row.payload as Partial<CmmsDatabase>);
+          if (
+            parseIsoMs(normalized.updatedAt) >
+              supabaseAdapter.getLastKnownUpdatedAtMs() + 200 ||
+            remoteMs > supabaseAdapter.getLastKnownUpdatedAtMs() + 200
+          ) {
+            void pullIfNewer(remoteUpdatedAt || normalized.updatedAt);
+            return;
+          }
+        }
+        void pullIfNewer(remoteUpdatedAt);
+      }
+    )
+    .subscribe();
+
+  supabaseAdapter.setRealtimeChannel(channel);
+
+  let localTabChannel: BroadcastChannel | null = null;
+  if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
+    try {
+      localTabChannel = new BroadcastChannel(LOCAL_TAB_CHANNEL);
+      localTabChannel.onmessage = (event) => {
+        if (disposed) return;
+        const data = (event.data && typeof event.data === 'object' ? event.data : {}) as {
+          senderId?: string;
+          updatedAt?: string;
+        };
+        if (data.senderId === CLIENT_SYNC_ID) return;
+        void pullIfNewer(data.updatedAt);
+      };
+    } catch {
+      localTabChannel = null;
+    }
+  }
+
+  const handleFocusOrVisible = () => {
+    if (document.visibilityState === 'hidden') return;
+    void pullIfNewer();
+  };
+
+  window.addEventListener('focus', handleFocusOrVisible);
+  document.addEventListener('visibilitychange', handleFocusOrVisible);
+
+  const pollTimer = window.setInterval(() => {
+    if (document.visibilityState === 'hidden') return;
+    void pullIfNewer();
+  }, 8000);
+
+  return () => {
+    disposed = true;
+    supabaseAdapter.setRealtimeChannel(null);
+    window.clearInterval(pollTimer);
+    window.removeEventListener('focus', handleFocusOrVisible);
+    document.removeEventListener('visibilitychange', handleFocusOrVisible);
+    if (localTabChannel) {
+      localTabChannel.close();
+    }
+    void supabase.removeChannel(channel);
+  };
+}
 
 export function loadThemePreference(): 'light' | 'dark' {
   try {

@@ -18,10 +18,12 @@ import {
   LogOut,
   Headset,
   BellRing,
+  Bot,
   Lightbulb,
 } from 'lucide-react';
 import {
   ActiveModule,
+  AgentChatId,
   AnyDeskEntry,
   Asset,
   AssetBundle,
@@ -58,8 +60,10 @@ import { fetchSeedWifiVouchers, mergeWifiVouchers } from './utils/wifiVouchers';
 import { decodeBundleFromQueryParam } from './utils/assetBundles';
 import {
   loadThemePreference,
+  notifyCmmsStateChanged,
   saveThemePreference,
   storageAdapter,
+  subscribeCmmsStateSync,
 } from './services/storageAdapter';
 import {
   getOrCreateClientId,
@@ -81,6 +85,7 @@ import { BackupRestoreModal } from './components/modals/BackupRestoreModal';
 import { DeltaAlertModal } from './components/modals/DeltaAlertModal';
 import { GoogleSheetLinkModal } from './components/modals/GoogleSheetLinkModal';
 import { ImprovementResearchModal } from './components/modals/ImprovementResearchModal';
+import { AgentChatModal } from './components/modals/AgentChatModal';
 import { ScannedBundlePage } from './components/bundles/ScannedBundlePage';
 import { VoucherRegistrationPage } from './components/vouchers/VoucherRegistrationPage';
 import { LoginScreen } from './components/auth/LoginScreen';
@@ -240,7 +245,25 @@ export default function App() {
   const [improvementProposals, setImprovementProposals] = useState<ImprovementProposal[]>([]);
   const [researchState, setResearchState] = useState<MonitorState | null>(null);
   const [researchModalOpen, setResearchModalOpen] = useState(false);
+  const [agentChatModalOpen, setAgentChatModalOpen] = useState(false);
+  const [selectedChatAgentId, setSelectedChatAgentId] = useState<AgentChatId>('all');
   const [researching, setResearching] = useState(false);
+
+  const openAgentChat = (agentId?: string | null) => {
+    const validIds = new Set<AgentChatId>([
+      'all',
+      'assets-fleet',
+      'preventive-maint',
+      'helpdesk-triage',
+      'parts-disposal',
+      'wifi-portal',
+      'comms-handover',
+      'research-agent',
+    ]);
+    const normalized = (agentId || 'all') as AgentChatId;
+    setSelectedChatAgentId(validIds.has(normalized) ? normalized : 'all');
+    setAgentChatModalOpen(true);
+  };
   const [researchNotice, setResearchNotice] = useState<string | null>(null);
   const [researchError, setResearchError] = useState<string | null>(null);
   const [researchUpdatingIds, setResearchUpdatingIds] = useState<string[]>([]);
@@ -253,6 +276,7 @@ export default function App() {
   const researchFocusIndexRef = useRef(0);
   const researchBusyRef = useRef(false);
   const researchAuthHaltedRef = useRef(false);
+  const researchCooldownUntilRef = useRef(0);
   const researchStateRef = useRef<MonitorState | null>(null);
 
   useEffect(() => {
@@ -272,6 +296,8 @@ export default function App() {
 
   const [reloadingHelpdeskLog, setReloadingHelpdeskLog] = useState(false);
   const [reloadingVouchers, setReloadingVouchers] = useState(false);
+  const shouldPersistDbRef = useRef(false);
+  const remoteLoadedDbRef = useRef<CmmsDatabase | null>(null);
 
   const HELPDESK_SEED_KEY = 'tristellar_helpdesk_tickets_seeded_v5';
   const WIFI_VOUCHER_SEED_KEY = 'tristellar_wifi_vouchers_seeded_v2';
@@ -374,7 +400,7 @@ export default function App() {
               const seed2026Report = SEED_DATABASE.helpdeskReports.find(
                 (r) => r.year === 2026
               );
-              setDb((prev) => {
+              updateDb((prev) => {
                 const existingNos = new Set(prev.helpdeskTickets.map((t) => t.ticketNo));
                 const nextTickets =
                   prev.helpdeskTickets.length <= 1415
@@ -383,7 +409,7 @@ export default function App() {
                         ...prev.helpdeskTickets,
                         ...seededTickets.filter((t) => !existingNos.has(t.ticketNo)),
                       ];
-                const next: CmmsDatabase = {
+                return {
                   ...prev,
                   helpdeskTickets: nextTickets,
                   helpdeskReports: seed2026Report
@@ -392,8 +418,6 @@ export default function App() {
                       )
                     : prev.helpdeskReports,
                 };
-                storageAdapter.save(next).catch(() => undefined);
-                return next;
               });
               try {
                 window.localStorage.setItem(HELPDESK_SEED_KEY, '1');
@@ -411,14 +435,10 @@ export default function App() {
           try {
             const seededVouchers = await fetchSeedWifiVouchers();
             if (!cancelled && seededVouchers.length > 0) {
-              setDb((prev) => {
-                const next: CmmsDatabase = {
-                  ...prev,
-                  wifiVouchers: mergeWifiVouchers(prev.wifiVouchers, seededVouchers),
-                };
-                storageAdapter.save(next).catch(() => undefined);
-                return next;
-              });
+              updateDb((prev) => ({
+                ...prev,
+                wifiVouchers: mergeWifiVouchers(prev.wifiVouchers, seededVouchers),
+              }));
               try {
                 window.localStorage.setItem(WIFI_VOUCHER_SEED_KEY, '1');
               } catch {
@@ -441,15 +461,13 @@ export default function App() {
             setVoucherSubmissions(allSubs);
           }
           if (!cancelled && allSubs.length > 0) {
-            setDb((prev) => {
+            updateDb((prev) => {
               const applied = applyVoucherSubmissions(prev.wifiVouchers, allSubs);
               if (!applied.changed) return prev;
-              const next: CmmsDatabase = {
+              return {
                 ...prev,
                 wifiVouchers: applied.vouchers,
               };
-              storageAdapter.save(next).catch(() => undefined);
-              return next;
             });
           }
         } catch {
@@ -472,16 +490,23 @@ export default function App() {
     if (!authUser || voucherFormRoute) return;
     return subscribeVoucherSubmissions((submission) => {
       setVoucherSubmissions((prev) => mergeVoucherSubmissionLists([submission], prev));
-      setDb((prev) => {
+      updateDb((prev) => {
         const applied = applyVoucherSubmissions(prev.wifiVouchers, [submission]);
         if (!applied.changed) return prev;
-        const next: CmmsDatabase = {
+        return {
           ...prev,
           wifiVouchers: applied.vouchers,
         };
-        storageAdapter.save(next).catch(() => undefined);
-        return next;
       });
+    });
+  }, [authUser, voucherFormRoute]);
+
+  // Live cross-tab & cross-device CMMS state sync (Realtime broadcast, postgres_changes, focus & polling)
+  useEffect(() => {
+    if (!authUser || voucherFormRoute) return;
+    return subscribeCmmsStateSync((freshDb) => {
+      remoteLoadedDbRef.current = freshDb;
+      setDb(freshDb);
     });
   }, [authUser, voucherFormRoute]);
 
@@ -714,7 +739,11 @@ export default function App() {
     if (researchBusyRef.current) return;
     if (!silentBackground) {
       researchAuthHaltedRef.current = false;
-    } else if (researchAuthHaltedRef.current) {
+      researchCooldownUntilRef.current = 0;
+    } else if (
+      researchAuthHaltedRef.current ||
+      Date.now() < researchCooldownUntilRef.current
+    ) {
       return;
     }
     researchBusyRef.current = true;
@@ -747,6 +776,7 @@ export default function App() {
         err instanceof Error
           ? err.message
           : 'Unable to run AI Improvement Research cycle.';
+      const lowerMsg = msg.toLowerCase();
       if (
         msg.includes('authentication failed') ||
         msg.includes('GEMINI_API_KEY') ||
@@ -755,6 +785,19 @@ export default function App() {
         msg.includes('static host')
       ) {
         researchAuthHaltedRef.current = true;
+      } else if (
+        lowerMsg.includes('429') ||
+        lowerMsg.includes('quota') ||
+        lowerMsg.includes('resource_exhausted') ||
+        lowerMsg.includes('rate limit')
+      ) {
+        researchCooldownUntilRef.current = Date.now() + 2 * 60 * 60_000;
+      } else if (
+        lowerMsg.includes('503') ||
+        lowerMsg.includes('high demand') ||
+        lowerMsg.includes('unavailable')
+      ) {
+        researchCooldownUntilRef.current = Date.now() + 30 * 60_000;
       }
       if (!silentBackground) {
         setResearchError(msg);
@@ -771,7 +814,13 @@ export default function App() {
 
     const rotatingAreas = RESEARCH_FOCUS_AREAS.slice(1);
     const maybeRunScheduledResearch = () => {
-      if (researchBusyRef.current || researchAuthHaltedRef.current) return;
+      if (
+        researchBusyRef.current ||
+        researchAuthHaltedRef.current ||
+        Date.now() < researchCooldownUntilRef.current
+      ) {
+        return;
+      }
       const lastCheckedIso = researchStateRef.current?.lastCheckedAt;
       const lastCheckedMs = lastCheckedIso ? new Date(lastCheckedIso).getTime() : 0;
       const elapsedMs = Date.now() - (Number.isFinite(lastCheckedMs) ? lastCheckedMs : 0);
@@ -904,12 +953,18 @@ export default function App() {
   }, []);
 
   const updateDb = (updater: (prev: CmmsDatabase) => CmmsDatabase) => {
-    setDb((prev) => {
-      const next = updater(prev);
-      storageAdapter.save(next).catch(() => undefined);
-      return next;
-    });
+    shouldPersistDbRef.current = true;
+    setDb((prev) => updater(prev));
   };
+
+  useEffect(() => {
+    if (!isLoaded || !shouldPersistDbRef.current) return;
+    shouldPersistDbRef.current = false;
+    if (remoteLoadedDbRef.current === db) return;
+    storageAdapter.save(db).catch((err) => {
+      console.error('Failed to persist CMMS update:', err);
+    });
+  }, [db, isLoaded]);
 
   // Global live search across all modules
   const globalResults = useMemo<GlobalSearchResult[]>(() => {
@@ -1219,9 +1274,24 @@ export default function App() {
       Number((t.seqNumber || '').slice(0, 4)) ||
       2026;
 
-    const shiftYearInDate = (dateStr: string, targetYear: number): string => {
+    const normalizeQuarter = (q: string | undefined): MaintenanceTask['quarter'] => {
+      const upper = (q || '').toUpperCase();
+      if (upper === 'Q1' || upper === 'Q2' || upper === 'Q3' || upper === 'Q4') {
+        return upper;
+      }
+      return 'Q4';
+    };
+
+    const quarterDefaultMonth = (q: MaintenanceTask['quarter']): string =>
+      q === 'Q1' ? '01' : q === 'Q2' ? '04' : q === 'Q3' ? '07' : '10';
+
+    const shiftYearInDate = (
+      dateStr: string,
+      targetYear: number,
+      quarter: MaintenanceTask['quarter']
+    ): string => {
       if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
-        return `${targetYear}-01-15`;
+        return `${targetYear}-${quarterDefaultMonth(quarter)}-15`;
       }
       const [, mm, dd] = dateStr.split('-');
       if (mm === '02' && dd === '29') {
@@ -1234,6 +1304,8 @@ export default function App() {
 
     const quarterLabel = (q: MaintenanceTask['quarter']): string =>
       q === 'Q1' ? '1ST' : q === 'Q2' ? '2ND' : q === 'Q3' ? '3RD' : '4TH';
+
+    const targetYearNum = Number(payload.targetYear) || new Date().getFullYear() + 1;
 
     updateDb((prev) => {
       let nextTasks: MaintenanceTask[] = prev.maintenanceTasks;
@@ -1277,16 +1349,16 @@ export default function App() {
             assetCode: asset.assetCode,
             equipmentName: asset.equipmentName,
             branchLocation: asset.branchLocation,
-            seqNumber: `${payload.targetYear}1ST-${String(idx + 1).padStart(2, '0')}`,
+            seqNumber: `${targetYearNum}1ST-${String(idx + 1).padStart(2, '0')}`,
             formCode: 'INF-SUP-PRMC-2025 / SUP-PRMC-2022-00',
             description: `${asset.brand} ${asset.model}`.trim() || asset.equipmentName,
             incharge: asset.assignedTo || '',
             position: '',
             department: '',
             quarter: 'Q1',
-            year: payload.targetYear,
+            year: targetYearNum,
             technician: 'Mac',
-            scheduledDate: `${payload.targetYear}-01-15`,
+            scheduledDate: `${targetYearNum}-01-15`,
             actualDate: '',
             status: 'Pending',
             checklistItems: DEFAULT_CHECKLIST.map((c) => ({
@@ -1310,26 +1382,38 @@ export default function App() {
             );
           }
 
-          clonedForTarget = sourcePool.map((t, idx) => ({
-            ...t,
-            id: generateUid('pm'),
-            year: payload.targetYear,
-            seqNumber: `${payload.targetYear}${quarterLabel(t.quarter)}-${String(idx + 1).padStart(2, '0')}`,
-            scheduledDate: shiftYearInDate(t.scheduledDate, payload.targetYear),
-            actualDate: '',
-            status: 'Pending',
-            remarks: '',
-            checklistItems: DEFAULT_CHECKLIST.map((c) => ({
-              ...c,
-              checked: false,
+          clonedForTarget = sourcePool.map((t, idx) => {
+            const q = normalizeQuarter(t.quarter);
+            return {
+              ...t,
+              id: generateUid('pm'),
+              quarter: q,
+              year: targetYearNum,
+              seqNumber: `${targetYearNum}${quarterLabel(q)}-${String(idx + 1).padStart(2, '0')}`,
+              scheduledDate: shiftYearInDate(
+                t.scheduledDate || t.actualDate,
+                targetYearNum,
+                q
+              ),
+              actualDate: '',
+              status: 'Pending',
               remarks: '',
-            })),
-          }));
+              checklistItems: DEFAULT_CHECKLIST.map((c) => ({
+                ...c,
+                checked: false,
+                remarks: '',
+              })),
+            };
+          });
+        }
+
+        if (clonedForTarget.length === 0) {
+          return prev;
         }
 
         if (payload.keepHistory) {
           const retained = prev.maintenanceTasks.filter(
-            (t) => getTaskYear(t) !== Number(payload.targetYear)
+            (t) => getTaskYear(t) !== targetYearNum
           );
           nextTasks = [...clonedForTarget, ...retained];
         } else {
@@ -1724,6 +1808,17 @@ export default function App() {
 
             <button
               type="button"
+              onClick={() => openAgentChat('all')}
+              aria-label="Chat with Operations Agents"
+              title="Chat with Operations Agents"
+              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-medium rounded-lg border border-orange-200 dark:border-orange-800 bg-orange-50/80 dark:bg-orange-950/40 text-orange-800 dark:text-orange-200 hover:bg-orange-100 dark:hover:bg-orange-950/70 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Bot className="w-3.5 h-3.5" />
+              <span className="hidden md:inline">Chat Agent</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setBackupModalOpen(true)}
               className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-medium rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200 hover:bg-stone-50 dark:hover:bg-stone-800 transition-colors whitespace-nowrap shrink-0"
             >
@@ -1808,6 +1903,7 @@ export default function App() {
                     setResearchError(null);
                     setResearchModalOpen(true);
                   }}
+                  onOpenAgentChat={(agentId) => openAgentChat(agentId)}
                 />
               )}
 
@@ -2118,6 +2214,10 @@ export default function App() {
           setDeltaModalOpen(false);
           handleNavigate(mod, sub);
         }}
+        onAskAgent={(stationId) => {
+          setDeltaModalOpen(false);
+          openAgentChat(stationId || 'all');
+        }}
       />
 
       <ImprovementResearchModal
@@ -2139,6 +2239,34 @@ export default function App() {
         onUpdateProposalStatus={(id, status) =>
           void handleUpdateProposalStatus(id, status)
         }
+        onChatWithResearchAgent={() => {
+          setResearchModalOpen(false);
+          openAgentChat('research-agent');
+        }}
+      />
+
+      <AgentChatModal
+        isOpen={agentChatModalOpen}
+        onClose={() => setAgentChatModalOpen(false)}
+        initialAgentId={selectedChatAgentId}
+        deltas={cmmsDeltas}
+        monitorState={monitorState}
+        operatorName={authUser.displayName}
+        onOpenModule={(mod, sub) => handleNavigate(mod, sub)}
+        onDataMutated={async () => {
+          try {
+            const [reloadedDb, refreshedDeltas] = await Promise.all([
+              storageAdapter.load(),
+              fetchRecentDeltas(100),
+            ]);
+            remoteLoadedDbRef.current = reloadedDb;
+            setDb(reloadedDb);
+            setCmmsDeltas((prev) => mergeCmmsDeltaLists(prev, refreshedDeltas));
+            notifyCmmsStateChanged(reloadedDb.updatedAt);
+          } catch {
+            // Best-effort refresh after agent action
+          }
+        }}
       />
     </div>
   );

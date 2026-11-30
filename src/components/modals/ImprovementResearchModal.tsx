@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   BookOpenCheck,
+  Bot,
   CheckCircle2,
   Clock,
   ExternalLink,
@@ -34,6 +35,7 @@ interface ImprovementResearchModalProps {
   onChangeAutoInterval: (minutes: number) => void;
   onRunResearch: (focusArea: string, customTopic?: string) => void;
   onUpdateProposalStatus: (id: string, status: ResearchStatus) => void;
+  onChatWithResearchAgent?: () => void;
 }
 
 type ResearchTab = 'new' | 'planned' | 'implemented' | 'all';
@@ -88,6 +90,7 @@ export const ImprovementResearchModal: React.FC<ImprovementResearchModalProps> =
   onChangeAutoInterval,
   onRunResearch,
   onUpdateProposalStatus,
+  onChatWithResearchAgent,
 }) => {
   const [activeTab, setActiveTab] = useState<ResearchTab>('new');
   const [focusArea, setFocusArea] = useState<string>(RESEARCH_FOCUS_AREAS[0]);
@@ -143,13 +146,25 @@ export const ImprovementResearchModal: React.FC<ImprovementResearchModalProps> =
               {counts.newCount} new · {counts.plannedCount} planned · {counts.implementedCount} shipped
             </span>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-4 py-1.5 text-xs font-semibold rounded-lg bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 hover:bg-stone-800 dark:hover:bg-stone-200 transition-colors"
-          >
-            Close
-          </button>
+          <div className="flex items-center gap-2">
+            {onChatWithResearchAgent && (
+              <button
+                type="button"
+                onClick={onChatWithResearchAgent}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200 hover:bg-stone-50 dark:hover:bg-stone-800 transition-colors whitespace-nowrap"
+              >
+                <Bot className="w-3.5 h-3.5 text-orange-600 dark:text-orange-400" />
+                <span>Chat with Research Agent</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-1.5 text-xs font-semibold rounded-lg bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 hover:bg-stone-800 dark:hover:bg-stone-200 transition-colors"
+            >
+              Close
+            </button>
+          </div>
         </div>
       }
     >

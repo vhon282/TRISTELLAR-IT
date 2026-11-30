@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   CheckSquare,
   Download,
@@ -154,6 +154,7 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
   const [resetAssetDates, setResetAssetDates] = useState<boolean>(false);
   const [resetConfirmed, setResetConfirmed] = useState<boolean>(false);
   const [resetNotice, setResetNotice] = useState<string | null>(null);
+  const noticeRef = useRef<HTMLDivElement | null>(null);
 
   // Sync external search (e.g., jumping from Asset Schedule View)
   React.useEffect(() => {
@@ -503,46 +504,124 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
     return Array.from(taskCountByYear.keys()).sort((a, b) => b - a);
   }, [taskCountByYear]);
 
+  const rolloverTargetYearOptions = useMemo(() => {
+    const currentYear = new Date().getFullYear();
+    const minYear = Math.min(2026, currentYear);
+    const maxYear = Math.max(
+      2035,
+      (existingTaskYears[0] ?? currentYear) + 5,
+      resetTargetYear + 1
+    );
+    const list: number[] = [];
+    for (let y = minYear; y <= maxYear; y++) {
+      list.push(y);
+    }
+    return list;
+  }, [existingTaskYears, resetTargetYear]);
+
+  const effectiveRolloverSourceYear = useMemo(() => {
+    if (resetSourceYear === 'FROM_ASSETS') return 'FROM_ASSETS' as const;
+    if (resetSourceYear === 'ALL') {
+      return existingTaskYears.length > 0 ? existingTaskYears[0] : null;
+    }
+    return Number(resetSourceYear);
+  }, [resetSourceYear, existingTaskYears]);
+
+  const isSameYearRollover =
+    resetMode === 'rollover' &&
+    typeof effectiveRolloverSourceYear === 'number' &&
+    effectiveRolloverSourceYear === resetTargetYear;
+
   const resetImpactCount = useMemo(() => {
     if (resetMode === 'rollover') {
       if (resetSourceYear === 'FROM_ASSETS') {
         return assets.length;
       }
-      if (resetSourceYear === 'ALL') {
-        const latest =
-          existingTaskYears.length > 0 ? existingTaskYears[0] : new Date().getFullYear();
-        return tasks.filter((t) => getTaskYear(t) === latest).length;
+      if (effectiveRolloverSourceYear === null) {
+        return 0;
       }
-      return tasks.filter((t) => getTaskYear(t) === Number(resetSourceYear)).length;
+      return tasks.filter((t) => getTaskYear(t) === effectiveRolloverSourceYear).length;
     }
     if (resetSourceYear === 'ALL' || resetSourceYear === 'FROM_ASSETS') return tasks.length;
     return tasks.filter((t) => getTaskYear(t) === Number(resetSourceYear)).length;
-  }, [resetMode, resetSourceYear, tasks, assets.length, existingTaskYears]);
+  }, [resetMode, resetSourceYear, effectiveRolloverSourceYear, tasks, assets.length]);
 
   const openResetModal = () => {
-    const latestYear =
-      existingTaskYears.length > 0 ? existingTaskYears[0] : new Date().getFullYear();
+    const currentYear = new Date().getFullYear();
+    const latestYear = existingTaskYears.length > 0 ? existingTaskYears[0] : currentYear;
     setResetMode('rollover');
     if (tasks.length === 0 && assets.length > 0) {
       setResetSourceYear('FROM_ASSETS');
+      setResetTargetYear(currentYear);
     } else {
       setResetSourceYear(latestYear);
+      setResetTargetYear(latestYear + 1);
     }
-    setResetTargetYear(latestYear + 1);
     setResetKeepHistory(true);
     setResetAssetDates(false);
     setResetConfirmed(false);
     setIsResetOpen(true);
   };
 
+  const handleSelectResetMode = (mode: MaintenanceResetMode) => {
+    setResetMode(mode);
+    setResetConfirmed(false);
+    if (mode === 'rollover') {
+      if (tasks.length === 0 && assets.length > 0) {
+        setResetSourceYear('FROM_ASSETS');
+      } else if (
+        resetSourceYear === 'FROM_ASSETS' ||
+        (typeof resetSourceYear === 'number' &&
+          (taskCountByYear.get(resetSourceYear) ?? 0) === 0)
+      ) {
+        const latest = existingTaskYears[0] ?? 'ALL';
+        setResetSourceYear(latest);
+        if (typeof latest === 'number' && resetTargetYear <= latest) {
+          setResetTargetYear(latest + 1);
+        }
+      }
+    } else if (resetSourceYear === 'FROM_ASSETS') {
+      setResetSourceYear('ALL');
+    }
+  };
+
   const handleConfirmReset = (e: React.FormEvent) => {
     e.preventDefault();
     if (resetImpactCount === 0) return;
+    if (resetMode === 'clear' && !resetConfirmed) return;
+
+    const targetYr = Number(resetTargetYear) || new Date().getFullYear() + 1;
+
+    // Determine earliest month among rolled-over tasks so calendar jumps straight to active work orders
+    let earliestRolloverMonth = 0;
+    if (resetMode === 'rollover' && resetSourceYear !== 'FROM_ASSETS') {
+      const sourcePool =
+        effectiveRolloverSourceYear !== null
+          ? tasks.filter((t) => getTaskYear(t) === effectiveRolloverSourceYear)
+          : [];
+      const months = sourcePool
+        .map((t) => {
+          const d = t.scheduledDate || t.actualDate || '';
+          const match = /^\d{4}-(\d{2})-\d{2}$/.exec(d);
+          if (match) return Number(match[1]) - 1;
+          return t.quarter === 'Q1'
+            ? 0
+            : t.quarter === 'Q2'
+            ? 3
+            : t.quarter === 'Q3'
+            ? 6
+            : 9;
+        })
+        .filter((m) => Number.isFinite(m) && m >= 0 && m <= 11);
+      if (months.length > 0) {
+        earliestRolloverMonth = Math.min(...months);
+      }
+    }
 
     onResetMaintenance({
       mode: resetMode,
       sourceYear: resetSourceYear,
-      targetYear: resetTargetYear,
+      targetYear: targetYr,
       keepHistory: resetKeepHistory,
       resetAssetLastPmDate: resetAssetDates,
     });
@@ -554,11 +633,15 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
     setSearchQuery('');
 
     if (resetMode === 'rollover') {
-      setYearFilter(resetTargetYear);
-      setCalendarYear(resetTargetYear);
-      setCalendarMonth(0);
+      const sourceLabel =
+        resetSourceYear === 'FROM_ASSETS'
+          ? 'Master Assets'
+          : `${effectiveRolloverSourceYear ?? 'previous'} schedule`;
+      setYearFilter(targetYr);
+      setCalendarYear(targetYr);
+      setCalendarMonth(earliestRolloverMonth);
       setResetNotice(
-        `Rolled over ${resetImpactCount} maintenance work orders into ${resetTargetYear} (all set to Pending with cleared checklists).`
+        `Rolled over ${resetImpactCount} maintenance work orders from ${sourceLabel} into ${targetYr} (all set to Pending with cleared checklists).`
       );
     } else if (resetMode === 'reset-pending') {
       setResetNotice(
@@ -580,6 +663,9 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
     }
 
     setIsResetOpen(false);
+    requestAnimationFrame(() => {
+      noticeRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    });
   };
 
   const handleImportCsv = (rows: Record<string, string>[]) => {
@@ -601,7 +687,7 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
       const scheduledDate =
         pickField(row, ['Scheduled Date', 'Schedule']) ||
         actualDate ||
-        new Date().toISOString().slice(0, 10);
+        getLocalDateStr();
       const rawStatus = pickField(row, ['PM Status', 'Status']);
       const status: MaintenanceStatus =
         rawStatus.toLowerCase().includes('done') || Boolean(actualDate) ? 'Done' : 'Pending';
@@ -853,7 +939,10 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
       </div>
 
       {resetNotice && (
-        <div className="flex items-center justify-between gap-3 px-4 py-3 rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/90 dark:bg-emerald-950/40 text-xs text-emerald-900 dark:text-emerald-200">
+        <div
+          ref={noticeRef}
+          className="flex items-center justify-between gap-3 px-4 py-3 rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/90 dark:bg-emerald-950/40 text-xs text-emerald-900 dark:text-emerald-200"
+        >
           <div className="flex items-center gap-2">
             <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
             <span className="font-medium">{resetNotice}</span>
@@ -2093,7 +2182,7 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
         subtitle="Prepare next year's preventive maintenance cycle or reset current PM schedules."
         maxWidthClass="max-w-xl"
       >
-        <form onSubmit={handleConfirmReset} className="space-y-4">
+        <form onSubmit={handleConfirmReset} noValidate className="space-y-4">
           {/* Pre-Reset CSV Backup Strip */}
           <div className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-lg border border-amber-200 dark:border-amber-800/80 bg-amber-50/70 dark:bg-amber-950/30">
             <div className="flex items-start gap-2.5 min-w-0">
@@ -2123,10 +2212,7 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
             <div className="grid grid-cols-1 gap-2">
               <button
                 type="button"
-                onClick={() => {
-                  setResetMode('rollover');
-                  setResetConfirmed(false);
-                }}
+                onClick={() => handleSelectResetMode('rollover')}
                 className={`text-left p-3 rounded-lg border transition-colors ${
                   resetMode === 'rollover'
                     ? 'border-orange-500 bg-orange-50/70 dark:bg-orange-950/30 dark:border-orange-600'
@@ -2148,10 +2234,7 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
 
               <button
                 type="button"
-                onClick={() => {
-                  setResetMode('reset-pending');
-                  setResetConfirmed(false);
-                }}
+                onClick={() => handleSelectResetMode('reset-pending')}
                 className={`text-left p-3 rounded-lg border transition-colors ${
                   resetMode === 'reset-pending'
                     ? 'border-orange-500 bg-orange-50/70 dark:bg-orange-950/30 dark:border-orange-600'
@@ -2168,10 +2251,7 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
 
               <button
                 type="button"
-                onClick={() => {
-                  setResetMode('clear');
-                  setResetConfirmed(false);
-                }}
+                onClick={() => handleSelectResetMode('clear')}
                 className={`text-left p-3 rounded-lg border transition-colors ${
                   resetMode === 'clear'
                     ? 'border-rose-500 bg-rose-50/70 dark:bg-rose-950/30 dark:border-rose-700'
@@ -2201,24 +2281,30 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
                   if (v === 'ALL' || v === 'FROM_ASSETS') {
                     setResetSourceYear(v);
                   } else {
-                    setResetSourceYear(Number(v));
+                    const num = Number(v);
+                    setResetSourceYear(num);
+                    if (resetMode === 'rollover' && num === resetTargetYear) {
+                      setResetTargetYear(num + 1);
+                    }
                   }
                 }}
                 className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-950 text-stone-900 dark:text-stone-100"
               >
-                <option value="ALL">
-                  {resetMode === 'rollover'
-                    ? `Latest Year (${existingTaskYears[0] ?? 2026} — ${
-                        taskCountByYear.get(existingTaskYears[0] ?? 2026) ?? 0
-                      } tasks)`
-                    : `All Years (${tasks.length} tasks)`}
-                </option>
+                {existingTaskYears.length > 0 && (
+                  <option value="ALL">
+                    {resetMode === 'rollover'
+                      ? `Latest Year (${existingTaskYears[0]} — ${
+                          taskCountByYear.get(existingTaskYears[0]) ?? 0
+                        } tasks)`
+                      : `All Years (${tasks.length} tasks)`}
+                  </option>
+                )}
                 {resetMode === 'rollover' && (
                   <option value="FROM_ASSETS">
                     Master Assets ({assets.length} assets → Q1)
                   </option>
                 )}
-                {yearOptions.map((y) => {
+                {existingTaskYears.map((y) => {
                   const cnt = taskCountByYear.get(y) ?? 0;
                   return (
                     <option key={y} value={String(y)}>
@@ -2226,6 +2312,9 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
                     </option>
                   );
                 })}
+                {existingTaskYears.length === 0 && resetMode !== 'rollover' && (
+                  <option value="ALL">All Years (0 tasks)</option>
+                )}
               </select>
             </div>
 
@@ -2239,7 +2328,7 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
                   onChange={(e) => setResetTargetYear(Number(e.target.value))}
                   className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-950 text-stone-900 dark:text-stone-100"
                 >
-                  {[2026, 2027, 2028, 2029, 2030, 2031, 2032].map((y) => (
+                  {rolloverTargetYearOptions.map((y) => (
                     <option key={y} value={y}>
                       {y}
                     </option>
@@ -2248,6 +2337,15 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
               </div>
             )}
           </div>
+
+          {isSameYearRollover && (
+            <div className="flex items-start gap-2 px-3 py-2 rounded-lg border border-amber-200 dark:border-amber-800/80 bg-amber-50/70 dark:bg-amber-950/30 text-[11px] text-amber-900 dark:text-amber-200">
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+              <span>
+                Source and target year are both {resetTargetYear}. Select a newer target year (such as {resetTargetYear + 1}) to roll over into a new cycle, or execute to regenerate {resetTargetYear} tasks as Pending.
+              </span>
+            </div>
+          )}
 
           {/* Additional Options */}
           <div className="space-y-2.5 p-3 rounded-lg bg-stone-50 dark:bg-stone-800/40 border border-stone-200 dark:border-stone-800">
@@ -2298,13 +2396,22 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
           </div>
 
           {/* Impact Summary */}
-          <div className="flex items-center justify-between px-3 py-2 rounded-lg bg-stone-100 dark:bg-stone-800 text-xs">
-            <span className="text-stone-600 dark:text-stone-300">
-              {resetMode === 'rollover' ? 'Work Orders to Create:' : 'Affected Work Orders:'}
-            </span>
-            <span className="font-mono tabular-nums font-bold text-stone-900 dark:text-stone-100">
-              {resetImpactCount} {resetImpactCount === 1 ? 'task' : 'tasks'}
-            </span>
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between px-3 py-2 rounded-lg bg-stone-100 dark:bg-stone-800 text-xs">
+              <span className="text-stone-600 dark:text-stone-300">
+                {resetMode === 'rollover' ? 'Work Orders to Create:' : 'Affected Work Orders:'}
+              </span>
+              <span className="font-mono tabular-nums font-bold text-stone-900 dark:text-stone-100">
+                {resetImpactCount} {resetImpactCount === 1 ? 'task' : 'tasks'}
+              </span>
+            </div>
+            {resetImpactCount === 0 && (
+              <p className="text-[11px] text-rose-600 dark:text-rose-400 px-1">
+                {resetMode === 'rollover'
+                  ? 'No source work orders found for the selected option. Choose Master Assets or a year with existing tasks.'
+                  : 'No maintenance work orders match the selected year scope.'}
+              </p>
+            )}
           </div>
 
           {resetMode === 'clear' && (

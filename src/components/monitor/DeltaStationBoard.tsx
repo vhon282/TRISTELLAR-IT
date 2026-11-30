@@ -1,6 +1,7 @@
 import React, { Suspense, lazy, useMemo, useState } from 'react';
 import {
   ArrowRight,
+  Bot,
   Box,
   ClipboardCheck,
   Gamepad2,
@@ -41,6 +42,7 @@ interface DeltaStationBoardProps {
   onTriggerSync?: () => void;
   onOpenAllAlerts?: () => void;
   onOpenResearch?: () => void;
+  onOpenAgentChat?: (agentId?: string) => void;
 }
 
 const STATION_ICONS: Record<string, React.ReactNode> = {
@@ -121,6 +123,7 @@ export const DeltaStationBoard: React.FC<DeltaStationBoardProps> = ({
   onTriggerSync,
   onOpenAllAlerts,
   onOpenResearch,
+  onOpenAgentChat,
 }) => {
   const [viewMode, setViewMode] = useState<StationBoardViewMode>(defaultViewMode);
 
@@ -236,6 +239,16 @@ export const DeltaStationBoard: React.FC<DeltaStationBoardProps> = ({
             >
               <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
               <span>{syncing ? 'Checking...' : 'Run Delta Check'}</span>
+            </button>
+          )}
+          {onOpenAgentChat && (
+            <button
+              type="button"
+              onClick={() => onOpenAgentChat(selectedStationId || 'all')}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-orange-200 dark:border-orange-800 bg-orange-50 dark:bg-orange-950/40 text-orange-700 dark:text-orange-300 hover:bg-orange-100 dark:hover:bg-orange-950/70 transition-colors whitespace-nowrap"
+            >
+              <Bot className="w-3.5 h-3.5" />
+              <span>Chat with Agent</span>
             </button>
           )}
           {onOpenAllAlerts && (

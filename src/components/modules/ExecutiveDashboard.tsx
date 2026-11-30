@@ -55,6 +55,7 @@ interface ExecutiveDashboardProps {
   researching?: boolean;
   newResearchCount?: number;
   onOpenResearchModal?: () => void;
+  onOpenAgentChat?: (agentId?: string) => void;
 }
 
 export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
@@ -75,6 +76,7 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
   researching = false,
   newResearchCount = 0,
   onOpenResearchModal,
+  onOpenAgentChat,
 }) => {
   const [selectedQuarter, setSelectedQuarter] = useState<'ALL' | Quarter>('ALL');
   const [selectedYear, setSelectedYear] = useState<'ALL' | number>('ALL');
@@ -449,6 +451,7 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
           newResearchCount={newResearchCount}
           onTriggerSync={onTriggerDeltaSync}
           onOpenResearch={onOpenResearchModal}
+          onOpenAgentChat={onOpenAgentChat}
           onOpenAllAlerts={
             onOpenDeltaAlertsForStation
               ? () => onOpenDeltaAlertsForStation(null)
