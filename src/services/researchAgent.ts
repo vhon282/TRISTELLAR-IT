@@ -6,6 +6,7 @@ import type {
   ResearchSource,
   ResearchStatus,
 } from '../types/cmms';
+import { getApiCandidateUrls } from './apiOrigin';
 import { getSupabaseClient } from './supabaseClient';
 
 export const RESEARCH_FOCUS_AREAS = [
@@ -239,14 +240,7 @@ export async function runResearchAgentCycle(params: {
     throw new Error('Sign in with a Supabase operator session to run AI Research.');
   }
 
-  const baseEndpoint = `${import.meta.env.BASE_URL || '/'}api/research/run`.replace(
-    /\/{2,}/g,
-    '/'
-  );
-  const candidates =
-    baseEndpoint === '/api/research/run'
-      ? ['/api/research/run']
-      : [baseEndpoint, '/api/research/run'];
+  const candidates = getApiCandidateUrls('/api/research/run');
 
   let res: Response | null = null;
   for (const endpoint of candidates) {
@@ -281,7 +275,7 @@ export async function runResearchAgentCycle(params: {
       );
     }
     throw new Error(
-      'AI Research server endpoint (/api/research/run) is unavailable on this static host. Open this app from the hosted server URL to run AI Research.'
+      'AI Research server endpoint (/api/research/run) is unavailable on this static host. Open this app from the hosted server URL or connect your Backend Server URL in Agent Chat.'
     );
   }
 

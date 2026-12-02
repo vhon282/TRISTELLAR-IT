@@ -4,6 +4,11 @@ import type {
   AgentChatMessage,
   AgentChatResponse,
 } from '../types/cmms';
+import {
+  getApiCandidateUrls,
+  getSavedApiBaseUrl,
+  isKnownStaticHost,
+} from './apiOrigin';
 import { getSupabaseClient } from './supabaseClient';
 
 export interface AgentChatProfile {
@@ -135,6 +140,71 @@ export function getAgentChatProfile(agentId: AgentChatId): AgentChatProfile {
   );
 }
 
+async function extractEdgeFunctionErrorMessage(err: unknown): Promise<string> {
+  if (err && typeof err === 'object') {
+    const errObj = err as { message?: string; context?: Response };
+    if (errObj.context && typeof errObj.context.json === 'function') {
+      try {
+        const body = (await errObj.context.clone().json()) as {
+          error?: string;
+          message?: string;
+        };
+        if (body?.error) return body.error;
+        if (body?.message) return body.message;
+      } catch {
+        // ignore JSON parse issues on non-JSON error responses
+      }
+    }
+    if (errObj.message) return errObj.message;
+  }
+  return err instanceof Error ? err.message : 'Unable to reach agent-chat Edge Function.';
+}
+
+async function invokeAgentChatEdgeFunction(params: {
+  agentId: AgentChatId;
+  message: string;
+  compactHistory: { role: 'user' | 'model'; text: string }[];
+  allowWriteActions: boolean;
+}): Promise<AgentChatResponse> {
+  const supabase = getSupabaseClient();
+  const { data, error } = await supabase.functions.invoke('agent-chat', {
+    body: {
+      agentId: params.agentId,
+      agent: params.agentId,
+      message: params.message,
+      history: params.compactHistory,
+      allowWriteActions: params.allowWriteActions,
+    },
+  });
+
+  if (error) {
+    const detail = await extractEdgeFunctionErrorMessage(error);
+    throw new Error(detail);
+  }
+
+  const payload = (data && typeof data === 'object' ? data : {}) as Partial<AgentChatResponse> & {
+    error?: string;
+  };
+  if (payload.error) {
+    throw new Error(payload.error);
+  }
+
+  const botReply = typeof payload.reply === 'string' ? payload.reply : '';
+  if (!botReply.trim()) {
+    throw new Error('Agent chat Edge Function returned an empty reply.');
+  }
+
+  return {
+    ok: payload.ok ?? true,
+    agentId: payload.agentId || params.agentId,
+    agentName: payload.agentName || getAgentChatProfile(params.agentId).name,
+    reply: botReply,
+    answeredAt: payload.answeredAt || new Date().toISOString(),
+    actions: Array.isArray(payload.actions) ? payload.actions : [],
+    authorized: payload.authorized ?? params.allowWriteActions,
+  };
+}
+
 export async function sendAgentChatMessage(params: {
   agentId: AgentChatId;
   message: string;
@@ -148,19 +218,34 @@ export async function sendAgentChatMessage(params: {
     throw new Error('Sign in with a Supabase operator session to chat with agents.');
   }
 
-  const baseEndpoint = `${import.meta.env.BASE_URL || '/'}api/agent/chat`.replace(
-    /\/{2,}/g,
-    '/'
-  );
-  const candidates =
-    baseEndpoint === '/api/agent/chat'
-      ? ['/api/agent/chat']
-      : [baseEndpoint, '/api/agent/chat'];
-
   const compactHistory = params.history
     .filter((m) => !m.error && m.text.trim().length > 0)
     .slice(-12)
     .map((m) => ({ role: m.role, text: m.text }));
+  const allowWriteActions = params.allowWriteActions ?? true;
+  const hasSavedServerOrigin = Boolean(getSavedApiBaseUrl());
+
+  // On static hosts (e.g., GitHub Pages) without a custom server override, call Supabase Edge Function directly
+  if (isKnownStaticHost() && !hasSavedServerOrigin) {
+    try {
+      return await invokeAgentChatEdgeFunction({
+        agentId: params.agentId,
+        message: params.message,
+        compactHistory,
+        allowWriteActions,
+      });
+    } catch (edgeErr) {
+      const edgeMsg =
+        edgeErr instanceof Error
+          ? edgeErr.message
+          : 'Supabase Edge Function "agent-chat" is unavailable.';
+      throw new Error(
+        `${edgeMsg} Deploy the "agent-chat" Supabase Edge Function (with GEMINI_API_KEY secret) or enter a Hosted Backend Server URL below.`
+      );
+    }
+  }
+
+  const candidates = getApiCandidateUrls('/api/agent/chat');
 
   let res: Response | null = null;
   for (const endpoint of candidates) {
@@ -175,7 +260,7 @@ export async function sendAgentChatMessage(params: {
           agentId: params.agentId,
           message: params.message,
           history: compactHistory,
-          allowWriteActions: params.allowWriteActions ?? true,
+          allowWriteActions,
         }),
       });
       const ct = attempt.headers.get('content-type') || '';
@@ -191,14 +276,26 @@ export async function sendAgentChatMessage(params: {
 
   const contentType = res?.headers.get('content-type') || '';
   if (!res || !contentType.includes('application/json')) {
-    if (res && res.status >= 500) {
+    // Fall back to Supabase Edge Function "agent-chat" when /api/agent/chat is unavailable
+    try {
+      return await invokeAgentChatEdgeFunction({
+        agentId: params.agentId,
+        message: params.message,
+        compactHistory,
+        allowWriteActions,
+      });
+    } catch (edgeErr) {
+      if (res && res.status >= 500) {
+        throw new Error(
+          `Agent chat server returned HTTP ${res.status}. Please retry in a moment.`
+        );
+      }
+      const edgeMsg =
+        edgeErr instanceof Error ? edgeErr.message : 'Edge Function unreachable.';
       throw new Error(
-        `Agent chat server returned HTTP ${res.status}. Please retry in a moment.`
+        `Agent chat endpoint (/api/agent/chat) is unavailable on this static host and Supabase Edge Function "agent-chat" failed (${edgeMsg}). Open the hosted server URL, deploy the "agent-chat" Edge Function, or enter your Hosted Backend Server URL below.`
       );
     }
-    throw new Error(
-      'Agent chat endpoint (/api/agent/chat) is unavailable on this static host. Open this app from the hosted server URL to chat with the AI agents.'
-    );
   }
 
   const payload = (await res.json()) as AgentChatResponse & { error?: string };

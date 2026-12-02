@@ -7,6 +7,7 @@ import type {
   MonitorSyncResponse,
   StationLiveStatus,
 } from '../types/cmms';
+import { getApiCandidateUrls } from './apiOrigin';
 import { getSupabaseClient } from './supabaseClient';
 
 export interface MonitorStationDefinition {
@@ -783,14 +784,7 @@ export async function triggerMonitorSync(): Promise<MonitorSyncResponse> {
     throw new Error('Sign in with a Supabase operator session to run Delta Monitor sync.');
   }
 
-  const baseEndpoint = `${import.meta.env.BASE_URL || '/'}api/monitor/sync`.replace(
-    /\/{2,}/g,
-    '/'
-  );
-  const candidates =
-    baseEndpoint === '/api/monitor/sync'
-      ? ['/api/monitor/sync']
-      : [baseEndpoint, '/api/monitor/sync'];
+  const candidates = getApiCandidateUrls('/api/monitor/sync');
 
   let res: Response | null = null;
   for (const endpoint of candidates) {

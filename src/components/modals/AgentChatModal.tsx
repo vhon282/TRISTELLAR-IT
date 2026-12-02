@@ -24,6 +24,7 @@ import {
   getAgentChatProfile,
   sendAgentChatMessage,
 } from '../../services/agentChat';
+import { getSavedApiBaseUrl, saveApiBaseUrl } from '../../services/apiOrigin';
 import { buildStationSnapshots } from '../../services/deltaMonitor';
 import type {
   ActiveModule,
@@ -176,6 +177,7 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
   const [sending, setSending] = useState(false);
   const [allowWriteActions, setAllowWriteActions] = useState(true);
   const [chatError, setChatError] = useState<string | null>(null);
+  const [backendUrlDraft, setBackendUrlDraft] = useState<string>(() => getSavedApiBaseUrl());
   const [lastFailedTurn, setLastFailedTurn] = useState<{
     agentId: AgentChatId;
     text: string;
@@ -189,6 +191,7 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
       setSelectedAgentId(initialAgentId);
       setChatError(null);
       setLastFailedTurn(null);
+      setBackendUrlDraft(getSavedApiBaseUrl());
       requestAnimationFrame(() => {
         inputRef.current?.focus();
       });
@@ -632,21 +635,68 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
 
           {/* Error Banner */}
           {chatError && (
-            <div className="mx-4 mb-2 px-3 py-2 rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-xs text-rose-700 dark:text-rose-300 flex items-center justify-between gap-3">
-              <div className="flex items-start gap-2 min-w-0">
-                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                <span className="break-words">{chatError}</span>
+            <div className="mx-4 mb-2 px-3 py-2.5 rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-xs text-rose-700 dark:text-rose-300 space-y-2">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-start gap-2 min-w-0">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span className="break-words">{chatError}</span>
+                </div>
+                {lastFailedTurn?.agentId === selectedAgentId && (
+                  <button
+                    type="button"
+                    disabled={sending}
+                    onClick={() => void handleRetry()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-md border border-rose-300 dark:border-rose-700 bg-white dark:bg-stone-900 text-rose-700 dark:text-rose-200 hover:bg-rose-100 dark:hover:bg-rose-900/50 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${sending ? 'animate-spin' : ''}`} />
+                    <span>Retry</span>
+                  </button>
+                )}
               </div>
-              {lastFailedTurn?.agentId === selectedAgentId && (
-                <button
-                  type="button"
-                  disabled={sending}
-                  onClick={() => void handleRetry()}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-md border border-rose-300 dark:border-rose-700 bg-white dark:bg-stone-900 text-rose-700 dark:text-rose-200 hover:bg-rose-100 dark:hover:bg-rose-900/50 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
-                >
-                  <RefreshCw className={`w-3 h-3 ${sending ? 'animate-spin' : ''}`} />
-                  <span>Retry</span>
-                </button>
+
+              {(chatError.toLowerCase().includes('static host') ||
+                chatError.toLowerCase().includes('hosted server url')) && (
+                <div className="pt-2 border-t border-rose-200/80 dark:border-rose-800/80 flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                  <input
+                    type="url"
+                    value={backendUrlDraft}
+                    onChange={(e) => setBackendUrlDraft(e.target.value)}
+                    disabled={sending}
+                    placeholder="Hosted Backend Server URL (e.g. https://your-server.run.app)"
+                    className="flex-1 min-w-0 px-2.5 py-1.5 text-[11px] rounded-md border border-rose-200 dark:border-rose-800 bg-white dark:bg-stone-900 text-stone-900 dark:text-stone-100 placeholder:text-stone-400 focus:outline-none focus:ring-2 focus:ring-orange-500/40"
+                  />
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      disabled={sending || !backendUrlDraft.trim()}
+                      onClick={() => {
+                        const saved = saveApiBaseUrl(backendUrlDraft);
+                        setBackendUrlDraft(saved);
+                        if (lastFailedTurn?.agentId === selectedAgentId) {
+                          void handleRetry();
+                        } else {
+                          setChatError(null);
+                        }
+                      }}
+                      className="px-2.5 py-1.5 text-[11px] font-semibold rounded-md bg-orange-600 text-white hover:bg-orange-700 disabled:opacity-50 transition-colors whitespace-nowrap"
+                    >
+                      Save & Retry
+                    </button>
+                    {getSavedApiBaseUrl() && (
+                      <button
+                        type="button"
+                        disabled={sending}
+                        onClick={() => {
+                          saveApiBaseUrl('');
+                          setBackendUrlDraft('');
+                        }}
+                        className="px-2 py-1.5 text-[11px] font-medium rounded-md border border-rose-300 dark:border-rose-700 bg-white dark:bg-stone-900 text-rose-700 dark:text-rose-200 hover:bg-rose-100 dark:hover:bg-rose-900/50 transition-colors whitespace-nowrap"
+                      >
+                        Reset
+                      </button>
+                    )}
+                  </div>
+                </div>
               )}
             </div>
           )}

@@ -20,6 +20,7 @@ import {
   BellRing,
   Bot,
   Lightbulb,
+  CalendarDays,
 } from 'lucide-react';
 import {
   ActiveModule,
@@ -81,6 +82,7 @@ import {
 } from './components/modules/CommsDirectoryModule';
 import { TeamNotesModule } from './components/modules/TeamNotesModule';
 import { HelpdeskReportModule } from './components/modules/HelpdeskReportModule';
+import { OperationsCalendarModule } from './components/modules/OperationsCalendarModule';
 import { BackupRestoreModal } from './components/modals/BackupRestoreModal';
 import { DeltaAlertModal } from './components/modals/DeltaAlertModal';
 import { GoogleSheetLinkModal } from './components/modals/GoogleSheetLinkModal';
@@ -150,6 +152,11 @@ const NAV_ITEMS: NavItem[] = [
     icon: <ClipboardCheck className="w-4 h-4 shrink-0" />,
   },
   {
+    id: 'calendar',
+    label: 'Operations Calendar',
+    icon: <CalendarDays className="w-4 h-4 shrink-0" />,
+  },
+  {
     id: 'parts',
     label: 'Parts & Disposal',
     icon: <PackageSearch className="w-4 h-4 shrink-0" />,
@@ -186,6 +193,7 @@ export default function App() {
   >('inventory');
   const [assetBranchJump, setAssetBranchJump] = useState<string>('ALL');
   const [pmSearchJump, setPmSearchJump] = useState<string>('');
+  const [pmPresetScheduleDate, setPmPresetScheduleDate] = useState<string | null>(null);
 
   const [globalQuery, setGlobalQuery] = useState('');
   const [searchFocused, setSearchFocused] = useState(false);
@@ -1935,7 +1943,15 @@ export default function App() {
                 <PreventiveMaintenanceModule
                   tasks={db.maintenanceTasks}
                   assets={db.assets}
+                  db={db}
+                  voucherSubmissions={voucherSubmissions}
+                  itNotes={itNotes}
+                  cmmsDeltas={cmmsDeltas}
+                  improvementProposals={improvementProposals}
                   initialSearch={pmSearchJump}
+                  initialPresetScheduleDate={pmPresetScheduleDate}
+                  onConsumePresetScheduleDate={() => setPmPresetScheduleDate(null)}
+                  onNavigateModule={handleNavigate}
                   googleSheetLinks={db.googleSheetLinks || []}
                   onAddSheetLink={handleOpenAddSheetLink}
                   onEditSheetLink={handleOpenEditSheetLink}
@@ -1953,6 +1969,21 @@ export default function App() {
                     }))
                   }
                   onResetMaintenance={handleResetMaintenance}
+                />
+              )}
+
+              {activeModule === 'calendar' && (
+                <OperationsCalendarModule
+                  db={db}
+                  voucherSubmissions={voucherSubmissions}
+                  itNotes={itNotes}
+                  cmmsDeltas={cmmsDeltas}
+                  improvementProposals={improvementProposals}
+                  onNavigateModule={handleNavigate}
+                  onAssignPmFromCalendar={(dateStr) => {
+                    setPmPresetScheduleDate(dateStr);
+                    setActiveModule('maintenance');
+                  }}
                 />
               )}
 

@@ -9,8 +9,6 @@ import {
   Trash2,
   CalendarDays,
   Table2,
-  ChevronLeft,
-  ChevronRight,
   Printer,
   RotateCcw,
   AlertTriangle,
@@ -18,11 +16,16 @@ import {
   X,
 } from 'lucide-react';
 import {
+  ActiveModule,
   Asset,
   AssetCondition,
   ChecklistSection,
+  CmmsDatabase,
+  CmmsDelta,
   GoogleSheetLink,
   GoogleSheetTargetModule,
+  ImprovementProposal,
+  ItNote,
   MaintenanceChecklistItem,
   MaintenanceResetMode,
   MaintenanceResetPayload,
@@ -31,6 +34,7 @@ import {
   OperationalStatus,
   Quarter,
   Technician,
+  WifiVoucherSubmission,
 } from '../../types/cmms';
 import {
   CHECKLIST_SECTIONS,
@@ -44,12 +48,22 @@ import { StatusBadge } from '../ui/StatusBadge';
 import { Modal } from '../ui/Modal';
 import { ModuleGoogleSheetsBar } from '../ui/ModuleGoogleSheetsBar';
 import { CsvImportModal } from '../modals/CsvImportModal';
+import { UnifiedCalendarView } from '../calendar/UnifiedCalendarView';
+import { buildUnifiedCalendarEvents } from '../../utils/calendarEvents';
 import { exportToCsv, generateUid, pickField } from '../../utils/csv';
 
 interface PreventiveMaintenanceModuleProps {
   tasks: MaintenanceTask[];
   assets: Asset[];
+  db?: CmmsDatabase;
+  voucherSubmissions?: WifiVoucherSubmission[];
+  itNotes?: ItNote[];
+  cmmsDeltas?: CmmsDelta[];
+  improvementProposals?: ImprovementProposal[];
   initialSearch?: string;
+  initialPresetScheduleDate?: string | null;
+  onConsumePresetScheduleDate?: () => void;
+  onNavigateModule?: (module: ActiveModule, subTab?: string) => void;
   googleSheetLinks: GoogleSheetLink[];
   onAddSheetLink: (defaultTarget: GoogleSheetTargetModule) => void;
   onEditSheetLink: (link: GoogleSheetLink) => void;
@@ -117,7 +131,15 @@ function ensureFullChecklist(items: MaintenanceChecklistItem[]): MaintenanceChec
 export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModuleProps> = ({
   tasks,
   assets,
+  db,
+  voucherSubmissions = [],
+  itNotes = [],
+  cmmsDeltas = [],
+  improvementProposals = [],
   initialSearch = '',
+  initialPresetScheduleDate = null,
+  onConsumePresetScheduleDate,
+  onNavigateModule,
   googleSheetLinks,
   onAddSheetLink,
   onEditSheetLink,
@@ -162,6 +184,13 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
       setSearchQuery(initialSearch);
     }
   }, [initialSearch]);
+
+  React.useEffect(() => {
+    if (initialPresetScheduleDate) {
+      openNewWorkOrderModal(initialPresetScheduleDate);
+      onConsumePresetScheduleDate?.();
+    }
+  }, [initialPresetScheduleDate]);
 
   // New Work Order form state (with full TriStell INF-SUP-PRMC-2025 checklist)
   const [newForm, setNewForm] = useState<MaintenanceTask>(() => {
@@ -301,71 +330,43 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
     return keys;
   }, [tasks]);
 
-  // Calendar grid computation
-  const calendarData = useMemo(() => {
-    const firstDayOfMonth = new Date(calendarYear, calendarMonth, 1);
-    const startWeekday = firstDayOfMonth.getDay(); // 0 = Sun
-    const daysInMonth = new Date(calendarYear, calendarMonth + 1, 0).getDate();
-    const daysInPrevMonth = new Date(calendarYear, calendarMonth, 0).getDate();
-
-    const cells: {
-      dateStr: string;
-      dayNum: number;
-      inCurrentMonth: boolean;
-      tasks: MaintenanceTask[];
-    }[] = [];
-
-    const pad = (n: number) => String(n).padStart(2, '0');
-
-    // Leading days from previous month
-    for (let i = startWeekday - 1; i >= 0; i--) {
-      const d = daysInPrevMonth - i;
-      const prevM = calendarMonth === 0 ? 12 : calendarMonth;
-      const prevY = calendarMonth === 0 ? calendarYear - 1 : calendarYear;
-      const dateStr = `${prevY}-${pad(prevM)}-${pad(d)}`;
-      cells.push({
-        dateStr,
-        dayNum: d,
-        inCurrentMonth: false,
-        tasks: filteredTasks.filter((t) => (t.actualDate || t.scheduledDate) === dateStr),
-      });
-    }
-
-    // Current month days
-    for (let d = 1; d <= daysInMonth; d++) {
-      const dateStr = `${calendarYear}-${pad(calendarMonth + 1)}-${pad(d)}`;
-      cells.push({
-        dateStr,
-        dayNum: d,
-        inCurrentMonth: true,
-        tasks: filteredTasks.filter((t) => (t.actualDate || t.scheduledDate) === dateStr),
-      });
-    }
-
-    // Trailing days to complete 5 or 6 full weeks
-    const remainder = cells.length % 7;
-    if (remainder !== 0) {
-      const needed = 7 - remainder;
-      for (let d = 1; d <= needed; d++) {
-        const nextM = calendarMonth === 11 ? 1 : calendarMonth + 2;
-        const nextY = calendarMonth === 11 ? calendarYear + 1 : calendarYear;
-        const dateStr = `${nextY}-${pad(nextM)}-${pad(d)}`;
-        cells.push({
-          dateStr,
-          dayNum: d,
-          inCurrentMonth: false,
-          tasks: filteredTasks.filter((t) => (t.actualDate || t.scheduledDate) === dateStr),
-        });
-      }
-    }
-
-    const monthLabel = firstDayOfMonth.toLocaleString('en-US', {
-      month: 'long',
-      year: 'numeric',
+  // Unified synced calendar events across all CMMS data
+  const unifiedCalendarEvents = useMemo(() => {
+    const fallbackDb: CmmsDatabase = db ?? {
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      assets,
+      maintenanceTasks: tasks,
+      spareParts: [],
+      disposalItems: [],
+      anydeskEntries: [],
+      cctvEntries: [],
+      radioEntries: [],
+      wifiAuthorizedDevices: [],
+      wifiVouchers: [],
+      helpdeskReports: [],
+      helpdeskTickets: [],
+      googleSheetLinks: [],
+      assetBundles: [],
+    };
+    return buildUnifiedCalendarEvents({
+      db: fallbackDb,
+      maintenanceTasksOverride: filteredTasks,
+      voucherSubmissions,
+      itNotes,
+      cmmsDeltas,
+      improvementProposals,
     });
-
-    return { cells, monthLabel };
-  }, [calendarYear, calendarMonth, filteredTasks]);
+  }, [
+    db,
+    assets,
+    tasks,
+    filteredTasks,
+    voucherSubmissions,
+    itNotes,
+    cmmsDeltas,
+    improvementProposals,
+  ]);
 
   const handleQuickToggleStatus = (task: MaintenanceTask) => {
     const nextStatus: MaintenanceStatus = task.status === 'Done' ? 'Pending' : 'Done';
@@ -1244,179 +1245,23 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
           )}
         </div>
       ) : (
-        /* View 2: Interactive Maintenance Assignment Calendar */
-        <div className="bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 rounded-xl overflow-hidden">
-          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-stone-200 dark:border-stone-800">
-            <div className="flex items-center gap-3">
-              <h2 className="text-sm font-bold text-stone-900 dark:text-stone-100">
-                {calendarData.monthLabel}
-              </h2>
-              <select
-                value={calendarYear}
-                onChange={(e) => setCalendarYear(Number(e.target.value))}
-                aria-label="Select Calendar Year"
-                className="px-2.5 py-1 text-xs font-mono rounded-md border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-950 text-stone-900 dark:text-stone-100"
-              >
-                {yearOptions.map((y) => (
-                  <option key={y} value={y}>
-                    {y}
-                  </option>
-                ))}
-              </select>
-              <div className="inline-flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (calendarMonth === 0) {
-                      setCalendarMonth(11);
-                      setCalendarYear((y) => y - 1);
-                    } else {
-                      setCalendarMonth((m) => m - 1);
-                    }
-                  }}
-                  aria-label="Previous month"
-                  className="p-1.5 rounded-md border border-stone-200 dark:border-stone-700 hover:bg-stone-100 dark:hover:bg-stone-800"
-                >
-                  <ChevronLeft className="w-4 h-4" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const now = new Date();
-                    setCalendarYear(now.getFullYear());
-                    setCalendarMonth(now.getMonth());
-                  }}
-                  className="px-2.5 py-1 text-xs font-medium rounded-md border border-stone-200 dark:border-stone-700 hover:bg-stone-100 dark:hover:bg-stone-800"
-                >
-                  Today
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (calendarMonth === 11) {
-                      setCalendarMonth(0);
-                      setCalendarYear((y) => y + 1);
-                    } else {
-                      setCalendarMonth((m) => m + 1);
-                    }
-                  }}
-                  aria-label="Next month"
-                  className="p-1.5 rounded-md border border-stone-200 dark:border-stone-700 hover:bg-stone-100 dark:hover:bg-stone-800"
-                >
-                  <ChevronRight className="w-4 h-4" />
-                </button>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-4 text-xs text-stone-500 dark:text-stone-400">
-              <span>Click any date cell to assign a new PM work order</span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="w-2.5 h-2.5 rounded-xs bg-emerald-600 inline-block" />
-                Done
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="w-2.5 h-2.5 rounded-xs bg-rose-600 inline-block" />
-                Pending
-              </span>
-            </div>
-          </div>
-
-          {/* Weekday Headers */}
-          <div className="grid grid-cols-7 border-b border-stone-200 dark:border-stone-800 bg-stone-50 dark:bg-stone-800/50 text-[11px] font-semibold uppercase tracking-wider text-stone-500 dark:text-stone-400">
-            {['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map((d) => (
-              <div key={d} className="px-3 py-2 text-center border-r last:border-r-0 border-stone-200 dark:border-stone-800">
-                {d}
-              </div>
-            ))}
-          </div>
-
-          {/* Calendar Cells */}
-          <div className="grid grid-cols-7">
-            {calendarData.cells.map((cell) => {
-              const isToday = cell.dateStr === getLocalDateStr();
-              return (
-                <div
-                  key={cell.dateStr}
-                  onClick={() => openNewWorkOrderModal(cell.dateStr)}
-                  title={`Click to assign PM work order on ${cell.dateStr}`}
-                  className={`min-h-[120px] p-2 border-r border-b border-stone-200 dark:border-stone-800 flex flex-col gap-1.5 transition-colors cursor-pointer ${
-                    cell.inCurrentMonth
-                      ? 'bg-white dark:bg-stone-900 hover:bg-orange-50/40 dark:hover:bg-stone-800/50'
-                      : 'bg-stone-50/70 dark:bg-stone-950/60 text-stone-400 dark:text-stone-600 hover:bg-stone-100/70 dark:hover:bg-stone-900/60'
-                  }`}
-                >
-                  <div className="flex items-center justify-between">
-                    <span
-                      className={`text-xs font-mono tabular-nums font-semibold px-1.5 py-0.5 rounded ${
-                        isToday
-                          ? 'bg-orange-600 text-white'
-                          : cell.inCurrentMonth
-                          ? 'text-stone-700 dark:text-stone-300'
-                          : 'text-stone-400 dark:text-stone-600'
-                      }`}
-                    >
-                      {cell.dayNum}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        openNewWorkOrderModal(cell.dateStr);
-                      }}
-                      title={`Assign maintenance on ${cell.dateStr}`}
-                      className="text-[11px] font-medium text-stone-400 hover:text-orange-600 dark:hover:text-orange-400 px-1 rounded hover:bg-orange-50 dark:hover:bg-orange-950/40 transition-colors"
-                    >
-                      + Assign
-                    </button>
-                  </div>
-
-                  <div className="space-y-1 overflow-y-auto max-h-[92px]">
-                    {cell.tasks.map((task) => {
-                      const quarterPending = pendingQuarterYearKeys.has(
-                        `${task.year}-${task.quarter}`
-                      );
-                      return (
-                        <button
-                          key={task.id}
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setLoggingTask({
-                              ...structuredClone(task),
-                              checklistItems: ensureFullChecklist(task.checklistItems),
-                            });
-                          }}
-                          className={`w-full text-left px-2 py-1 rounded border text-[11px] leading-tight transition-colors ${
-                            task.status === 'Done'
-                              ? 'bg-emerald-50 border-emerald-200 text-emerald-900 hover:bg-emerald-100 dark:bg-emerald-950/40 dark:border-emerald-800/70 dark:text-emerald-200'
-                              : 'bg-rose-50 border-rose-300 text-rose-950 hover:bg-rose-100 dark:bg-rose-950/50 dark:border-rose-800 dark:text-rose-200'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-1 font-mono font-semibold">
-                            <span className="truncate">{task.assetCode}</span>
-                            <span
-                              className={`shrink-0 px-1 rounded text-[10px] ${
-                                quarterPending
-                                  ? 'bg-rose-600 text-white'
-                                  : 'bg-emerald-600/15 text-emerald-800 dark:text-emerald-200'
-                              }`}
-                            >
-                              {task.quarter}
-                            </span>
-                          </div>
-                          <div className="flex items-center justify-between gap-1 text-[10px] opacity-85 mt-0.5">
-                            <span className="truncate">{task.equipmentName}</span>
-                            <span className="shrink-0 font-medium">{task.technician}</span>
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </div>
+        /* View 2: Unified Color-Coded Operations & Maintenance Calendar */
+        <UnifiedCalendarView
+          events={unifiedCalendarEvents}
+          calendarYear={calendarYear}
+          calendarMonth={calendarMonth}
+          onChangeYear={setCalendarYear}
+          onChangeMonth={setCalendarMonth}
+          externalSearchQuery={searchQuery}
+          onAssignPm={(dateStr) => openNewWorkOrderModal(dateStr)}
+          onSelectPmTask={(task) =>
+            setLoggingTask({
+              ...structuredClone(task),
+              checklistItems: ensureFullChecklist(task.checklistItems),
+            })
+          }
+          onNavigateModule={onNavigateModule}
+        />
       )}
 
       {/* New Work Order Modal — Exact INF-SUP-PRMC-2025 PDF Sheet Layout */}

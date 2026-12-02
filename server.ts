@@ -2288,6 +2288,25 @@ async function startServer(): Promise<void> {
     next();
   });
 
+  app.use('/api', (req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+    } else {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+    }
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Authorization, x-monitor-secret'
+    );
+    if (req.method === 'OPTIONS') {
+      return res.status(204).end();
+    }
+    next();
+  });
+
   const httpServer = http.createServer(app);
   const wss = new WebSocketServer({ server: httpServer, path: '/ws/team' });
 
@@ -3206,6 +3225,10 @@ async function startServer(): Promise<void> {
         });
     }, 30 * 60 * 1000);
   }
+
+  app.all('/api/*', (_req: Request, res: Response) => {
+    return res.status(404).json({ error: 'API endpoint not found.' });
+  });
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');

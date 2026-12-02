@@ -357,7 +357,8 @@ export type ActiveModule =
   | 'parts'
   | 'comms'
   | 'team'
-  | 'helpdesk';
+  | 'helpdesk'
+  | 'calendar';
 
 export interface GlobalSearchResult {
   id: string;

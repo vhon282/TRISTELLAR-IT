@@ -1,0 +1,881 @@
+import { createClient } from 'npm:@supabase/supabase-js@2';
+import { GoogleGenAI, Type, type Content, type FunctionDeclaration } from 'npm:@google/genai@2.4.0';
+
+const CORS_HEADERS: Record<string, string> = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+  'Access-Control-Allow-Methods': 'POST, OPTIONS',
+};
+
+function jsonResponse(payload: unknown, status = 200): Response {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: {
+      ...CORS_HEADERS,
+      'Content-Type': 'application/json',
+    },
+  });
+}
+
+type AgentChatId =
+  | 'all'
+  | 'assets-fleet'
+  | 'preventive-maint'
+  | 'helpdesk-triage'
+  | 'parts-disposal'
+  | 'wifi-portal'
+  | 'comms-handover'
+  | 'research-agent';
+
+interface AgentExecutedAction {
+  tool: string;
+  summary: string;
+  affectedCount: number;
+  items?: string[];
+}
+
+const AGENT_PERSONAS: Record<
+  AgentChatId,
+  { name: string; role: string; guidance: string }
+> = {
+  all: {
+    name: 'CMMS Operations Coordinator',
+    role: 'Cross-Station Telemetry & IT Operations Lead',
+    guidance:
+      'Provide unified answers spanning assets, preventive maintenance, helpdesk tickets, spare parts, Ruijie Wi-Fi vouchers, team handover notes, and active delta alerts.',
+  },
+  'assets-fleet': {
+    name: 'Asset & Fleet Agent',
+    role: 'Hardware Registry & CMMS Snapshot Specialist',
+    guidance:
+      'Focus on hardware asset inventory, branch distribution, operational statuses (OPERATIONAL, MAINTENANCE, DEGRADED, DOWN, RETIRED), conditions, and assigned custodians.',
+  },
+  'preventive-maint': {
+    name: 'Preventive Maint. Agent',
+    role: 'Quarterly PM & Condition Audits Specialist',
+    guidance:
+      'Focus on preventive maintenance work orders, Q1-Q4 completion progress, Pending vs Done counts, technician workloads, scheduled dates, and upcoming inspections.',
+  },
+  'helpdesk-triage': {
+    name: 'Helpdesk Triage Agent',
+    role: 'Branch Tickets & SLA Escalations Specialist',
+    guidance:
+      'Focus on helpdesk ticket volume, recurring categories, open/pending tickets, resolution trends, and branch escalation bottlenecks.',
+  },
+  'parts-disposal': {
+    name: 'Parts & Disposal Agent',
+    role: 'Urgent Spares & Asset Turnovers Specialist',
+    guidance:
+      'Focus on spare parts stock levels, zero-stock or urgent procurement requests, and disposal/keep asset decisions.',
+  },
+  'wifi-portal': {
+    name: 'Wi-Fi Portal Agent',
+    role: 'Ruijie Voucher Check-Ins & Authorized Devices Specialist',
+    guidance:
+      'Focus on Ruijie Wi-Fi voucher inventory (Available vs Used), employee device authorizations, and recent captive portal voucher registrations.',
+  },
+  'comms-handover': {
+    name: 'Comms & Handover Agent',
+    role: 'Team Chat, IT Notes & Remote Comms Directory Specialist',
+    guidance:
+      'Focus on recent IT shift handover notes, team chat highlights, AnyDesk IDs, CCTV cameras, and two-way radio channels.',
+  },
+  'research-agent': {
+    name: 'Improvement Research Agent',
+    role: 'Continuous CMMS Optimization & Reliability Researcher',
+    guidance:
+      'Focus on diagnosing recurring bottlenecks across CMMS metrics, reviewing existing improvement proposals, and suggesting actionable engineering or operational upgrades.',
+  },
+};
+
+const AGENT_READ_TOOLS: FunctionDeclaration[] = [
+  {
+    name: 'search_pm_tasks',
+    description:
+      'Search all Preventive Maintenance work orders in the live CMMS database by year, quarter, status, branchLocation, seqPrefix, or keyword.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        year: { type: Type.NUMBER, description: 'Filter by PM year (e.g. 2026, 2030).' },
+        quarter: { type: Type.STRING, description: 'Filter by quarter: Q1, Q2, Q3, or Q4.' },
+        status: { type: Type.STRING, description: 'Filter by status: Pending or Done.' },
+        branchLocation: { type: Type.STRING, description: 'Filter by branch.' },
+        seqPrefix: { type: Type.STRING, description: 'Filter by seqNumber prefix.' },
+        query: { type: Type.STRING, description: 'Keyword matching seqNumber, assetCode, equipmentName, or technician.' },
+        limit: { type: Type.NUMBER, description: 'Maximum rows to return (default 60).' },
+      },
+    },
+  },
+  {
+    name: 'search_assets',
+    description: 'Search hardware assets in the live CMMS registry.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: { type: Type.STRING, description: 'Keyword matching assetCode, equipmentName, serialNumber, or assignedTo.' },
+        branchLocation: { type: Type.STRING, description: 'Filter by branch.' },
+        operationalStatus: { type: Type.STRING, description: 'OPERATIONAL, DEGRADED, DOWN, MAINTENANCE, or RETIRED.' },
+        category: { type: Type.STRING, description: 'Computer, Printer, or Peripherals.' },
+        limit: { type: Type.NUMBER, description: 'Maximum rows to return (default 40).' },
+      },
+    },
+  },
+  {
+    name: 'search_spare_parts',
+    description: 'Search spare parts inventory by keyword, urgent flag, or low stock.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: { type: Type.STRING, description: 'Keyword matching part item, type, or description.' },
+        isUrgent: { type: Type.BOOLEAN, description: 'Only return urgent spare parts if true.' },
+        lowStockOnly: { type: Type.BOOLEAN, description: 'Only return parts with stockLeft <= 2 if true.' },
+        limit: { type: Type.NUMBER, description: 'Maximum rows to return (default 40).' },
+      },
+    },
+  },
+];
+
+const AGENT_WRITE_TOOLS: FunctionDeclaration[] = [
+  {
+    name: 'delete_pm_tasks',
+    description: 'Delete specific Preventive Maintenance work orders from the live CMMS database.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        seqNumbers: { type: Type.ARRAY, items: { type: Type.STRING }, description: 'Exact PM work order sequence numbers to delete.' },
+        taskIds: { type: Type.ARRAY, items: { type: Type.STRING }, description: 'Exact task IDs to delete.' },
+        year: { type: Type.NUMBER, description: 'Optional year filter.' },
+        quarter: { type: Type.STRING, description: 'Optional quarter filter (Q1..Q4).' },
+        status: { type: Type.STRING, description: 'Optional status filter (Pending or Done).' },
+      },
+    },
+  },
+  {
+    name: 'update_pm_tasks',
+    description: 'Update status, scheduledDate, actualDate, technician, or remarks on specified PM work orders.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        seqNumbers: { type: Type.ARRAY, items: { type: Type.STRING }, description: 'Exact PM sequence numbers.' },
+        taskIds: { type: Type.ARRAY, items: { type: Type.STRING }, description: 'Exact task IDs.' },
+        status: { type: Type.STRING, description: 'New status: Pending or Done.' },
+        scheduledDate: { type: Type.STRING, description: 'YYYY-MM-DD scheduled date.' },
+        actualDate: { type: Type.STRING, description: 'YYYY-MM-DD completion date.' },
+        technician: { type: Type.STRING, description: 'Technician name: Mac, Francis, or Vhon.' },
+        remarks: { type: Type.STRING, description: 'Optional updated remarks.' },
+      },
+    },
+  },
+  {
+    name: 'update_asset',
+    description: 'Update operationalStatus, condition, assignedTo, lastMaintenanceDate, or notes for a specific CMMS asset.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        assetCode: { type: Type.STRING, description: 'Exact assetCode.' },
+        assetId: { type: Type.STRING, description: 'Exact asset id.' },
+        operationalStatus: { type: Type.STRING, description: 'OPERATIONAL, DEGRADED, DOWN, MAINTENANCE, or RETIRED.' },
+        condition: { type: Type.STRING, description: 'GOOD, FAIR, POOR, or BAD.' },
+        assignedTo: { type: Type.STRING, description: 'Assigned custodian name.' },
+        lastMaintenanceDate: { type: Type.STRING, description: 'YYYY-MM-DD date.' },
+        notes: { type: Type.STRING, description: 'Updated asset notes.' },
+      },
+    },
+  },
+  {
+    name: 'update_spare_part',
+    description: 'Update stockLeft, requestQuantity, isUrgent, or notes for a spare part in CMMS.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        partId: { type: Type.STRING, description: 'Exact spare part id.' },
+        item: { type: Type.STRING, description: 'Spare part item name to match.' },
+        stockLeft: { type: Type.NUMBER, description: 'New stock count on hand.' },
+        requestQuantity: { type: Type.NUMBER, description: 'New requested quantity.' },
+        isUrgent: { type: Type.BOOLEAN, description: 'Mark urgent true/false.' },
+        notes: { type: Type.STRING, description: 'Updated notes.' },
+      },
+    },
+  },
+  {
+    name: 'create_it_note',
+    description: 'Create a new IT team handover, incident, maintenance, or runbook note.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        title: { type: Type.STRING, description: 'Concise note title.' },
+        content: { type: Type.STRING, description: 'Detailed note body.' },
+        category: { type: Type.STRING, description: 'Handover, Runbook, Incident, Maintenance, or Config.' },
+        branchLocation: { type: Type.STRING, description: 'Branch name or All Branches.' },
+        pinned: { type: Type.BOOLEAN, description: 'Pin note to top if true.' },
+      },
+      required: ['title', 'content'],
+    },
+  },
+  {
+    name: 'update_delta_alerts',
+    description: 'Acknowledge or resolve unacknowledged CMMS delta monitor alerts.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        status: { type: Type.STRING, description: 'acknowledged or resolved.' },
+        severity: { type: Type.STRING, description: 'Optional severity filter.' },
+        category: { type: Type.STRING, description: 'Optional category filter.' },
+      },
+      required: ['status'],
+    },
+  },
+];
+
+async function loadCmmsPayload(
+  client: ReturnType<typeof createClient>
+): Promise<Record<string, unknown>> {
+  const { data, error } = await client
+    .from('cmms_state')
+    .select('payload')
+    .eq('id', 1)
+    .maybeSingle();
+  if (error) throw new Error(`Failed to read cmms_state: ${error.message}`);
+  return data?.payload && typeof data.payload === 'object'
+    ? (data.payload as Record<string, unknown>)
+    : {};
+}
+
+async function saveCmmsPayload(
+  client: ReturnType<typeof createClient>,
+  payload: Record<string, unknown>,
+  operatorUserId: string
+): Promise<void> {
+  const { error } = await client.from('cmms_state').upsert({
+    id: 1,
+    payload: { ...payload, updatedAt: new Date().toISOString() },
+    updated_by: operatorUserId,
+  });
+  if (error) throw new Error(`Failed to save cmms_state: ${error.message}`);
+}
+
+async function executeTool(params: {
+  client: ReturnType<typeof createClient>;
+  operatorUserId: string;
+  operatorName: string;
+  allowWriteActions: boolean;
+  toolName: string;
+  args: Record<string, unknown>;
+  executedActions: AgentExecutedAction[];
+}): Promise<Record<string, unknown>> {
+  const {
+    client,
+    operatorUserId,
+    operatorName,
+    allowWriteActions,
+    toolName,
+    args,
+    executedActions,
+  } = params;
+
+  const writeTools = new Set([
+    'delete_pm_tasks',
+    'update_pm_tasks',
+    'update_asset',
+    'update_spare_part',
+    'create_it_note',
+    'update_delta_alerts',
+  ]);
+  if (writeTools.has(toolName) && !allowWriteActions) {
+    return {
+      ok: false,
+      error: 'Write authorization is off (Read-Only mode). Enable Edits Authorized to modify CMMS records.',
+    };
+  }
+
+  if (toolName === 'search_pm_tasks') {
+    const payload = await loadCmmsPayload(client);
+    const tasks = Array.isArray(payload.maintenanceTasks)
+      ? (payload.maintenanceTasks as Record<string, unknown>[])
+      : [];
+    const yearFilter = args.year !== undefined ? Number(args.year) : null;
+    const quarterFilter = typeof args.quarter === 'string' ? args.quarter.trim().toUpperCase() : '';
+    const statusFilter = typeof args.status === 'string' ? args.status.trim().toLowerCase() : '';
+    const branchFilter = typeof args.branchLocation === 'string' ? args.branchLocation.trim().toLowerCase() : '';
+    const seqPrefix = typeof args.seqPrefix === 'string' ? args.seqPrefix.trim().toUpperCase() : '';
+    const query = typeof args.query === 'string' ? args.query.trim().toLowerCase() : '';
+    const limit = Math.min(100, Math.max(1, Number(args.limit) || 60));
+
+    const matched = tasks.filter((t) => {
+      if (yearFilter !== null && Number.isFinite(yearFilter) && Number(t.year) !== yearFilter) return false;
+      if (quarterFilter && String(t.quarter || '').toUpperCase() !== quarterFilter) return false;
+      if (statusFilter && String(t.status || '').toLowerCase() !== statusFilter) return false;
+      if (branchFilter && !String(t.branchLocation || '').toLowerCase().includes(branchFilter)) return false;
+      if (seqPrefix && !String(t.seqNumber || '').toUpperCase().startsWith(seqPrefix)) return false;
+      if (query) {
+        const hay = [t.seqNumber, t.assetCode, t.equipmentName, t.branchLocation, t.technician, t.remarks]
+          .map((v) => String(v || '').toLowerCase())
+          .join(' ');
+        if (!hay.includes(query)) return false;
+      }
+      return true;
+    });
+
+    return {
+      totalMatching: matched.length,
+      tasks: matched.slice(0, limit).map((t) => ({
+        id: t.id,
+        seqNumber: t.seqNumber,
+        assetCode: t.assetCode,
+        equipmentName: t.equipmentName,
+        branchLocation: t.branchLocation,
+        year: t.year,
+        quarter: t.quarter,
+        status: t.status,
+        scheduledDate: t.scheduledDate,
+        actualDate: t.actualDate,
+        technician: t.technician,
+      })),
+    };
+  }
+
+  if (toolName === 'search_assets') {
+    const payload = await loadCmmsPayload(client);
+    const assets = Array.isArray(payload.assets) ? (payload.assets as Record<string, unknown>[]) : [];
+    const query = typeof args.query === 'string' ? args.query.trim().toLowerCase() : '';
+    const branch = typeof args.branchLocation === 'string' ? args.branchLocation.trim().toLowerCase() : '';
+    const opStatus = typeof args.operationalStatus === 'string' ? args.operationalStatus.trim().toUpperCase() : '';
+    const category = typeof args.category === 'string' ? args.category.trim().toLowerCase() : '';
+    const limit = Math.min(80, Math.max(1, Number(args.limit) || 40));
+
+    const matched = assets.filter((a) => {
+      if (branch && !String(a.branchLocation || '').toLowerCase().includes(branch)) return false;
+      if (opStatus && String(a.operationalStatus || '').toUpperCase() !== opStatus) return false;
+      if (category && String(a.category || '').toLowerCase() !== category) return false;
+      if (query) {
+        const hay = [a.assetCode, a.equipmentName, a.serialNumber, a.assignedTo, a.brand, a.model]
+          .map((v) => String(v || '').toLowerCase())
+          .join(' ');
+        if (!hay.includes(query)) return false;
+      }
+      return true;
+    });
+
+    return { totalMatching: matched.length, assets: matched.slice(0, limit) };
+  }
+
+  if (toolName === 'search_spare_parts') {
+    const payload = await loadCmmsPayload(client);
+    const parts = Array.isArray(payload.spareParts) ? (payload.spareParts as Record<string, unknown>[]) : [];
+    const query = typeof args.query === 'string' ? args.query.trim().toLowerCase() : '';
+    const isUrgent = args.isUrgent === true;
+    const lowStockOnly = args.lowStockOnly === true;
+    const limit = Math.min(80, Math.max(1, Number(args.limit) || 40));
+
+    const matched = parts.filter((p) => {
+      if (isUrgent && !p.isUrgent) return false;
+      if (lowStockOnly && Number(p.stockLeft ?? 0) > 2) return false;
+      if (query) {
+        const hay = [p.item, p.type, p.description, p.notes]
+          .map((v) => String(v || '').toLowerCase())
+          .join(' ');
+        if (!hay.includes(query)) return false;
+      }
+      return true;
+    });
+
+    return { totalMatching: matched.length, parts: matched.slice(0, limit) };
+  }
+
+  if (toolName === 'delete_pm_tasks') {
+    const seqSet = new Set(
+      Array.isArray(args.seqNumbers)
+        ? args.seqNumbers.map((s) => String(s || '').trim().toUpperCase()).filter(Boolean)
+        : []
+    );
+    const idSet = new Set(
+      Array.isArray(args.taskIds)
+        ? args.taskIds.map((s) => String(s || '').trim()).filter(Boolean)
+        : []
+    );
+    const yearFilter = args.year !== undefined ? Number(args.year) : null;
+    const quarterFilter = typeof args.quarter === 'string' ? args.quarter.trim().toUpperCase() : '';
+    const statusFilter = typeof args.status === 'string' ? args.status.trim().toLowerCase() : '';
+
+    if (seqSet.size === 0 && idSet.size === 0 && !(yearFilter !== null && Number.isFinite(yearFilter))) {
+      return { ok: false, error: 'Specify seqNumbers, taskIds, or year before deleting PM work orders.' };
+    }
+
+    const payload = await loadCmmsPayload(client);
+    const tasks = Array.isArray(payload.maintenanceTasks)
+      ? (payload.maintenanceTasks as Record<string, unknown>[])
+      : [];
+
+    const deletedLabels: string[] = [];
+    const remaining = tasks.filter((t) => {
+      const seq = String(t.seqNumber || '').trim().toUpperCase();
+      const id = String(t.id || '').trim();
+      let match =
+        seqSet.size > 0 || idSet.size > 0
+          ? seqSet.has(seq) || idSet.has(id)
+          : yearFilter !== null && Number(t.year) === yearFilter;
+      if (match && yearFilter !== null && Number.isFinite(yearFilter) && Number(t.year) !== yearFilter) match = false;
+      if (match && quarterFilter && String(t.quarter || '').toUpperCase() !== quarterFilter) match = false;
+      if (match && statusFilter && String(t.status || '').toLowerCase() !== statusFilter) match = false;
+
+      if (match) {
+        deletedLabels.push(String(t.seqNumber || t.assetCode || t.id));
+        return false;
+      }
+      return true;
+    });
+
+    if (deletedLabels.length === 0) {
+      return { ok: true, deletedCount: 0, message: 'No matching PM work orders found.' };
+    }
+
+    payload.maintenanceTasks = remaining;
+    await saveCmmsPayload(client, payload, operatorUserId);
+    executedActions.push({
+      tool: 'delete_pm_tasks',
+      summary: `Deleted ${deletedLabels.length} PM work order(s)`,
+      affectedCount: deletedLabels.length,
+      items: deletedLabels.slice(0, 12),
+    });
+    return { ok: true, deletedCount: deletedLabels.length, deletedSeqNumbers: deletedLabels };
+  }
+
+  if (toolName === 'update_pm_tasks') {
+    const seqSet = new Set(
+      Array.isArray(args.seqNumbers)
+        ? args.seqNumbers.map((s) => String(s || '').trim().toUpperCase()).filter(Boolean)
+        : []
+    );
+    const idSet = new Set(
+      Array.isArray(args.taskIds)
+        ? args.taskIds.map((s) => String(s || '').trim()).filter(Boolean)
+        : []
+    );
+    if (seqSet.size === 0 && idSet.size === 0) {
+      return { ok: false, error: 'Provide seqNumbers or taskIds to update PM work orders.' };
+    }
+
+    const payload = await loadCmmsPayload(client);
+    const tasks = Array.isArray(payload.maintenanceTasks)
+      ? (payload.maintenanceTasks as Record<string, unknown>[])
+      : [];
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const updatedLabels: string[] = [];
+
+    payload.maintenanceTasks = tasks.map((t) => {
+      const seq = String(t.seqNumber || '').trim().toUpperCase();
+      const id = String(t.id || '').trim();
+      if (!seqSet.has(seq) && !idSet.has(id)) return t;
+      const next = { ...t };
+      if (args.status === 'Done' || args.status === 'Pending') {
+        next.status = args.status;
+        if (args.status === 'Done' && !next.actualDate && typeof args.actualDate !== 'string') {
+          next.actualDate = todayIso;
+        }
+        if (args.status === 'Pending') next.actualDate = '';
+      }
+      if (typeof args.scheduledDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(args.scheduledDate.trim())) {
+        next.scheduledDate = args.scheduledDate.trim();
+      }
+      if (typeof args.actualDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(args.actualDate.trim())) {
+        next.actualDate = args.actualDate.trim();
+      }
+      if (args.technician === 'Mac' || args.technician === 'Francis' || args.technician === 'Vhon') {
+        next.technician = args.technician;
+      }
+      if (typeof args.remarks === 'string') {
+        next.remarks = args.remarks.trim();
+      }
+      updatedLabels.push(String(next.seqNumber || next.assetCode || next.id));
+      return next;
+    });
+
+    if (updatedLabels.length === 0) {
+      return { ok: true, updatedCount: 0, message: 'No matching PM work orders found.' };
+    }
+
+    await saveCmmsPayload(client, payload, operatorUserId);
+    executedActions.push({
+      tool: 'update_pm_tasks',
+      summary: `Updated ${updatedLabels.length} PM work order(s)`,
+      affectedCount: updatedLabels.length,
+      items: updatedLabels.slice(0, 12),
+    });
+    return { ok: true, updatedCount: updatedLabels.length, updatedSeqNumbers: updatedLabels };
+  }
+
+  if (toolName === 'update_asset') {
+    const code = typeof args.assetCode === 'string' ? args.assetCode.trim().toUpperCase() : '';
+    const id = typeof args.assetId === 'string' ? args.assetId.trim() : '';
+    if (!code && !id) return { ok: false, error: 'Provide assetCode or assetId.' };
+
+    const payload = await loadCmmsPayload(client);
+    const assets = Array.isArray(payload.assets) ? (payload.assets as Record<string, unknown>[]) : [];
+    const updatedItems: string[] = [];
+
+    payload.assets = assets.map((a) => {
+      const matches = (code && String(a.assetCode || '').trim().toUpperCase() === code) || (id && String(a.id || '').trim() === id);
+      if (!matches) return a;
+      const next = { ...a };
+      if (typeof args.operationalStatus === 'string') next.operationalStatus = args.operationalStatus.trim().toUpperCase();
+      if (typeof args.condition === 'string') next.condition = args.condition.trim().toUpperCase();
+      if (typeof args.assignedTo === 'string') next.assignedTo = args.assignedTo.trim();
+      if (typeof args.lastMaintenanceDate === 'string') next.lastMaintenanceDate = args.lastMaintenanceDate.trim();
+      if (typeof args.notes === 'string') next.notes = args.notes.trim();
+      updatedItems.push(`${String(next.assetCode || next.id)} (${String(next.operationalStatus || '')})`);
+      return next;
+    });
+
+    if (updatedItems.length === 0) return { ok: true, updatedCount: 0, message: 'No matching asset found.' };
+    await saveCmmsPayload(client, payload, operatorUserId);
+    executedActions.push({
+      tool: 'update_asset',
+      summary: `Updated asset ${updatedItems[0]}`,
+      affectedCount: updatedItems.length,
+      items: updatedItems,
+    });
+    return { ok: true, updatedCount: updatedItems.length, items: updatedItems };
+  }
+
+  if (toolName === 'update_spare_part') {
+    const partId = typeof args.partId === 'string' ? args.partId.trim() : '';
+    const itemName = typeof args.item === 'string' ? args.item.trim().toLowerCase() : '';
+    if (!partId && !itemName) return { ok: false, error: 'Provide partId or item name.' };
+
+    const payload = await loadCmmsPayload(client);
+    const parts = Array.isArray(payload.spareParts) ? (payload.spareParts as Record<string, unknown>[]) : [];
+    const updatedItems: string[] = [];
+
+    payload.spareParts = parts.map((p) => {
+      const matches = (partId && String(p.id || '') === partId) || (itemName && String(p.item || '').toLowerCase().includes(itemName));
+      if (!matches) return p;
+      const next = { ...p };
+      if (args.stockLeft !== undefined && Number.isFinite(Number(args.stockLeft))) next.stockLeft = Math.max(0, Number(args.stockLeft));
+      if (args.requestQuantity !== undefined && Number.isFinite(Number(args.requestQuantity))) next.requestQuantity = Math.max(0, Number(args.requestQuantity));
+      if (typeof args.isUrgent === 'boolean') next.isUrgent = args.isUrgent;
+      if (typeof args.notes === 'string') next.notes = args.notes.trim();
+      updatedItems.push(String(next.item || next.id));
+      return next;
+    });
+
+    if (updatedItems.length === 0) return { ok: true, updatedCount: 0, message: 'No matching spare part found.' };
+    await saveCmmsPayload(client, payload, operatorUserId);
+    executedActions.push({
+      tool: 'update_spare_part',
+      summary: `Updated spare part ${updatedItems[0]}`,
+      affectedCount: updatedItems.length,
+      items: updatedItems,
+    });
+    return { ok: true, updatedCount: updatedItems.length, items: updatedItems };
+  }
+
+  if (toolName === 'create_it_note') {
+    const title = typeof args.title === 'string' ? args.title.trim().slice(0, 140) : '';
+    const content = typeof args.content === 'string' ? args.content.trim().slice(0, 4000) : '';
+    if (!title || !content) return { ok: false, error: 'Both title and content are required.' };
+
+    const nowIso = new Date().toISOString();
+    const noteId = `note-agent-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const category = typeof args.category === 'string' && args.category.trim() ? args.category.trim() : 'Handover';
+    const branchLocation = typeof args.branchLocation === 'string' && args.branchLocation.trim() ? args.branchLocation.trim() : 'All Branches';
+
+    const { error } = await client.from('it_notes').insert({
+      id: noteId,
+      title,
+      content,
+      category,
+      branch_location: branchLocation,
+      asset_code: null,
+      author: operatorName || 'IT Operator',
+      pinned: args.pinned === true,
+      created_at: nowIso,
+      updated_at: nowIso,
+    });
+    if (error) return { ok: false, error: `Failed to save IT note: ${error.message}` };
+
+    executedActions.push({
+      tool: 'create_it_note',
+      summary: `Created ${category} note "${title}"`,
+      affectedCount: 1,
+      items: [title],
+    });
+    return { ok: true, id: noteId, title, category, branchLocation };
+  }
+
+  if (toolName === 'update_delta_alerts') {
+    const targetStatus = args.status === 'resolved' ? 'resolved' : 'acknowledged';
+    const severityFilter = typeof args.severity === 'string' ? args.severity.trim().toLowerCase() : '';
+    const categoryFilter = typeof args.category === 'string' ? args.category.trim().toLowerCase() : '';
+
+    let q = client.from('cmms_deltas').select('id, severity, category').eq('status', 'unacknowledged');
+    if (severityFilter) q = q.eq('severity', severityFilter);
+    const { data: rows, error: fetchErr } = await q.limit(100);
+    if (fetchErr) return { ok: false, error: `Failed to load delta alerts: ${fetchErr.message}` };
+
+    const targetIds = (rows ?? [])
+      .filter((r) => (categoryFilter ? String(r.category || '').toLowerCase().includes(categoryFilter) : true))
+      .map((r) => String(r.id));
+
+    if (targetIds.length === 0) return { ok: true, updatedCount: 0, message: 'No matching unacknowledged alerts.' };
+
+    const nowIso = new Date().toISOString();
+    const { error: updateErr } = await client
+      .from('cmms_deltas')
+      .update({
+        status: targetStatus,
+        acknowledged_by: operatorName || 'IT Operator',
+        acknowledged_at: nowIso,
+        updated_at: nowIso,
+      })
+      .in('id', targetIds);
+    if (updateErr) return { ok: false, error: `Failed to update delta alerts: ${updateErr.message}` };
+
+    executedActions.push({
+      tool: 'update_delta_alerts',
+      summary: `Marked ${targetIds.length} delta alert(s) as ${targetStatus}`,
+      affectedCount: targetIds.length,
+    });
+    return { ok: true, updatedCount: targetIds.length, status: targetStatus };
+  }
+
+  return { ok: false, error: `Unknown tool: ${toolName}` };
+}
+
+Deno.serve(async (req: Request) => {
+  if (req.method === 'OPTIONS') {
+    return new Response('ok', { headers: CORS_HEADERS });
+  }
+
+  try {
+    const supabaseUrl = Deno.env.get('SUPABASE_URL') || '';
+    const supabaseAnonKey = Deno.env.get('SUPABASE_ANON_KEY') || '';
+    const geminiApiKey = (Deno.env.get('GEMINI_API_KEY') || Deno.env.get('GOOGLE_API_KEY') || '').trim();
+
+    if (!supabaseUrl || !supabaseAnonKey) {
+      return jsonResponse({ error: 'Supabase environment variables are missing in Edge Function.' }, 500);
+    }
+    if (!geminiApiKey) {
+      return jsonResponse({ error: 'GEMINI_API_KEY secret is not configured in Supabase Edge Function Secrets.' }, 500);
+    }
+
+    const authHeader = req.headers.get('Authorization') || '';
+    if (!authHeader.toLowerCase().startsWith('bearer ')) {
+      return jsonResponse({ error: 'Unauthorized: missing Supabase session token.' }, 401);
+    }
+
+    const dbClient = createClient(supabaseUrl, supabaseAnonKey, {
+      global: { headers: { Authorization: authHeader } },
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
+
+    const { data: userData, error: authErr } = await dbClient.auth.getUser();
+    if (authErr || !userData.user) {
+      return jsonResponse({ error: 'Unauthorized: invalid or expired Supabase session.' }, 401);
+    }
+
+    const operatorUserId = userData.user.id;
+    const metaName =
+      typeof userData.user.user_metadata?.full_name === 'string'
+        ? userData.user.user_metadata.full_name.trim()
+        : '';
+    const operatorName = metaName || userData.user.email || 'IT Operator';
+
+    const body = (await req.json().catch(() => ({}))) as {
+      agentId?: unknown;
+      agent?: unknown;
+      message?: unknown;
+      history?: unknown;
+      allowWriteActions?: unknown;
+    };
+
+    const rawAgent = String(body.agentId || body.agent || 'all').trim() as AgentChatId;
+    const agentId: AgentChatId = Object.prototype.hasOwnProperty.call(AGENT_PERSONAS, rawAgent)
+      ? rawAgent
+      : 'all';
+    const persona = AGENT_PERSONAS[agentId];
+    const allowWriteActions = body.allowWriteActions !== false;
+
+    const userMessage = typeof body.message === 'string' ? body.message.trim().slice(0, 1500) : '';
+    if (!userMessage) {
+      return jsonResponse({ error: 'Message cannot be empty.' }, 400);
+    }
+
+    const rawHistory = Array.isArray(body.history) ? body.history : [];
+    const formattedHistory: Content[] = rawHistory
+      .filter((item): item is { role?: unknown; text?: unknown } => Boolean(item && typeof item === 'object'))
+      .slice(-12)
+      .map((item) => {
+        const role: 'user' | 'model' = item.role === 'model' ? 'model' : 'user';
+        const text = typeof item.text === 'string' ? item.text.trim().slice(0, 2000) : '';
+        return { role, parts: [{ text }] };
+      })
+      .filter((item) => Boolean(item.parts?.[0]?.text));
+
+    const [stateRes, deltasRes, researchRes] = await Promise.all([
+      dbClient.from('cmms_state').select('payload, updated_at').eq('id', 1).maybeSingle(),
+      dbClient
+        .from('cmms_deltas')
+        .select('source_table, category, severity, title, summary, status, detected_at')
+        .order('detected_at', { ascending: false })
+        .limit(15),
+      dbClient
+        .from('improvement_research')
+        .select('focus_area, priority, title, recommendation, status')
+        .order('created_at', { ascending: false })
+        .limit(8),
+    ]);
+
+    const payload =
+      stateRes.data?.payload && typeof stateRes.data.payload === 'object'
+        ? (stateRes.data.payload as Record<string, unknown>)
+        : {};
+    const assets = Array.isArray(payload.assets) ? (payload.assets as Record<string, unknown>[]) : [];
+    const tasks = Array.isArray(payload.maintenanceTasks) ? (payload.maintenanceTasks as Record<string, unknown>[]) : [];
+    const parts = Array.isArray(payload.spareParts) ? (payload.spareParts as Record<string, unknown>[]) : [];
+    const vouchers = Array.isArray(payload.wifiVouchers) ? (payload.wifiVouchers as Record<string, unknown>[]) : [];
+    const tickets = Array.isArray(payload.helpdeskTickets) ? (payload.helpdeskTickets as Record<string, unknown>[]) : [];
+
+    const contextSnapshot = {
+      snapshotUpdatedAt: stateRes.data?.updated_at || payload.updatedAt || null,
+      counts: {
+        assets: assets.length,
+        pmTasks: tasks.length,
+        pmPending: tasks.filter((t) => t.status === 'Pending').length,
+        pmDone: tasks.filter((t) => t.status === 'Done').length,
+        spareParts: parts.length,
+        helpdeskTickets: tickets.length,
+        wifiVouchers: vouchers.length,
+      },
+      pendingPmSample: tasks.filter((t) => t.status === 'Pending').slice(0, 20),
+      attentionAssets: assets.filter((a) => a.operationalStatus !== 'OPERATIONAL').slice(0, 20),
+      urgentParts: parts.filter((p) => p.isUrgent || Number(p.stockLeft ?? 0) <= 2).slice(0, 15),
+      recentTickets: tickets.slice(0, 15),
+      recentDeltas: deltasRes.data ?? [],
+      recentResearch: researchRes.data ?? [],
+    };
+
+    const ai = new GoogleGenAI({
+      apiKey: geminiApiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+
+    const authInstruction = allowWriteActions
+      ? `Operator Write Authorization: GRANTED for "${operatorName}". Use the provided search and write tools directly whenever needed.`
+      : 'Operator Write Authorization: READ-ONLY MODE. Use read/search tools and tell the operator to enable Edits Authorized to apply changes.';
+
+    const systemInstruction = [
+      `You are ${persona.name} (${persona.role}) inside the TRISTELLAR IT DEPT. CMMS workspace.`,
+      persona.guidance,
+      authInstruction,
+      'Always ground answers in the live CMMS snapshot and tool results.',
+      '',
+      `Live CMMS Operational Snapshot (${new Date().toISOString()}):`,
+      JSON.stringify(contextSnapshot),
+    ].join('\n');
+
+    const activeTools = [
+      {
+        functionDeclarations: allowWriteActions
+          ? [...AGENT_READ_TOOLS, ...AGENT_WRITE_TOOLS]
+          : AGENT_READ_TOOLS,
+      },
+    ];
+
+    const contents: Content[] = [
+      ...formattedHistory,
+      { role: 'user', parts: [{ text: userMessage }] },
+    ];
+
+    const executedActions: AgentExecutedAction[] = [];
+    let finalResponseText = '';
+
+    for (let step = 0; step < 5; step++) {
+      let stepResponse;
+      try {
+        stepResponse = await ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents,
+          config: { systemInstruction, tools: activeTools },
+        });
+      } catch {
+        stepResponse = await ai.models.generateContent({
+          model: 'gemini-3.1-flash-lite',
+          contents,
+          config: { systemInstruction, tools: activeTools },
+        });
+      }
+
+      const modelContent = stepResponse.candidates?.[0]?.content;
+      const functionCalls = stepResponse.functionCalls ?? [];
+
+      if (functionCalls.length === 0) {
+        finalResponseText = (stepResponse.text || '').trim();
+        break;
+      }
+
+      if (modelContent) contents.push(modelContent);
+
+      const responseParts = [];
+      for (const call of functionCalls) {
+        const callName = call.name || '';
+        const callArgs = call.args && typeof call.args === 'object' ? (call.args as Record<string, unknown>) : {};
+        let toolOutput: Record<string, unknown>;
+        try {
+          toolOutput = await executeTool({
+            client: dbClient,
+            operatorUserId,
+            operatorName,
+            allowWriteActions,
+            toolName: callName,
+            args: callArgs,
+            executedActions,
+          });
+        } catch (toolErr) {
+          toolOutput = {
+            ok: false,
+            error: toolErr instanceof Error ? toolErr.message : 'Tool execution failed.',
+          };
+        }
+        responseParts.push({
+          functionResponse: {
+            id: call.id,
+            name: callName,
+            response: toolOutput,
+          },
+        });
+      }
+
+      contents.push({ role: 'user', parts: responseParts });
+    }
+
+    const reply =
+      finalResponseText ||
+      (executedActions.length > 0
+        ? executedActions.map((a) => `• ${a.summary}`).join('\n')
+        : '');
+
+    if (!reply) {
+      return jsonResponse({ error: 'The agent returned an empty response.' }, 502);
+    }
+
+    return jsonResponse({
+      ok: true,
+      agentId,
+      agentName: persona.name,
+      reply,
+      answeredAt: new Date().toISOString(),
+      actions: executedActions,
+      authorized: allowWriteActions,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Unexpected agent-chat Edge Function error.';
+    const lower = msg.toLowerCase();
+    const status =
+      lower.includes('429') || lower.includes('quota') || lower.includes('resource_exhausted')
+        ? 429
+        : lower.includes('503') || lower.includes('unavailable')
+        ? 503
+        : 500;
+    return jsonResponse({ error: msg }, status);
+  }
+});
