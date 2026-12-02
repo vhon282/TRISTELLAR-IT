@@ -19,7 +19,6 @@ import {
   Headset,
   BellRing,
   Bot,
-  Lightbulb,
   CalendarDays,
 } from 'lucide-react';
 import {
@@ -36,14 +35,12 @@ import {
   GlobalSearchResult,
   GoogleSheetLink,
   GoogleSheetTargetModule,
-  ImprovementProposal,
   ItNote,
   MaintenanceResetPayload,
   MaintenanceTask,
   MonitorState,
   OnlinePresenceUser,
   RadioEntry,
-  ResearchStatus,
   SparePartRequest,
   TeamChatMessage,
   WifiAuthorizedDevice,
@@ -86,7 +83,6 @@ import { OperationsCalendarModule } from './components/modules/OperationsCalenda
 import { BackupRestoreModal } from './components/modals/BackupRestoreModal';
 import { DeltaAlertModal } from './components/modals/DeltaAlertModal';
 import { GoogleSheetLinkModal } from './components/modals/GoogleSheetLinkModal';
-import { ImprovementResearchModal } from './components/modals/ImprovementResearchModal';
 import { AgentChatModal } from './components/modals/AgentChatModal';
 import { ScannedBundlePage } from './components/bundles/ScannedBundlePage';
 import { VoucherRegistrationPage } from './components/vouchers/VoucherRegistrationPage';
@@ -117,17 +113,7 @@ import {
   readLocalVoucherSubmissions,
   subscribeVoucherSubmissions,
 } from './services/voucherSubmissions';
-import {
-  RESEARCH_FOCUS_AREAS,
-  fetchImprovementProposals,
-  fetchResearchAgentState,
-  loadAutoResearchPreference,
-  mergeImprovementProposals,
-  runResearchAgentCycle,
-  saveAutoResearchPreference,
-  subscribeImprovementResearch,
-  updateProposalStatus,
-} from './services/researchAgent';
+import { getSupabaseClient } from './services/supabaseClient';
 
 interface NavItem {
   id: ActiveModule;
@@ -249,13 +235,8 @@ export default function App() {
   const [deltaUpdatingIds, setDeltaUpdatingIds] = useState<string[]>([]);
   const seenPopupDeltaIdsRef = useRef<Set<string>>(new Set());
 
-  // Continuous AI Improvement Research Agent state
-  const [improvementProposals, setImprovementProposals] = useState<ImprovementProposal[]>([]);
-  const [researchState, setResearchState] = useState<MonitorState | null>(null);
-  const [researchModalOpen, setResearchModalOpen] = useState(false);
   const [agentChatModalOpen, setAgentChatModalOpen] = useState(false);
   const [selectedChatAgentId, setSelectedChatAgentId] = useState<AgentChatId>('all');
-  const [researching, setResearching] = useState(false);
 
   const openAgentChat = (agentId?: string | null) => {
     const validIds = new Set<AgentChatId>([
@@ -266,30 +247,11 @@ export default function App() {
       'parts-disposal',
       'wifi-portal',
       'comms-handover',
-      'research-agent',
     ]);
     const normalized = (agentId || 'all') as AgentChatId;
     setSelectedChatAgentId(validIds.has(normalized) ? normalized : 'all');
     setAgentChatModalOpen(true);
   };
-  const [researchNotice, setResearchNotice] = useState<string | null>(null);
-  const [researchError, setResearchError] = useState<string | null>(null);
-  const [researchUpdatingIds, setResearchUpdatingIds] = useState<string[]>([]);
-  const [autoResearchEnabled, setAutoResearchEnabled] = useState<boolean>(
-    () => loadAutoResearchPreference().enabled
-  );
-  const [autoIntervalMinutes, setAutoIntervalMinutes] = useState<number>(
-    () => loadAutoResearchPreference().intervalMinutes
-  );
-  const researchFocusIndexRef = useRef(0);
-  const researchBusyRef = useRef(false);
-  const researchAuthHaltedRef = useRef(false);
-  const researchCooldownUntilRef = useRef(0);
-  const researchStateRef = useRef<MonitorState | null>(null);
-
-  useEffect(() => {
-    researchStateRef.current = researchState;
-  }, [researchState]);
 
   useEffect(() => {
     operatorNameRef.current = authUser?.displayName || '';
@@ -594,7 +556,22 @@ export default function App() {
     setDeltaSyncNotice(null);
     setDeltaSyncError(null);
     try {
-      const result = await triggerMonitorSync();
+      let result;
+      try {
+        result = await triggerMonitorSync();
+      } catch (firstErr) {
+        const msg = firstErr instanceof Error ? firstErr.message.toLowerCase() : '';
+        if (msg.includes('401') || msg.includes('unauthorized') || msg.includes('jwt')) {
+          const { data } = await getSupabaseClient().auth.refreshSession();
+          if (data.session?.access_token) {
+            result = await triggerMonitorSync();
+          } else {
+            throw firstErr;
+          }
+        } else {
+          throw firstErr;
+        }
+      }
       if (result.upserted > 0 || !result.skippedGemini) {
         setDeltaSyncNotice(
           result.message ||
@@ -681,202 +658,6 @@ export default function App() {
       );
     } finally {
       setDeltaUpdatingIds((prev) => prev.filter((id) => !targetIds.includes(id)));
-    }
-  };
-
-  // Load AI improvement proposals & research state + subscribe to Supabase Realtime
-  useEffect(() => {
-    if (!authUser || voucherFormRoute) {
-      setImprovementProposals([]);
-      setResearchState(null);
-      return;
-    }
-
-    let cancelled = false;
-
-    fetchImprovementProposals(60)
-      .then((initial) => {
-        if (!cancelled) {
-          setImprovementProposals((prev) => mergeImprovementProposals(prev, initial));
-        }
-      })
-      .catch(() => undefined);
-
-    fetchResearchAgentState()
-      .then((state) => {
-        if (!cancelled && state) {
-          setResearchState(state);
-        }
-      })
-      .catch(() => undefined);
-
-    const unsubscribeResearch = subscribeImprovementResearch({
-      onInsert: (proposal) => {
-        if (!cancelled) {
-          setImprovementProposals((prev) => mergeImprovementProposals(prev, [proposal]));
-        }
-      },
-      onUpdate: (proposal) => {
-        if (!cancelled) {
-          setImprovementProposals((prev) => mergeImprovementProposals(prev, [proposal]));
-        }
-      },
-      onStateChange: (nextState) => {
-        if (!cancelled) {
-          setResearchState(nextState);
-        }
-      },
-    });
-
-    return () => {
-      cancelled = true;
-      unsubscribeResearch();
-    };
-  }, [authUser, voucherFormRoute]);
-
-  const newResearchCount = useMemo(
-    () => improvementProposals.filter((p) => p.status === 'new').length,
-    [improvementProposals]
-  );
-
-  const handleRunResearch = async (
-    focusArea: string,
-    customTopic?: string,
-    silentBackground = false
-  ) => {
-    if (researchBusyRef.current) return;
-    if (!silentBackground) {
-      researchAuthHaltedRef.current = false;
-      researchCooldownUntilRef.current = 0;
-    } else if (
-      researchAuthHaltedRef.current ||
-      Date.now() < researchCooldownUntilRef.current
-    ) {
-      return;
-    }
-    researchBusyRef.current = true;
-    setResearching(true);
-    if (!silentBackground) {
-      setResearchNotice(null);
-      setResearchError(null);
-    }
-
-    try {
-      const result = await runResearchAgentCycle({ focusArea, customTopic });
-      if (result.proposals && result.proposals.length > 0) {
-        setImprovementProposals((prev) =>
-          mergeImprovementProposals(prev, result.proposals)
-        );
-      } else {
-        const refreshed = await fetchImprovementProposals(60);
-        setImprovementProposals((prev) => mergeImprovementProposals(prev, refreshed));
-      }
-      const nextState = await fetchResearchAgentState();
-      if (nextState) {
-        setResearchState(nextState);
-      }
-      setResearchNotice(
-        `Generated ${result.generated ?? result.proposals.length} improvement proposal(s) for ${result.focusArea || focusArea}.`
-      );
-      setResearchError(null);
-    } catch (err) {
-      const msg =
-        err instanceof Error
-          ? err.message
-          : 'Unable to run AI Improvement Research cycle.';
-      const lowerMsg = msg.toLowerCase();
-      if (
-        msg.includes('authentication failed') ||
-        msg.includes('GEMINI_API_KEY') ||
-        msg.includes('401') ||
-        msg.includes('403') ||
-        msg.includes('static host')
-      ) {
-        researchAuthHaltedRef.current = true;
-      } else if (
-        lowerMsg.includes('429') ||
-        lowerMsg.includes('quota') ||
-        lowerMsg.includes('resource_exhausted') ||
-        lowerMsg.includes('rate limit')
-      ) {
-        researchCooldownUntilRef.current = Date.now() + 2 * 60 * 60_000;
-      } else if (
-        lowerMsg.includes('503') ||
-        lowerMsg.includes('high demand') ||
-        lowerMsg.includes('unavailable')
-      ) {
-        researchCooldownUntilRef.current = Date.now() + 30 * 60_000;
-      }
-      if (!silentBackground) {
-        setResearchError(msg);
-      }
-    } finally {
-      researchBusyRef.current = false;
-      setResearching(false);
-    }
-  };
-
-  // Continuous background Auto-Research loop while signed in
-  useEffect(() => {
-    if (!authUser || voucherFormRoute || !autoResearchEnabled) return;
-
-    const rotatingAreas = RESEARCH_FOCUS_AREAS.slice(1);
-    const maybeRunScheduledResearch = () => {
-      if (
-        researchBusyRef.current ||
-        researchAuthHaltedRef.current ||
-        Date.now() < researchCooldownUntilRef.current
-      ) {
-        return;
-      }
-      const lastCheckedIso = researchStateRef.current?.lastCheckedAt;
-      const lastCheckedMs = lastCheckedIso ? new Date(lastCheckedIso).getTime() : 0;
-      const elapsedMs = Date.now() - (Number.isFinite(lastCheckedMs) ? lastCheckedMs : 0);
-      const dueMs = autoIntervalMinutes * 60_000;
-      if (elapsedMs < dueMs) return;
-
-      const idx = researchFocusIndexRef.current % rotatingAreas.length;
-      researchFocusIndexRef.current += 1;
-      void handleRunResearch(rotatingAreas[idx], undefined, true);
-    };
-
-    const startupTimer = window.setTimeout(maybeRunScheduledResearch, 4000);
-    const intervalId = window.setInterval(maybeRunScheduledResearch, 60_000);
-
-    return () => {
-      window.clearTimeout(startupTimer);
-      window.clearInterval(intervalId);
-    };
-  }, [authUser, voucherFormRoute, autoResearchEnabled, autoIntervalMinutes]);
-
-  const handleToggleAutoResearch = (enabled: boolean) => {
-    setAutoResearchEnabled(enabled);
-    saveAutoResearchPreference({ enabled, intervalMinutes: autoIntervalMinutes });
-  };
-
-  const handleChangeAutoInterval = (minutes: number) => {
-    setAutoIntervalMinutes(minutes);
-    saveAutoResearchPreference({ enabled: autoResearchEnabled, intervalMinutes: minutes });
-  };
-
-  const handleUpdateProposalStatus = async (id: string, status: ResearchStatus) => {
-    setResearchUpdatingIds((prev) => [...prev, id]);
-    setResearchError(null);
-    try {
-      const updated = await updateProposalStatus(
-        id,
-        status,
-        authUser?.displayName || 'IT Operator'
-      );
-      if (updated) {
-        setImprovementProposals((prev) => mergeImprovementProposals(prev, [updated]));
-      }
-    } catch (err) {
-      setResearchError(
-        err instanceof Error ? err.message : 'Failed to update research proposal.'
-      );
-    } finally {
-      setResearchUpdatingIds((prev) => prev.filter((itemId) => itemId !== id));
     }
   };
 
@@ -1766,33 +1547,6 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
-                setResearchError(null);
-                setResearchModalOpen(true);
-              }}
-              aria-label="Open AI Improvement Research Agent"
-              title="AI Improvement Research Agent"
-              className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
-                researching
-                  ? 'border-sky-300 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/50 text-sky-800 dark:text-sky-200'
-                  : newResearchCount > 0
-                    ? 'border-violet-300 dark:border-violet-800 bg-violet-50 dark:bg-violet-950/50 text-violet-800 dark:text-violet-200 hover:bg-violet-100 dark:hover:bg-violet-950'
-                    : 'border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200 hover:bg-stone-50 dark:hover:bg-stone-800'
-              }`}
-            >
-              <Lightbulb className={`w-3.5 h-3.5 ${researching ? 'animate-pulse text-sky-500' : ''}`} />
-              <span className="hidden md:inline">
-                {researching ? 'Researching...' : 'AI Research'}
-              </span>
-              {newResearchCount > 0 && (
-                <span className="font-mono tabular-nums text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-violet-600 text-white">
-                  {newResearchCount > 99 ? '99+' : newResearchCount}
-                </span>
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
                 setDeltaSyncError(null);
                 setSelectedDeltaStationId(null);
                 setDeltaModalOpen(true);
@@ -1905,12 +1659,6 @@ export default function App() {
                     setSelectedDeltaStationId(stationId);
                     setDeltaModalOpen(true);
                   }}
-                  researching={researching}
-                  newResearchCount={newResearchCount}
-                  onOpenResearchModal={() => {
-                    setResearchError(null);
-                    setResearchModalOpen(true);
-                  }}
                   onOpenAgentChat={(agentId) => openAgentChat(agentId)}
                 />
               )}
@@ -1947,7 +1695,6 @@ export default function App() {
                   voucherSubmissions={voucherSubmissions}
                   itNotes={itNotes}
                   cmmsDeltas={cmmsDeltas}
-                  improvementProposals={improvementProposals}
                   initialSearch={pmSearchJump}
                   initialPresetScheduleDate={pmPresetScheduleDate}
                   onConsumePresetScheduleDate={() => setPmPresetScheduleDate(null)}
@@ -1978,7 +1725,6 @@ export default function App() {
                   voucherSubmissions={voucherSubmissions}
                   itNotes={itNotes}
                   cmmsDeltas={cmmsDeltas}
-                  improvementProposals={improvementProposals}
                   onNavigateModule={handleNavigate}
                   onAssignPmFromCalendar={(dateStr) => {
                     setPmPresetScheduleDate(dateStr);
@@ -2248,31 +1994,6 @@ export default function App() {
         onAskAgent={(stationId) => {
           setDeltaModalOpen(false);
           openAgentChat(stationId || 'all');
-        }}
-      />
-
-      <ImprovementResearchModal
-        isOpen={researchModalOpen}
-        onClose={() => setResearchModalOpen(false)}
-        proposals={improvementProposals}
-        researchState={researchState}
-        researching={researching}
-        researchNotice={researchNotice}
-        researchError={researchError}
-        updatingIds={researchUpdatingIds}
-        autoResearchEnabled={autoResearchEnabled}
-        autoIntervalMinutes={autoIntervalMinutes}
-        onToggleAutoResearch={handleToggleAutoResearch}
-        onChangeAutoInterval={handleChangeAutoInterval}
-        onRunResearch={(focusArea, customTopic) =>
-          void handleRunResearch(focusArea, customTopic, false)
-        }
-        onUpdateProposalStatus={(id, status) =>
-          void handleUpdateProposalStatus(id, status)
-        }
-        onChatWithResearchAgent={() => {
-          setResearchModalOpen(false);
-          openAgentChat('research-agent');
         }}
       />
 

@@ -17,11 +17,8 @@ interface DeltaPixelOfficeProps {
   selectedStationId?: string | null;
   deltaSyncing?: boolean;
   compact?: boolean;
-  researching?: boolean;
-  newResearchCount?: number;
   onSelectStation: (stationId: string) => void;
   onTriggerSync?: () => void;
-  onOpenResearch?: () => void;
 }
 
 interface StationLayout {
@@ -46,8 +43,6 @@ interface StationLayout {
 const LOGICAL_WIDTH = 480;
 const LOGICAL_HEIGHT = 270;
 const SERVER_RACK = { x: 214, y: 26, w: 52, h: 48 };
-const RESEARCH_DESK = { x: 215, y: 204, w: 50, h: 24 };
-const RESEARCH_AGENT = { x: 240, y: 196 };
 
 const STATION_LAYOUTS: StationLayout[] = [
   {
@@ -169,7 +164,7 @@ interface AgentEntity {
   isMoving: boolean;
   walkPhase: number;
   facing: 'left' | 'right';
-  activity: 'typing' | 'writing' | 'roam_ops' | 'check_server' | 'visit_ai';
+  activity: 'typing' | 'writing' | 'roam_ops' | 'check_server';
   nextSwitchTick: number;
 }
 
@@ -369,102 +364,6 @@ function drawServerRack(
   }
 }
 
-function drawResearchStation(
-  ctx: CanvasRenderingContext2D,
-  tick: number,
-  researching: boolean,
-  newResearchCount: number,
-  isHovered: boolean
-) {
-  const { x, y, w, h } = RESEARCH_DESK;
-  const ax = RESEARCH_AGENT.x;
-  const ay = RESEARCH_AGENT.y;
-
-  // Floor mat under AI Research zone
-  drawPixelRect(ctx, x - 8, y - 16, w + 16, h + 30, '#231f28');
-  drawPixelRect(ctx, x - 7, y - 15, w + 14, h + 28, '#2b2533');
-
-  if (isHovered) {
-    ctx.strokeStyle = '#a78bfa';
-    ctx.lineWidth = 1;
-    ctx.strokeRect(
-      Math.round(x - 8) + 0.5,
-      Math.round(y - 16) + 0.5,
-      w + 15,
-      h + 29
-    );
-  }
-
-  // Researcher chair behind desk
-  drawPixelRect(ctx, ax - 6, y - 8, 12, 8, '#3b0764');
-
-  // Researcher pixel sprite (standing/seated behind desk)
-  const bob = researching ? (tick % 16 < 8 ? -1 : 0) : 0;
-  const typingFrame = !researching ? Math.floor(tick / 14) % 2 : 0;
-  const bodyY = ay - 14 + bob;
-
-  // Lab/IT Coat + Violet Shirt
-  drawPixelRect(ctx, ax - 5, bodyY + 7, 10, 7, '#6d28d9');
-  drawPixelRect(ctx, ax - 2, bodyY + 8, 4, 5, '#c4b5fd');
-  // Arms typing or raised slightly during active research
-  if (researching) {
-    drawPixelRect(ctx, ax - 7, bodyY + 6, 2, 5, '#6d28d9');
-    drawPixelRect(ctx, ax + 5, bodyY + 6, 2, 5, '#6d28d9');
-  } else {
-    drawPixelRect(ctx, ax - 7, bodyY + 8 + typingFrame, 2, 4, '#6d28d9');
-    drawPixelRect(ctx, ax + 5, bodyY + 9 - typingFrame, 2, 4, '#6d28d9');
-  }
-  // Head & Glasses
-  drawPixelRect(ctx, ax - 4, bodyY + 1, 8, 6, '#f5d0b5');
-  drawPixelRect(ctx, ax - 5, bodyY - 1, 10, 3, '#1e1b4b');
-  drawPixelRect(ctx, ax - 3, bodyY + 3, 2, 2, '#38bdf8');
-  drawPixelRect(ctx, ax + 1, bodyY + 3, 2, 2, '#38bdf8');
-
-  // Desk shadow & surface
-  drawPixelRect(ctx, x + 1, y + h, w, 3, '#1c1917');
-  drawPixelRect(ctx, x, y, w, h, '#78716c');
-  drawPixelRect(ctx, x + 1, y + 1, w - 2, h - 4, '#d6d3d1');
-  drawPixelRect(ctx, x, y + h - 3, w, 3, '#57534e');
-
-  // Research terminal + stacked notebooks
-  const screenColor = researching
-    ? tick % 14 < 7
-      ? '#38bdf8'
-      : '#a855f7'
-    : newResearchCount > 0
-      ? '#fb923c'
-      : '#8b5cf6';
-  drawPixelRect(ctx, x + 16, y + 3, 18, 12, '#1c1917');
-  drawPixelRect(ctx, x + 17, y + 4, 16, 9, screenColor);
-  // Book/blueprint stack on left
-  drawPixelRect(ctx, x + 4, y + 6, 9, 10, '#312e81');
-  drawPixelRect(ctx, x + 5, y + 8, 7, 2, '#93c5fd');
-  drawPixelRect(ctx, x + 5, y + 12, 7, 2, '#c4b5fd');
-  // Coffee mug on right
-  drawPixelRect(ctx, x + 38, y + 8, 6, 7, '#f5f5f4');
-  drawPixelRect(ctx, x + 39, y + 9, 4, 2, '#78350f');
-
-  // Nameplate + status LED
-  const labelY = y + h + 4;
-  drawPixelRect(ctx, x + 2, labelY, w - 4, 9, '#1c1917');
-  const ledColor = researching
-    ? tick % 16 < 8
-      ? '#38bdf8'
-      : '#a855f7'
-    : newResearchCount > 0
-      ? '#f97316'
-      : '#22c55e';
-  drawPixelRect(ctx, x + 5, labelY + 3, 3, 3, ledColor);
-  ctx.fillStyle = '#e7e5e4';
-  ctx.font = 'bold 5px monospace';
-  ctx.textBaseline = 'middle';
-  ctx.fillText('AI RESEARCH', x + 10, labelY + 5);
-
-  if (researching || newResearchCount > 0) {
-    drawEmoteBubble(ctx, ax, bodyY, researching ? 'sync' : 'lightbulb', tick);
-  }
-}
-
 function drawEmoteBubble(
   ctx: CanvasRenderingContext2D,
   cx: number,
@@ -611,11 +510,8 @@ export const DeltaPixelOffice: React.FC<DeltaPixelOfficeProps> = ({
   selectedStationId = null,
   deltaSyncing = false,
   compact = false,
-  researching = false,
-  newResearchCount = 0,
   onSelectStation,
   onTriggerSync,
-  onOpenResearch,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const snapshots = useMemo(
@@ -633,17 +529,13 @@ export const DeltaPixelOffice: React.FC<DeltaPixelOfficeProps> = ({
 
   const [hoveredStationId, setHoveredStationId] = useState<string | null>(null);
   const [hoveredServer, setHoveredServer] = useState(false);
-  const [hoveredResearch, setHoveredResearch] = useState(false);
 
   const snapshotsRef = useRef(snapshotMap);
   const deltaSyncingRef = useRef(deltaSyncing);
   const hoveredStationRef = useRef(hoveredStationId);
   const hoveredServerRef = useRef(hoveredServer);
-  const hoveredResearchRef = useRef(hoveredResearch);
   const selectedStationRef = useRef(selectedStationId);
   const hasErrorRef = useRef(Boolean(monitorState?.lastError));
-  const researchingRef = useRef(researching);
-  const newResearchCountRef = useRef(newResearchCount);
 
   useEffect(() => {
     snapshotsRef.current = snapshotMap;
@@ -662,24 +554,12 @@ export const DeltaPixelOffice: React.FC<DeltaPixelOfficeProps> = ({
   }, [hoveredServer]);
 
   useEffect(() => {
-    hoveredResearchRef.current = hoveredResearch;
-  }, [hoveredResearch]);
-
-  useEffect(() => {
     selectedStationRef.current = selectedStationId;
   }, [selectedStationId]);
 
   useEffect(() => {
     hasErrorRef.current = Boolean(monitorState?.lastError);
   }, [monitorState?.lastError]);
-
-  useEffect(() => {
-    researchingRef.current = researching;
-  }, [researching]);
-
-  useEffect(() => {
-    newResearchCountRef.current = newResearchCount;
-  }, [newResearchCount]);
 
   const agentsRef = useRef<AgentEntity[]>(
     STATION_LAYOUTS.map((layout, idx) => ({
@@ -752,7 +632,6 @@ export const DeltaPixelOffice: React.FC<DeltaPixelOfficeProps> = ({
               'writing',
               'roam_ops',
               'check_server',
-              'visit_ai',
             ];
             const nextIndex = (cycle.indexOf(agent.activity) + 1 + (i % 2)) % cycle.length;
             agent.activity = cycle[nextIndex];
@@ -765,9 +644,6 @@ export const DeltaPixelOffice: React.FC<DeltaPixelOfficeProps> = ({
           } else if (agent.activity === 'check_server') {
             agent.targetX = layout.syncSpotX;
             agent.targetY = layout.syncSpotY;
-          } else if (agent.activity === 'visit_ai') {
-            agent.targetX = 204 + (i % 2) * 72;
-            agent.targetY = 208;
           } else if (agent.activity === 'writing') {
             agent.targetX = layout.seatX + (layout.facing === 'left' ? 8 : -8);
             agent.targetY = layout.seatY + 4;
@@ -887,15 +763,6 @@ export const DeltaPixelOffice: React.FC<DeltaPixelOfficeProps> = ({
         hoveredServerRef.current
       );
 
-      // AI Improvement Research Station
-      drawResearchStation(
-        ctx,
-        tick,
-        researchingRef.current,
-        newResearchCountRef.current,
-        hoveredResearchRef.current
-      );
-
       // Desks
       for (const layout of STATION_LAYOUTS) {
         const snap = snapLookup.get(layout.stationId) || {
@@ -954,12 +821,12 @@ export const DeltaPixelOffice: React.FC<DeltaPixelOfficeProps> = ({
   const hitTestCanvas = (
     clientX: number,
     clientY: number
-  ): { stationId: string | null; serverHit: boolean; researchHit: boolean } => {
+  ): { stationId: string | null; serverHit: boolean } => {
     const canvas = canvasRef.current;
-    if (!canvas) return { stationId: null, serverHit: false, researchHit: false };
+    if (!canvas) return { stationId: null, serverHit: false };
     const rect = canvas.getBoundingClientRect();
     if (!rect.width || !rect.height) {
-      return { stationId: null, serverHit: false, researchHit: false };
+      return { stationId: null, serverHit: false };
     }
 
     const lx = ((clientX - rect.left) / rect.width) * LOGICAL_WIDTH;
@@ -971,16 +838,7 @@ export const DeltaPixelOffice: React.FC<DeltaPixelOfficeProps> = ({
       ly >= SERVER_RACK.y - 4 &&
       ly <= SERVER_RACK.y + SERVER_RACK.h + 14
     ) {
-      return { stationId: null, serverHit: true, researchHit: false };
-    }
-
-    if (
-      lx >= RESEARCH_DESK.x - 10 &&
-      lx <= RESEARCH_DESK.x + RESEARCH_DESK.w + 10 &&
-      ly >= RESEARCH_DESK.y - 22 &&
-      ly <= RESEARCH_DESK.y + RESEARCH_DESK.h + 16
-    ) {
-      return { stationId: null, serverHit: false, researchHit: true };
+      return { stationId: null, serverHit: true };
     }
 
     // Check agent sprites first
@@ -991,7 +849,7 @@ export const DeltaPixelOffice: React.FC<DeltaPixelOfficeProps> = ({
         ly >= agent.y - 24 &&
         ly <= agent.y + 12
       ) {
-        return { stationId: agent.stationId, serverHit: false, researchHit: false };
+        return { stationId: agent.stationId, serverHit: false };
       }
     }
 
@@ -1003,26 +861,23 @@ export const DeltaPixelOffice: React.FC<DeltaPixelOfficeProps> = ({
         ly >= layout.deskY - 8 &&
         ly <= layout.deskY + 42
       ) {
-        return { stationId: layout.stationId, serverHit: false, researchHit: false };
+        return { stationId: layout.stationId, serverHit: false };
       }
     }
 
-    return { stationId: null, serverHit: false, researchHit: false };
+    return { stationId: null, serverHit: false };
   };
 
   const handleCanvasMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const hit = hitTestCanvas(e.clientX, e.clientY);
     setHoveredStationId(hit.stationId);
     setHoveredServer(hit.serverHit);
-    setHoveredResearch(hit.researchHit);
   };
 
   const handleCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const hit = hitTestCanvas(e.clientX, e.clientY);
     if (hit.stationId) {
       onSelectStation(hit.stationId);
-    } else if (hit.researchHit && onOpenResearch) {
-      onOpenResearch();
     } else if (hit.serverHit && onTriggerSync && !deltaSyncing) {
       onTriggerSync();
     }
@@ -1079,12 +934,11 @@ export const DeltaPixelOffice: React.FC<DeltaPixelOfficeProps> = ({
             onMouseLeave={() => {
               setHoveredStationId(null);
               setHoveredServer(false);
-              setHoveredResearch(false);
             }}
             onClick={handleCanvasClick}
             style={{ imageRendering: 'pixelated' }}
             className={`w-full h-full block ${
-              hoveredStationId || hoveredServer || hoveredResearch
+              hoveredStationId || hoveredServer
                 ? 'cursor-pointer'
                 : 'cursor-default'
             }`}
@@ -1142,22 +996,9 @@ export const DeltaPixelOffice: React.FC<DeltaPixelOfficeProps> = ({
             </div>
           )}
 
-          {hoveredResearch && !hoveredServer && (
-            <div className="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-md bg-stone-900/95 border border-violet-500/60 text-[11px] text-stone-200 shadow-lg whitespace-nowrap">
-              <strong className="text-violet-300">AI Improvement Researcher</strong> ·{' '}
-              {researching
-                ? 'Researching web & CMMS bottlenecks...'
-                : newResearchCount > 0
-                  ? `${newResearchCount} new proposal(s) ready`
-                  : 'Always-on improvement watcher'}{' '}
-              · Click to open
-            </div>
-          )}
-
           {hoveredSnapshot &&
             hoveredSnapshot.unacknowledgedCount === 0 &&
-            !hoveredServer &&
-            !hoveredResearch && (
+            !hoveredServer && (
             <div className="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-md bg-stone-900/95 border border-stone-700 text-[11px] text-stone-200 shadow-lg max-w-xs truncate">
               <strong className="text-white">{hoveredSnapshot.name}</strong> ·{' '}
               <span className="text-emerald-400">{hoveredSnapshot.status}</span> · Click to view alerts
@@ -1196,31 +1037,6 @@ export const DeltaPixelOffice: React.FC<DeltaPixelOfficeProps> = ({
               </button>
             );
           })}
-
-          {onOpenResearch && (
-            <button
-              type="button"
-              onClick={onOpenResearch}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium bg-violet-950/90 text-violet-200 border border-violet-700/60 hover:bg-violet-900 hover:text-white transition-colors ml-auto"
-            >
-              <span
-                className={`w-1.5 h-1.5 rounded-full ${
-                  researching
-                    ? 'bg-sky-400 animate-pulse'
-                    : newResearchCount > 0
-                      ? 'bg-orange-400 animate-pulse'
-                      : 'bg-emerald-400'
-                }`}
-                aria-hidden="true"
-              />
-              <span>{researching ? 'AI Researching...' : 'AI Researcher'}</span>
-              {newResearchCount > 0 && (
-                <span className="font-mono tabular-nums text-[10px] opacity-90">
-                  ({newResearchCount})
-                </span>
-              )}
-            </button>
-          )}
         </div>
       </div>
 

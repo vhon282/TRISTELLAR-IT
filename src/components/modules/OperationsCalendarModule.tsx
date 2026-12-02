@@ -4,7 +4,6 @@ import type {
   ActiveModule,
   CmmsDatabase,
   CmmsDelta,
-  ImprovementProposal,
   ItNote,
   WifiVoucherSubmission,
 } from '../../types/cmms';
@@ -16,7 +15,6 @@ interface OperationsCalendarModuleProps {
   voucherSubmissions: WifiVoucherSubmission[];
   itNotes: ItNote[];
   cmmsDeltas: CmmsDelta[];
-  improvementProposals: ImprovementProposal[];
   onNavigateModule: (module: ActiveModule, subTab?: string) => void;
   onAssignPmFromCalendar: (dateStr: string) => void;
 }
@@ -26,7 +24,6 @@ export const OperationsCalendarModule: React.FC<OperationsCalendarModuleProps> =
   voucherSubmissions,
   itNotes,
   cmmsDeltas,
-  improvementProposals,
   onNavigateModule,
   onAssignPmFromCalendar,
 }) => {
@@ -40,9 +37,8 @@ export const OperationsCalendarModule: React.FC<OperationsCalendarModuleProps> =
         voucherSubmissions,
         itNotes,
         cmmsDeltas,
-        improvementProposals,
       }),
-    [db, voucherSubmissions, itNotes, cmmsDeltas, improvementProposals]
+    [db, voucherSubmissions, itNotes, cmmsDeltas]
   );
 
   return (

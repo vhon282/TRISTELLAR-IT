@@ -24,8 +24,7 @@ type AgentChatId =
   | 'helpdesk-triage'
   | 'parts-disposal'
   | 'wifi-portal'
-  | 'comms-handover'
-  | 'research-agent';
+  | 'comms-handover';
 
 interface AgentExecutedAction {
   tool: string;
@@ -80,12 +79,6 @@ const AGENT_PERSONAS: Record<
     guidance:
       'Focus on recent IT shift handover notes, team chat highlights, AnyDesk IDs, CCTV cameras, and two-way radio channels.',
   },
-  'research-agent': {
-    name: 'Improvement Research Agent',
-    role: 'Continuous CMMS Optimization & Reliability Researcher',
-    guidance:
-      'Focus on diagnosing recurring bottlenecks across CMMS metrics, reviewing existing improvement proposals, and suggesting actionable engineering or operational upgrades.',
-  },
 };
 
 const AGENT_READ_TOOLS: FunctionDeclaration[] = [
@@ -131,6 +124,15 @@ const AGENT_READ_TOOLS: FunctionDeclaration[] = [
         lowStockOnly: { type: Type.BOOLEAN, description: 'Only return parts with stockLeft <= 2 if true.' },
         limit: { type: Type.NUMBER, description: 'Maximum rows to return (default 40).' },
       },
+    },
+  },
+  {
+    name: 'inspect_cmms_health',
+    description:
+      'Analyze CMMS database, background monitor_state errors, orphaned PM links, date typos, and asset maintenance sync gaps without modifying records.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {},
     },
   },
 ];
@@ -225,6 +227,20 @@ const AGENT_WRITE_TOOLS: FunctionDeclaration[] = [
       required: ['status'],
     },
   },
+  {
+    name: 'diagnose_and_repair_cmms',
+    description:
+      'Analyze and automatically repair CMMS data & sync errors: relink orphaned PM tasks to assets, fix missing PM year/quarter or 20226 date typos, sync asset lastMaintenanceDate from Done PM logs, and clear stuck monitor_state error flags.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        focus: {
+          type: Type.STRING,
+          description: 'Optional area to repair: all, pm, assets, helpdesk, or monitor.',
+        },
+      },
+    },
+  },
 ];
 
 async function loadCmmsPayload(
@@ -280,6 +296,7 @@ async function executeTool(params: {
     'update_spare_part',
     'create_it_note',
     'update_delta_alerts',
+    'diagnose_and_repair_cmms',
   ]);
   if (writeTools.has(toolName) && !allowWriteActions) {
     return {
@@ -426,7 +443,19 @@ async function executeTool(params: {
     });
 
     if (deletedLabels.length === 0) {
-      return { ok: true, deletedCount: 0, message: 'No matching PM work orders found.' };
+      const sampleSeqs = tasks
+        .slice(0, 10)
+        .map((t) => String(t.seqNumber || t.assetCode || ''))
+        .filter(Boolean);
+      return {
+        ok: false,
+        deletedCount: 0,
+        deletedSeqNumbers: [],
+        error: 'No matching PM work orders found to delete.',
+        diagnosticHint:
+          'Call search_pm_tasks to inspect actual seqNumber, year, quarter, or task id values before retrying delete_pm_tasks.',
+        sampleSeqNumbers: sampleSeqs,
+      };
     }
 
     payload.maintenanceTasks = remaining;
@@ -491,7 +520,18 @@ async function executeTool(params: {
     });
 
     if (updatedLabels.length === 0) {
-      return { ok: true, updatedCount: 0, message: 'No matching PM work orders found.' };
+      const sampleSeqs = tasks
+        .slice(0, 10)
+        .map((t) => String(t.seqNumber || t.assetCode || ''))
+        .filter(Boolean);
+      return {
+        ok: false,
+        updatedCount: 0,
+        error: 'No matching PM work orders found.',
+        diagnosticHint:
+          'Call search_pm_tasks to verify exact seqNumbers or taskIds and retry update_pm_tasks.',
+        sampleSeqNumbers: sampleSeqs,
+      };
     }
 
     await saveCmmsPayload(client, payload, operatorUserId);
@@ -526,7 +566,23 @@ async function executeTool(params: {
       return next;
     });
 
-    if (updatedItems.length === 0) return { ok: true, updatedCount: 0, message: 'No matching asset found.' };
+    if (updatedItems.length === 0) {
+      const closestAssets = assets
+        .filter((a) => {
+          const hay = `${String(a.assetCode || '')} ${String(a.equipmentName || '')}`.toLowerCase();
+          return code ? hay.includes(code.toLowerCase().slice(0, 4)) : false;
+        })
+        .slice(0, 6)
+        .map((a) => ({ id: a.id, assetCode: a.assetCode, equipmentName: a.equipmentName }));
+      return {
+        ok: false,
+        updatedCount: 0,
+        error: 'Matching asset not found.',
+        diagnosticHint:
+          'Call search_assets to find the exact assetCode or assetId and retry update_asset.',
+        closestAssets,
+      };
+    }
     await saveCmmsPayload(client, payload, operatorUserId);
     executedActions.push({
       tool: 'update_asset',
@@ -558,7 +614,17 @@ async function executeTool(params: {
       return next;
     });
 
-    if (updatedItems.length === 0) return { ok: true, updatedCount: 0, message: 'No matching spare part found.' };
+    if (updatedItems.length === 0) {
+      const sampleParts = parts.slice(0, 8).map((p) => ({ id: p.id, item: p.item }));
+      return {
+        ok: false,
+        updatedCount: 0,
+        error: 'Matching spare part not found.',
+        diagnosticHint:
+          'Call search_spare_parts to get the exact partId or item name and retry update_spare_part.',
+        sampleParts,
+      };
+    }
     await saveCmmsPayload(client, payload, operatorUserId);
     executedActions.push({
       tool: 'update_spare_part',
@@ -638,6 +704,221 @@ async function executeTool(params: {
     return { ok: true, updatedCount: targetIds.length, status: targetStatus };
   }
 
+  if (toolName === 'inspect_cmms_health' || toolName === 'diagnose_and_repair_cmms') {
+    const isRepair = toolName === 'diagnose_and_repair_cmms';
+    const focus = typeof args.focus === 'string' ? args.focus.trim().toLowerCase() : 'all';
+    const payload = await loadCmmsPayload(client);
+    const assets = Array.isArray(payload.assets)
+      ? (payload.assets as Record<string, unknown>[])
+      : [];
+    const tasks = Array.isArray(payload.maintenanceTasks)
+      ? (payload.maintenanceTasks as Record<string, unknown>[])
+      : [];
+    const tickets = Array.isArray(payload.helpdeskTickets)
+      ? (payload.helpdeskTickets as Record<string, unknown>[])
+      : [];
+
+    const assetByCode = new Map<string, Record<string, unknown>>();
+    for (const a of assets) {
+      if (a.assetCode) assetByCode.set(String(a.assetCode).trim().toUpperCase(), a);
+    }
+
+    const findings: string[] = [];
+    const fixesApplied: string[] = [];
+    let stateMutated = false;
+
+    const deriveQuarter = (dateStr: string): string => {
+      const m = Number(dateStr.split('-')[1]);
+      if (!Number.isFinite(m) || m < 1 || m > 12) return 'Q4';
+      if (m <= 3) return 'Q1';
+      if (m <= 6) return 'Q2';
+      if (m <= 9) return 'Q3';
+      return 'Q4';
+    };
+
+    let relinkedTasks = 0;
+    let normalizedPmMeta = 0;
+    const latestDoneDateByAssetKey = new Map<string, string>();
+    const nextTasks = tasks.map((t) => {
+      const copy = { ...t };
+      const code = String(copy.assetCode || '').trim().toUpperCase();
+      const matchedAsset = assetByCode.get(code);
+      if (matchedAsset && String(copy.assetId || '') !== String(matchedAsset.id || '')) {
+        relinkedTasks += 1;
+        if (isRepair) {
+          copy.assetId = matchedAsset.id;
+          stateMutated = true;
+        }
+      }
+
+      const rawSched = String(copy.scheduledDate || '').replace(/\b20226\b/g, '2026');
+      const rawActual = String(copy.actualDate || '').replace(/\b20226\b/g, '2026');
+      if (rawSched !== String(copy.scheduledDate || '') || rawActual !== String(copy.actualDate || '')) {
+        normalizedPmMeta += 1;
+        if (isRepair) {
+          copy.scheduledDate = rawSched;
+          copy.actualDate = rawActual;
+          stateMutated = true;
+        }
+      }
+
+      const refDate = rawActual || rawSched;
+      const derivedYear = Number(refDate.slice(0, 4));
+      if ((!copy.year || Number(copy.year) < 1990) && Number.isFinite(derivedYear) && derivedYear > 1990) {
+        normalizedPmMeta += 1;
+        if (isRepair) {
+          copy.year = derivedYear;
+          stateMutated = true;
+        }
+      }
+      if (!['Q1', 'Q2', 'Q3', 'Q4'].includes(String(copy.quarter || '')) && /^\d{4}-\d{2}-\d{2}$/.test(refDate)) {
+        normalizedPmMeta += 1;
+        if (isRepair) {
+          copy.quarter = deriveQuarter(refDate);
+          stateMutated = true;
+        }
+      }
+
+      if (copy.status === 'Done' && /^\d{4}-\d{2}-\d{2}$/.test(rawActual)) {
+        const key = String(copy.assetId || code);
+        const prev = latestDoneDateByAssetKey.get(key) || '';
+        if (rawActual > prev) latestDoneDateByAssetKey.set(key, rawActual);
+      }
+
+      return copy;
+    });
+
+    if (relinkedTasks > 0) {
+      findings.push(`${relinkedTasks} PM task(s) had outdated assetId references.`);
+      if (isRepair && (focus === 'all' || focus === 'pm')) {
+        fixesApplied.push(`Relinked ${relinkedTasks} PM task(s) to their matching asset IDs.`);
+      }
+    }
+    if (normalizedPmMeta > 0) {
+      findings.push(`${normalizedPmMeta} PM field(s) had missing year/quarter or malformed date.`);
+      if (isRepair && (focus === 'all' || focus === 'pm')) {
+        fixesApplied.push(`Normalized ${normalizedPmMeta} PM date/year/quarter metadata field(s).`);
+      }
+    }
+
+    let syncedAssets = 0;
+    const nextAssets = assets.map((a) => {
+      const copy = { ...a };
+      const keyById = String(copy.id || '');
+      const keyByCode = String(copy.assetCode || '').trim().toUpperCase();
+      const newestPm =
+        latestDoneDateByAssetKey.get(keyById) || latestDoneDateByAssetKey.get(keyByCode) || '';
+      const currentLast = String(copy.lastMaintenanceDate || '');
+      if (newestPm && (!/^\d{4}-\d{2}-\d{2}$/.test(currentLast) || newestPm > currentLast)) {
+        syncedAssets += 1;
+        if (isRepair && (focus === 'all' || focus === 'assets')) {
+          copy.lastMaintenanceDate = newestPm;
+          stateMutated = true;
+        }
+      }
+      if (!copy.operationalStatus) {
+        syncedAssets += 1;
+        if (isRepair && (focus === 'all' || focus === 'assets')) {
+          copy.operationalStatus = 'OPERATIONAL';
+          stateMutated = true;
+        }
+      }
+      return copy;
+    });
+
+    if (syncedAssets > 0) {
+      findings.push(`${syncedAssets} asset(s) had stale lastMaintenanceDate or missing status.`);
+      if (isRepair && (focus === 'all' || focus === 'assets')) {
+        fixesApplied.push(`Synced lastMaintenanceDate/status on ${syncedAssets} asset(s).`);
+      }
+    }
+
+    let fixedTicketDates = 0;
+    const nextTickets = tickets.map((tk) => {
+      const d = String(tk.date || '');
+      const ds = String(tk.dateStart || '');
+      const df = String(tk.dateFinish || '');
+      if (/\b20226\b/.test(d) || /\b20226\b/.test(ds) || /\b20226\b/.test(df)) {
+        fixedTicketDates += 1;
+        if (isRepair && (focus === 'all' || focus === 'helpdesk')) {
+          stateMutated = true;
+          return {
+            ...tk,
+            date: d.replace(/\b20226\b/g, '2026'),
+            dateStart: ds.replace(/\b20226\b/g, '2026'),
+            dateFinish: df.replace(/\b20226\b/g, '2026'),
+          };
+        }
+      }
+      return tk;
+    });
+    if (fixedTicketDates > 0) {
+      findings.push(`${fixedTicketDates} helpdesk ticket(s) contained a 20226 year typo.`);
+      if (isRepair && (focus === 'all' || focus === 'helpdesk')) {
+        fixesApplied.push(`Fixed year typo on ${fixedTicketDates} helpdesk ticket(s).`);
+      }
+    }
+
+    if (isRepair && stateMutated) {
+      if (focus === 'all' || focus === 'pm') payload.maintenanceTasks = nextTasks;
+      if (focus === 'all' || focus === 'assets') payload.assets = nextAssets;
+      if (focus === 'all' || focus === 'helpdesk') payload.helpdeskTickets = nextTickets;
+      await saveCmmsPayload(client, payload, operatorUserId);
+    }
+
+    const { data: monitorRows } = await client
+      .from('monitor_state')
+      .select('id, last_sync_status, last_error');
+    const errorMonitors = (monitorRows ?? []).filter(
+      (r) => String(r.last_sync_status || '').toLowerCase() === 'error' || Boolean(r.last_error)
+    );
+    if (errorMonitors.length > 0) {
+      findings.push(
+        `${errorMonitors.length} background monitor worker(s) recorded an error state (${errorMonitors.map((r) => r.id).join(', ')}).`
+      );
+      if (isRepair && (focus === 'all' || focus === 'monitor')) {
+        await client
+          .from('monitor_state')
+          .update({
+            last_sync_status: 'idle',
+            last_error: null,
+            updated_at: new Date().toISOString(),
+          })
+          .in(
+            'id',
+            errorMonitors.map((r) => String(r.id))
+          );
+        fixesApplied.push(
+          `Cleared stuck error state on ${errorMonitors.map((r) => r.id).join(', ')}.`
+        );
+      }
+    }
+
+    if (isRepair && fixesApplied.length > 0) {
+      executedActions.push({
+        tool: 'diagnose_and_repair_cmms',
+        summary: `Repaired ${fixesApplied.length} CMMS issue group(s)`,
+        affectedCount: fixesApplied.length,
+        items: fixesApplied,
+      });
+    }
+
+    return {
+      ok: true,
+      mode: isRepair ? 'repair' : 'inspect',
+      healthy: findings.length === 0 || (isRepair && fixesApplied.length >= findings.length),
+      findingsCount: findings.length,
+      findings,
+      fixesApplied,
+      summary:
+        findings.length === 0
+          ? 'All CMMS tables, PM links, asset dates, and monitor states are healthy.'
+          : isRepair
+          ? `Analyzed ${findings.length} issue(s) and applied ${fixesApplied.length} repair(s).`
+          : `Detected ${findings.length} issue(s) ready for repair.`,
+    };
+  }
+
   return { ok: false, error: `Unknown tool: ${toolName}` };
 }
 
@@ -711,18 +992,13 @@ Deno.serve(async (req: Request) => {
       })
       .filter((item) => Boolean(item.parts?.[0]?.text));
 
-    const [stateRes, deltasRes, researchRes] = await Promise.all([
+    const [stateRes, deltasRes] = await Promise.all([
       dbClient.from('cmms_state').select('payload, updated_at').eq('id', 1).maybeSingle(),
       dbClient
         .from('cmms_deltas')
         .select('source_table, category, severity, title, summary, status, detected_at')
         .order('detected_at', { ascending: false })
         .limit(15),
-      dbClient
-        .from('improvement_research')
-        .select('focus_area, priority, title, recommendation, status')
-        .order('created_at', { ascending: false })
-        .limit(8),
     ]);
 
     const payload =
@@ -751,7 +1027,6 @@ Deno.serve(async (req: Request) => {
       urgentParts: parts.filter((p) => p.isUrgent || Number(p.stockLeft ?? 0) <= 2).slice(0, 15),
       recentTickets: tickets.slice(0, 15),
       recentDeltas: deltasRes.data ?? [],
-      recentResearch: researchRes.data ?? [],
     };
 
     const ai = new GoogleGenAI({
@@ -760,8 +1035,14 @@ Deno.serve(async (req: Request) => {
     });
 
     const authInstruction = allowWriteActions
-      ? `Operator Write Authorization: GRANTED for "${operatorName}". Use the provided search and write tools directly whenever needed.`
-      : 'Operator Write Authorization: READ-ONLY MODE. Use read/search tools and tell the operator to enable Edits Authorized to apply changes.';
+      ? [
+          `Operator Write Authorization: GRANTED for "${operatorName}". Use the provided search, diagnostic, and write tools directly whenever needed.`,
+          'SELF-REPAIR PROTOCOL: If any tool returns ok: false, an error, or 0 matches, NEVER stop or apologize immediately. Analyze the error and diagnosticHint, call search_pm_tasks / search_assets / search_spare_parts / inspect_cmms_health to inspect the real data, adjust your arguments or run diagnose_and_repair_cmms, and retry automatically. Clearly state the root cause found and the fix applied.',
+          'When the operator asks you to check/fix errors or self-repair, call diagnose_and_repair_cmms directly.',
+        ].join('\n')
+      : [
+          'Operator Write Authorization: READ-ONLY MODE. Use read/search/inspect_cmms_health tools to analyze issues and tell the operator to enable Edits Authorized to apply repairs.',
+        ].join('\n');
 
     const systemInstruction = [
       `You are ${persona.name} (${persona.role}) inside the TRISTELLAR IT DEPT. CMMS workspace.`,
@@ -788,8 +1069,16 @@ Deno.serve(async (req: Request) => {
 
     const executedActions: AgentExecutedAction[] = [];
     let finalResponseText = '';
+    let serverSelfRepair: {
+      repaired: boolean;
+      errorCategory: 'transient_model';
+      originalError: string;
+      diagnosis: string;
+      fixApplied: string;
+      checksRun: string[];
+    } | undefined;
 
-    for (let step = 0; step < 5; step++) {
+    for (let step = 0; step < 6; step++) {
       let stepResponse;
       try {
         stepResponse = await ai.models.generateContent({
@@ -797,12 +1086,26 @@ Deno.serve(async (req: Request) => {
           contents,
           config: { systemInstruction, tools: activeTools },
         });
-      } catch {
+      } catch (primaryErr) {
+        const primaryMsg = primaryErr instanceof Error ? primaryErr.message : 'Primary model step failed.';
+        const lowerPrimary = primaryMsg.toLowerCase();
+        if (lowerPrimary.includes('429') || lowerPrimary.includes('quota') || lowerPrimary.includes('resource_exhausted') || lowerPrimary.includes('api key')) {
+          throw primaryErr;
+        }
+        const trimmedContents = contents.slice(-2);
         stepResponse = await ai.models.generateContent({
           model: 'gemini-3.1-flash-lite',
-          contents,
+          contents: trimmedContents,
           config: { systemInstruction, tools: activeTools },
         });
+        serverSelfRepair = {
+          repaired: true,
+          errorCategory: 'transient_model',
+          originalError: primaryMsg,
+          diagnosis: 'Primary model turn failed; analyzed prompt/model state.',
+          fixApplied: 'Switched to gemini-3.1-flash-lite with compacted turn context.',
+          checksRun: ['Retried Gemini turn on fallback model with trimmed context'],
+        };
       }
 
       const modelContent = stepResponse.candidates?.[0]?.content;
@@ -810,6 +1113,24 @@ Deno.serve(async (req: Request) => {
 
       if (functionCalls.length === 0) {
         finalResponseText = (stepResponse.text || '').trim();
+        if (!finalResponseText && step === 0) {
+          const fallbackRes = await ai.models.generateContent({
+            model: 'gemini-3.1-flash-lite',
+            contents: [{ role: 'user', parts: [{ text: userMessage }] }],
+            config: { systemInstruction },
+          });
+          finalResponseText = (fallbackRes.text || '').trim();
+          if (finalResponseText) {
+            serverSelfRepair = {
+              repaired: true,
+              errorCategory: 'transient_model',
+              originalError: 'Primary model returned an empty response.',
+              diagnosis: 'Empty response detected on primary turn.',
+              fixApplied: 'Re-queried gemini-3.1-flash-lite cleanly to complete reply.',
+              checksRun: ['Verified empty response and retried on fallback model'],
+            };
+          }
+        }
         break;
       }
 
@@ -834,6 +1155,8 @@ Deno.serve(async (req: Request) => {
           toolOutput = {
             ok: false,
             error: toolErr instanceof Error ? toolErr.message : 'Tool execution failed.',
+            diagnosticHint:
+              'Analyze this tool error, adjust arguments or run inspect_cmms_health / search tools, and retry.',
           };
         }
         responseParts.push({
@@ -866,6 +1189,7 @@ Deno.serve(async (req: Request) => {
       answeredAt: new Date().toISOString(),
       actions: executedActions,
       authorized: allowWriteActions,
+      ...(serverSelfRepair ? { selfRepair: serverSelfRepair } : {}),
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Unexpected agent-chat Edge Function error.';

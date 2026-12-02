@@ -9,6 +9,10 @@ import {
   getSavedApiBaseUrl,
   isKnownStaticHost,
 } from './apiOrigin';
+import {
+  runAgentSelfRepair,
+  type SelfRepairResult,
+} from './agentSelfRepair';
 import { getSupabaseClient } from './supabaseClient';
 
 export interface AgentChatProfile {
@@ -120,17 +124,6 @@ export const AGENT_CHAT_PROFILES: AgentChatProfile[] = [
       'How many AnyDesk, CCTV, and radio endpoints are tracked?',
     ],
   },
-  {
-    id: 'research-agent',
-    name: 'Improvement Research Agent',
-    shortName: 'AI Research',
-    role: 'Reliability & Upgrade Advisor',
-    starterPrompts: [
-      'What are the top high-impact improvement proposals right now?',
-      'How can we cut recurring helpdesk downtime at our branches?',
-      'Suggest one practical workflow upgrade based on our current metrics.',
-    ],
-  },
 ];
 
 export function getAgentChatProfile(agentId: AgentChatId): AgentChatProfile {
@@ -202,6 +195,7 @@ async function invokeAgentChatEdgeFunction(params: {
     answeredAt: payload.answeredAt || new Date().toISOString(),
     actions: Array.isArray(payload.actions) ? payload.actions : [],
     authorized: payload.authorized ?? params.allowWriteActions,
+    selfRepair: payload.selfRepair,
   };
 }
 
@@ -210,6 +204,7 @@ export async function sendAgentChatMessage(params: {
   message: string;
   history: AgentChatMessage[];
   allowWriteActions?: boolean;
+  compactHistoryLimit?: number;
 }): Promise<AgentChatResponse> {
   const supabase = getSupabaseClient();
   const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
@@ -218,9 +213,10 @@ export async function sendAgentChatMessage(params: {
     throw new Error('Sign in with a Supabase operator session to chat with agents.');
   }
 
+  const historyLimit = Math.max(0, params.compactHistoryLimit ?? 12);
   const compactHistory = params.history
     .filter((m) => !m.error && m.text.trim().length > 0)
-    .slice(-12)
+    .slice(-historyLimit)
     .map((m) => ({ role: m.role, text: m.text }));
   const allowWriteActions = params.allowWriteActions ?? true;
   const hasSavedServerOrigin = Boolean(getSavedApiBaseUrl());
@@ -303,4 +299,33 @@ export async function sendAgentChatMessage(params: {
     throw new Error(payload.error || `Agent chat failed (${res.status}).`);
   }
   return payload;
+}
+
+export async function sendAgentChatMessageWithSelfRepair(params: {
+  agentId: AgentChatId;
+  message: string;
+  history: AgentChatMessage[];
+  allowWriteActions?: boolean;
+  onRepairProgress?: (statusText: string) => void;
+}): Promise<{ response?: AgentChatResponse; repairResult?: SelfRepairResult }> {
+  try {
+    const response = await sendAgentChatMessage(params);
+    return { response };
+  } catch (err) {
+    const rawError =
+      err instanceof Error ? err.message : 'Unable to reach agent chat right now.';
+    const repairResult = await runAgentSelfRepair({
+      rawError,
+      onProgress: params.onRepairProgress,
+      retryOperation: (opts) =>
+        sendAgentChatMessage({
+          ...params,
+          compactHistoryLimit: opts?.compactHistoryLimit,
+        }),
+    });
+    if (repairResult.repaired && repairResult.response) {
+      return { response: repairResult.response, repairResult };
+    }
+    return { repairResult };
+  }
 }

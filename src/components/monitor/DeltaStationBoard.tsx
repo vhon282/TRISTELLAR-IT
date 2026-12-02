@@ -36,12 +36,9 @@ interface DeltaStationBoardProps {
   syncing?: boolean;
   defaultViewMode?: StationBoardViewMode;
   hideViewToggle?: boolean;
-  researching?: boolean;
-  newResearchCount?: number;
   onSelectStation: (stationId: string) => void;
   onTriggerSync?: () => void;
   onOpenAllAlerts?: () => void;
-  onOpenResearch?: () => void;
   onOpenAgentChat?: (agentId?: string) => void;
 }
 
@@ -117,12 +114,9 @@ export const DeltaStationBoard: React.FC<DeltaStationBoardProps> = ({
   syncing = false,
   defaultViewMode = '3d',
   hideViewToggle = false,
-  researching = false,
-  newResearchCount = 0,
   onSelectStation,
   onTriggerSync,
   onOpenAllAlerts,
-  onOpenResearch,
   onOpenAgentChat,
 }) => {
   const [viewMode, setViewMode] = useState<StationBoardViewMode>(defaultViewMode);
@@ -277,11 +271,8 @@ export const DeltaStationBoard: React.FC<DeltaStationBoardProps> = ({
           selectedStationId={selectedStationId}
           deltaSyncing={syncing}
           compact={compact}
-          researching={researching}
-          newResearchCount={newResearchCount}
           onSelectStation={onSelectStation}
           onTriggerSync={onTriggerSync}
-          onOpenResearch={onOpenResearch}
         />
       ) : viewMode === '3d' ? (
         <Suspense
@@ -297,11 +288,8 @@ export const DeltaStationBoard: React.FC<DeltaStationBoardProps> = ({
             selectedStationId={selectedStationId}
             deltaSyncing={syncing}
             compact={compact}
-            researching={researching}
-            newResearchCount={newResearchCount}
             onSelectStation={onSelectStation}
             onTriggerSync={onTriggerSync}
-            onOpenResearch={onOpenResearch}
           />
         </Suspense>
       ) : (

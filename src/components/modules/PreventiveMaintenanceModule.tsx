@@ -24,7 +24,6 @@ import {
   CmmsDelta,
   GoogleSheetLink,
   GoogleSheetTargetModule,
-  ImprovementProposal,
   ItNote,
   MaintenanceChecklistItem,
   MaintenanceResetMode,
@@ -59,7 +58,6 @@ interface PreventiveMaintenanceModuleProps {
   voucherSubmissions?: WifiVoucherSubmission[];
   itNotes?: ItNote[];
   cmmsDeltas?: CmmsDelta[];
-  improvementProposals?: ImprovementProposal[];
   initialSearch?: string;
   initialPresetScheduleDate?: string | null;
   onConsumePresetScheduleDate?: () => void;
@@ -135,7 +133,6 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
   voucherSubmissions = [],
   itNotes = [],
   cmmsDeltas = [],
-  improvementProposals = [],
   initialSearch = '',
   initialPresetScheduleDate = null,
   onConsumePresetScheduleDate,
@@ -355,7 +352,6 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
       voucherSubmissions,
       itNotes,
       cmmsDeltas,
-      improvementProposals,
     });
   }, [
     db,
@@ -365,7 +361,6 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
     voucherSubmissions,
     itNotes,
     cmmsDeltas,
-    improvementProposals,
   ]);
 
   const handleQuickToggleStatus = (task: MaintenanceTask) => {

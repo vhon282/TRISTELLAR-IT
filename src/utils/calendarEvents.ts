@@ -2,7 +2,6 @@ import type {
   ActiveModule,
   CmmsDatabase,
   CmmsDelta,
-  ImprovementProposal,
   ItNote,
   MaintenanceTask,
   WifiVoucherSubmission,
@@ -100,7 +99,7 @@ export const CALENDAR_CATEGORIES: CalendarCategoryMeta[] = [
   },
   {
     id: 'alerts',
-    label: 'Alerts & Research',
+    label: 'Delta Alerts',
     shortTag: 'ALT',
     swatchClass: 'bg-orange-600',
     chipClass:
@@ -202,7 +201,6 @@ export interface BuildUnifiedCalendarParams {
   voucherSubmissions?: WifiVoucherSubmission[];
   itNotes?: ItNote[];
   cmmsDeltas?: CmmsDelta[];
-  improvementProposals?: ImprovementProposal[];
 }
 
 export function buildUnifiedCalendarEvents(
@@ -214,7 +212,6 @@ export function buildUnifiedCalendarEvents(
     voucherSubmissions = [],
     itNotes = [],
     cmmsDeltas = [],
-    improvementProposals = [],
   } = params;
 
   const events: UnifiedCalendarEvent[] = [];
@@ -389,7 +386,7 @@ export function buildUnifiedCalendarEvents(
     });
   }
 
-  // 7. Delta Alerts & AI Improvement Research
+  // 7. Delta Alerts
   for (const delta of cmmsDeltas) {
     const date = normalizeToIsoDate(delta.detectedAt);
     if (!date) continue;
@@ -401,21 +398,6 @@ export function buildUnifiedCalendarEvents(
       subtitle: `${delta.severity.toUpperCase()} · ${delta.category} · ${delta.status}`,
       badgeText: delta.severity === 'critical' ? 'CRIT' : delta.severity === 'warning' ? 'WARN' : 'INFO',
       searchHaystack: `${delta.title} ${delta.summary} ${delta.category} ${delta.severity} ${delta.status}`.toLowerCase(),
-      targetModule: 'dashboard',
-    });
-  }
-
-  for (const prop of improvementProposals) {
-    const date = normalizeToIsoDate(prop.createdAt);
-    if (!date) continue;
-    events.push({
-      id: `res-${prop.id}`,
-      date,
-      category: 'alerts',
-      title: `Research: ${prop.title}`,
-      subtitle: `${prop.priority.toUpperCase()} · ${prop.focusArea} · ${prop.status}`,
-      badgeText: 'AI IDEA',
-      searchHaystack: `${prop.title} ${prop.focusArea} ${prop.category} ${prop.recommendation}`.toLowerCase(),
       targetModule: 'dashboard',
     });
   }

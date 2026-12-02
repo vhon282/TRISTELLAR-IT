@@ -6,7 +6,6 @@ import {
   CheckCircle2,
   ClipboardCheck,
   Headset,
-  Lightbulb,
   MessageSquareText,
   PackageSearch,
   RefreshCw,
@@ -17,12 +16,13 @@ import {
   Trash2,
   User,
   Wifi,
+  Wrench,
 } from 'lucide-react';
 import { Modal } from '../ui/Modal';
 import {
   AGENT_CHAT_PROFILES,
   getAgentChatProfile,
-  sendAgentChatMessage,
+  sendAgentChatMessageWithSelfRepair,
 } from '../../services/agentChat';
 import { getSavedApiBaseUrl, saveApiBaseUrl } from '../../services/apiOrigin';
 import { buildStationSnapshots } from '../../services/deltaMonitor';
@@ -30,6 +30,7 @@ import type {
   ActiveModule,
   AgentChatId,
   AgentChatMessage,
+  AgentSelfRepairReport,
   CmmsDelta,
   MonitorState,
   MonitorStationSnapshot,
@@ -54,7 +55,6 @@ const AGENT_ICONS: Record<AgentChatId, React.ReactNode> = {
   'parts-disposal': <PackageSearch className="w-4 h-4" />,
   'wifi-portal': <Wifi className="w-4 h-4" />,
   'comms-handover': <MessageSquareText className="w-4 h-4" />,
-  'research-agent': <Lightbulb className="w-4 h-4" />,
 };
 
 function formatMessageTime(iso: string): string {
@@ -177,6 +177,8 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
   const [sending, setSending] = useState(false);
   const [allowWriteActions, setAllowWriteActions] = useState(true);
   const [chatError, setChatError] = useState<string | null>(null);
+  const [repairStatusText, setRepairStatusText] = useState<string | null>(null);
+  const [repairReport, setRepairReport] = useState<AgentSelfRepairReport | null>(null);
   const [backendUrlDraft, setBackendUrlDraft] = useState<string>(() => getSavedApiBaseUrl());
   const [lastFailedTurn, setLastFailedTurn] = useState<{
     agentId: AgentChatId;
@@ -190,6 +192,8 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
     if (isOpen) {
       setSelectedAgentId(initialAgentId);
       setChatError(null);
+      setRepairStatusText(null);
+      setRepairReport(null);
       setLastFailedTurn(null);
       setBackendUrlDraft(getSavedApiBaseUrl());
       requestAnimationFrame(() => {
@@ -244,6 +248,8 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
       setDraft('');
     }
     setChatError(null);
+    setRepairStatusText(null);
+    setRepairReport(null);
     setLastFailedTurn(null);
     setThreads((prev) => ({
       ...prev,
@@ -252,27 +258,44 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
     setSending(true);
 
     try {
-      const response = await sendAgentChatMessage({
+      const { response, repairResult } = await sendAgentChatMessageWithSelfRepair({
         agentId: targetAgent,
         message: text,
         history: priorHistory,
         allowWriteActions,
+        onRepairProgress: (statusText) => setRepairStatusText(statusText),
       });
 
-      const replyMsg: AgentChatMessage = {
-        id: `m-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        role: 'model',
-        text: response.reply,
-        timestamp: response.answeredAt || new Date().toISOString(),
-        agentId: targetAgent,
-        actions: response.actions,
-      };
-      setThreads((prev) => ({
-        ...prev,
-        [targetAgent]: [...(prev[targetAgent] ?? []), replyMsg],
-      }));
-      if (response.actions && response.actions.length > 0) {
-        void onDataMutated?.();
+      if (response) {
+        const replyMsg: AgentChatMessage = {
+          id: `m-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          role: 'model',
+          text: response.reply,
+          timestamp: response.answeredAt || new Date().toISOString(),
+          agentId: targetAgent,
+          actions: response.actions,
+          selfRepair: response.selfRepair,
+        };
+        setThreads((prev) => ({
+          ...prev,
+          [targetAgent]: [...(prev[targetAgent] ?? []), replyMsg],
+        }));
+        if (response.actions && response.actions.length > 0) {
+          void onDataMutated?.();
+        }
+      } else {
+        const report = repairResult?.report ?? null;
+        setRepairReport(report);
+        setChatError(
+          repairResult?.finalError ||
+            report?.diagnosis ||
+            'Unable to reach agent chat right now.'
+        );
+        setLastFailedTurn({
+          agentId: targetAgent,
+          text,
+          priorHistory,
+        });
       }
     } catch (err) {
       const message =
@@ -284,6 +307,7 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
         priorHistory,
       });
     } finally {
+      setRepairStatusText(null);
       setSending(false);
     }
   };
@@ -292,37 +316,52 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
     if (!lastFailedTurn || sending) return;
     const { agentId: targetAgent, text, priorHistory } = lastFailedTurn;
     setChatError(null);
+    setRepairStatusText(null);
+    setRepairReport(null);
     setSending(true);
 
     try {
-      const response = await sendAgentChatMessage({
+      const { response, repairResult } = await sendAgentChatMessageWithSelfRepair({
         agentId: targetAgent,
         message: text,
         history: priorHistory,
         allowWriteActions,
+        onRepairProgress: (statusText) => setRepairStatusText(statusText),
       });
 
-      const replyMsg: AgentChatMessage = {
-        id: `m-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        role: 'model',
-        text: response.reply,
-        timestamp: response.answeredAt || new Date().toISOString(),
-        agentId: targetAgent,
-        actions: response.actions,
-      };
-      setThreads((prev) => ({
-        ...prev,
-        [targetAgent]: [...(prev[targetAgent] ?? []), replyMsg],
-      }));
-      setLastFailedTurn(null);
-      if (response.actions && response.actions.length > 0) {
-        void onDataMutated?.();
+      if (response) {
+        const replyMsg: AgentChatMessage = {
+          id: `m-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          role: 'model',
+          text: response.reply,
+          timestamp: response.answeredAt || new Date().toISOString(),
+          agentId: targetAgent,
+          actions: response.actions,
+          selfRepair: response.selfRepair,
+        };
+        setThreads((prev) => ({
+          ...prev,
+          [targetAgent]: [...(prev[targetAgent] ?? []), replyMsg],
+        }));
+        setLastFailedTurn(null);
+        if (response.actions && response.actions.length > 0) {
+          void onDataMutated?.();
+        }
+      } else {
+        const report = repairResult?.report ?? null;
+        setRepairReport(report);
+        setChatError(
+          repairResult?.finalError ||
+            report?.diagnosis ||
+            'Unable to reach agent chat right now.'
+        );
       }
     } catch (err) {
       const message =
         err instanceof Error ? err.message : 'Unable to reach agent chat right now.';
       setChatError(message);
     } finally {
+      setRepairStatusText(null);
       setSending(false);
     }
   };
@@ -340,6 +379,8 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
       [selectedAgentId]: [],
     }));
     setChatError(null);
+    setRepairStatusText(null);
+    setRepairReport(null);
     setLastFailedTurn(null);
   };
 
@@ -348,7 +389,7 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
       isOpen={isOpen}
       onClose={onClose}
       title="Chat with Operations Agents"
-      subtitle="Ask any monitoring or research agent about live assets, PM schedules, tickets, parts, or delta alerts."
+      subtitle="Ask any monitoring agent about live assets, PM schedules, tickets, parts, or delta alerts."
       maxWidthClass="max-w-5xl"
     >
       <div className="flex flex-col md:flex-row gap-4 min-h-[480px] max-h-[70vh]">
@@ -366,6 +407,8 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
             onChange={(e) => {
               setSelectedAgentId(e.target.value as AgentChatId);
               setChatError(null);
+              setRepairStatusText(null);
+              setRepairReport(null);
               setLastFailedTurn(null);
             }}
             className="w-full px-3 py-2 text-xs font-medium rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-950 text-stone-900 dark:text-stone-100"
@@ -398,6 +441,8 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
                 onClick={() => {
                   setSelectedAgentId(profile.id);
                   setChatError(null);
+                  setRepairStatusText(null);
+                  setRepairReport(null);
                   setLastFailedTurn(null);
                 }}
                 className={`w-full text-left px-3 py-2.5 rounded-lg border transition-colors flex items-start gap-2.5 ${
@@ -467,7 +512,22 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
               </div>
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={sending}
+                onClick={() =>
+                  void handleSend(
+                    'Analyze any CMMS data, sync, or monitor errors and repair them automatically.'
+                  )
+                }
+                title="Analyze CMMS PM links, dates, asset sync gaps, and monitor errors and apply automatic repairs."
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200 hover:border-orange-400 dark:hover:border-orange-600 hover:text-orange-700 dark:hover:text-orange-300 transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+              >
+                <Wrench className="w-3.5 h-3.5" />
+                <span>Self-Repair</span>
+              </button>
+
               <button
                 type="button"
                 onClick={() => setAllowWriteActions((prev) => !prev)}
@@ -531,7 +591,7 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
                   Start a conversation with {activeProfile.name}
                 </p>
                 <p className="text-xs text-stone-500 dark:text-stone-400 mt-1 max-w-md leading-relaxed">
-                  Responses use your live TRISTELLAR CMMS snapshot, recent delta alerts, and improvement research records.
+                  Responses use your live TRISTELLAR CMMS snapshot and recent delta alerts.
                 </p>
                 <div className="mt-4 flex flex-wrap justify-center gap-2 max-w-xl">
                   {activeProfile.starterPrompts.map((prompt) => (
@@ -589,6 +649,24 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
                         ) : (
                           renderFormattedChatText(msg.text)
                         )}
+                        {!isUser && msg.selfRepair?.repaired && (
+                          <div className="mt-2.5 pt-2 border-t border-stone-200/80 dark:border-stone-800">
+                            <div className="flex items-start gap-2 rounded-lg bg-amber-50/75 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 px-2.5 py-1.5 text-[11px] text-amber-900 dark:text-amber-200">
+                              <Wrench className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                              <div className="min-w-0 space-y-0.5">
+                                <div className="font-semibold">
+                                  Auto-Repaired ({msg.selfRepair.errorCategory.replace('_', ' ')})
+                                </div>
+                                <div className="text-amber-800 dark:text-amber-300">
+                                  {msg.selfRepair.diagnosis}
+                                </div>
+                                <div className="font-medium text-amber-950 dark:text-amber-100">
+                                  Fix applied: {msg.selfRepair.fixApplied}
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                        )}
                         {!isUser && msg.actions && msg.actions.length > 0 && (
                           <div className="mt-2.5 pt-2 border-t border-stone-200/80 dark:border-stone-800 space-y-1.5">
                             {msg.actions.map((act, idx) => (
@@ -623,8 +701,15 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
                     <div className="w-7 h-7 rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 flex items-center justify-center text-orange-600 dark:text-orange-400 shrink-0 mt-0.5">
                       {AGENT_ICONS[selectedAgentId]}
                     </div>
-                    <div className="rounded-xl px-3.5 py-2.5 text-xs bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 text-stone-500 dark:text-stone-400">
-                      Checking live CMMS snapshot and composing reply...
+                    <div className="rounded-xl px-3.5 py-2.5 text-xs bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 text-stone-600 dark:text-stone-300 flex items-center gap-2">
+                      {repairStatusText ? (
+                        <>
+                          <Wrench className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                          <span>{repairStatusText}</span>
+                        </>
+                      ) : (
+                        <span>Checking live CMMS snapshot and composing reply...</span>
+                      )}
                     </div>
                   </div>
                 )}
@@ -633,13 +718,13 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
             <div ref={messagesEndRef} />
           </div>
 
-          {/* Error Banner */}
+          {/* Error & Self-Repair Analysis Banner */}
           {chatError && (
-            <div className="mx-4 mb-2 px-3 py-2.5 rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-xs text-rose-700 dark:text-rose-300 space-y-2">
-              <div className="flex items-center justify-between gap-3">
+            <div className="mx-4 mb-2 px-3 py-2.5 rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-xs text-rose-800 dark:text-rose-200 space-y-2">
+              <div className="flex items-start justify-between gap-3">
                 <div className="flex items-start gap-2 min-w-0">
-                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                  <span className="break-words">{chatError}</span>
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600 dark:text-rose-400" />
+                  <span className="break-words font-medium">{chatError}</span>
                 </div>
                 {lastFailedTurn?.agentId === selectedAgentId && (
                   <button
@@ -649,12 +734,30 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
                     className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-md border border-rose-300 dark:border-rose-700 bg-white dark:bg-stone-900 text-rose-700 dark:text-rose-200 hover:bg-rose-100 dark:hover:bg-rose-900/50 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
                   >
                     <RefreshCw className={`w-3 h-3 ${sending ? 'animate-spin' : ''}`} />
-                    <span>Retry</span>
+                    <span>Run Self-Repair & Retry</span>
                   </button>
                 )}
               </div>
 
-              {(chatError.toLowerCase().includes('static host') ||
+              {repairReport && (
+                <div className="pt-2 border-t border-rose-200/80 dark:border-rose-800/80 text-[11px] space-y-1 text-rose-900 dark:text-rose-200">
+                  <div>
+                    <span className="font-semibold">Error Analysis:</span> {repairReport.diagnosis}
+                  </div>
+                  <div>
+                    <span className="font-semibold">Recommended Fix:</span> {repairReport.fixApplied}
+                  </div>
+                  {repairReport.checksRun.length > 0 && (
+                    <div className="text-[10px] text-rose-700 dark:text-rose-300 font-mono">
+                      Checks run: {repairReport.checksRun.join(' · ')}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {(repairReport?.errorCategory === 'routing' ||
+                repairReport?.errorCategory === 'configuration' ||
+                chatError.toLowerCase().includes('static host') ||
                 chatError.toLowerCase().includes('hosted server url')) && (
                 <div className="pt-2 border-t border-rose-200/80 dark:border-rose-800/80 flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
                   <input
@@ -676,6 +779,7 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
                           void handleRetry();
                         } else {
                           setChatError(null);
+                          setRepairReport(null);
                         }
                       }}
                       className="px-2.5 py-1.5 text-[11px] font-semibold rounded-md bg-orange-600 text-white hover:bg-orange-700 disabled:opacity-50 transition-colors whitespace-nowrap"

@@ -11,7 +11,6 @@ import {
   Minimize2,
   RefreshCw,
   RotateCcw,
-  Sparkles,
   Users,
 } from 'lucide-react';
 import type {
@@ -31,11 +30,8 @@ interface DeltaOffice3DProps {
   selectedStationId?: string | null;
   deltaSyncing?: boolean;
   compact?: boolean;
-  researching?: boolean;
-  newResearchCount?: number;
   onSelectStation: (stationId: string) => void;
   onTriggerSync?: () => void;
-  onOpenResearch?: () => void;
 }
 
 interface Station3DLayout {
@@ -54,7 +50,7 @@ interface Station3DLayout {
   skinColor: number;
 }
 
-type CameraPresetId = 'isometric' | 'standup' | 'server' | 'ai-desk' | 'lounge';
+type CameraPresetId = 'isometric' | 'standup' | 'server' | 'lounge';
 
 interface CameraPreset {
   id: CameraPresetId;
@@ -81,12 +77,6 @@ const CAMERA_PRESETS: CameraPreset[] = [
     label: 'Server Room',
     position: [-2.5, 6.2, 7.6],
     target: [-7.2, 1.0, 2.8],
-  },
-  {
-    id: 'ai-desk',
-    label: 'AI Command',
-    position: [4.2, 6.2, 2.8],
-    target: [2.4, 0.9, -3.2],
   },
   {
     id: 'lounge',
@@ -514,7 +504,6 @@ type AgentActivityKind =
   | 'writing_board'
   | 'inspect_server'
   | 'coffee_break'
-  | 'visit_ai_lab'
   | 'visit_standup';
 
 interface ArticulatedAgentRig {
@@ -547,21 +536,6 @@ interface StationSceneRig {
   activityDetail: string;
   nextSwitchAt: number;
   lastForcedMode: string;
-}
-
-interface ResearcherSceneRig {
-  rig: ArticulatedAgentRig;
-  badgeCtx: CanvasRenderingContext2D | null;
-  badgeTex: THREE.CanvasTexture;
-  lastBadgeKey: string;
-  currentPos: THREE.Vector3;
-  waypoints: Array<[number, number]>;
-  waypointIdx: number;
-  faceTarget: [number, number];
-  activity: 'research_desk' | 'bookshelf' | 'writing_board' | 'inspect_server' | 'coffee_break';
-  activityShort: string;
-  activityDetail: string;
-  nextSwitchAt: number;
 }
 
 function isInsideServerRoom(x: number, z: number): boolean {
@@ -649,11 +623,8 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
   selectedStationId = null,
   deltaSyncing = false,
   compact = false,
-  researching = false,
-  newResearchCount = 0,
   onSelectStation,
   onTriggerSync,
-  onOpenResearch,
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
 
@@ -751,12 +722,9 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
     selectedStationId: focusedId,
     deltaSyncing,
     standupMode,
-    researching,
-    newResearchCount,
     monitorState,
     onSelectStation,
     onTriggerSync,
-    onOpenResearch,
   });
 
   liveStateRef.current = {
@@ -764,12 +732,9 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
     selectedStationId: focusedId,
     deltaSyncing,
     standupMode,
-    researching,
-    newResearchCount,
     monitorState,
     onSelectStation,
     onTriggerSync,
-    onOpenResearch,
   };
 
   const cameraGoalRef = useRef<{
@@ -1285,54 +1250,8 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
     scene.add(standupGroup);
 
     // =========================================================================
-    // 3. BACK-CENTER WALNUT L-DESK & BOOKSHELF (AI Improvement Researcher Pod)
+    // 3. ARTICULATED AGENT MESH BUILDER
     // =========================================================================
-    const aiPodGroup = new THREE.Group();
-    aiPodGroup.position.set(2.4, 0, -3.7);
-    addContactShadow(aiPodGroup, 3.6, 2.8);
-
-    // L-shaped reception / executive command counter
-    const counterMain = new THREE.Mesh(
-      new THREE.BoxGeometry(2.4, 0.96, 0.72),
-      walnutWoodMat
-    );
-    counterMain.position.set(0, 0.48, 0.4);
-    counterMain.castShadow = !isSoftwareGl;
-    counterMain.receiveShadow = !isSoftwareGl;
-    aiPodGroup.add(counterMain);
-
-    const counterWing = new THREE.Mesh(
-      new THREE.BoxGeometry(0.72, 0.96, 1.55),
-      walnutWoodMat
-    );
-    counterWing.position.set(-0.84, 0.48, -0.35);
-    counterWing.castShadow = !isSoftwareGl;
-    aiPodGroup.add(counterWing);
-
-    // Tall bookshelf behind AI command desk (just like screenshot)
-    const shelfFrame = new THREE.Mesh(
-      new THREE.BoxGeometry(1.1, 1.75, 0.42),
-      walnutWoodMat
-    );
-    shelfFrame.position.set(0.65, 0.88, -1.65);
-    shelfFrame.castShadow = !isSoftwareGl;
-    aiPodGroup.add(shelfFrame);
-
-    // Holographic spinning AI core on counter
-    const aiCoreMat = new THREE.MeshStandardMaterial({
-      color: 0xc4b5fd,
-      emissive: 0x8b5cf6,
-      emissiveIntensity: 1.15,
-      roughness: 0.2,
-      metalness: 0.55,
-    });
-    const aiCoreMesh = new THREE.Mesh(
-      new THREE.OctahedronGeometry(0.22, 0),
-      aiCoreMat
-    );
-    aiCoreMesh.position.set(0.5, 1.25, 0.35);
-    aiPodGroup.add(aiCoreMesh);
-
     const buildAgentMesh = (
       shirtHex: number,
       hairHex: number,
@@ -1490,57 +1409,6 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
         tabletProp,
       };
     };
-
-    const researcherAgentRig = buildAgentMesh(0x6d28d9, 0x0f172a, 0xf1c29b);
-    researcherAgentRig.group.position.set(2.45, 0, -4.05);
-    scene.add(researcherAgentRig.group);
-
-    const aiBadge = createNameplateSprite(
-      'AI Lab',
-      '#a78bfa',
-      maxAnisotropy,
-      'Researching'
-    );
-    aiBadge.sprite.position.set(0, 1.82, 0);
-    researcherAgentRig.group.add(aiBadge.sprite);
-    createdTextures.push(aiBadge.texture);
-
-    const researchHitOnAgent = new THREE.Mesh(
-      new THREE.BoxGeometry(0.85, 1.75, 0.85),
-      hitProxyMat
-    );
-    researchHitOnAgent.position.set(0, 0.9, 0);
-    researchHitOnAgent.layers.set(1);
-    researchHitOnAgent.userData = { pickId: 'research-agent' };
-    researcherAgentRig.group.add(researchHitOnAgent);
-    pickTargets.push(researchHitOnAgent);
-
-    const researcherRig: ResearcherSceneRig = {
-      rig: researcherAgentRig,
-      badgeCtx: aiBadge.ctx,
-      badgeTex: aiBadge.texture,
-      lastBadgeKey: '',
-      currentPos: new THREE.Vector3(2.45, 0, -4.05),
-      waypoints: [[2.45, -4.05]],
-      waypointIdx: 0,
-      faceTarget: [2.45, -3.3],
-      activity: 'research_desk',
-      activityShort: 'Writing notes',
-      activityDetail: 'Writing architecture research at AI Command counter',
-      nextSwitchAt: 6,
-    };
-
-    const aiHit = new THREE.Mesh(
-      new THREE.BoxGeometry(3.0, 2.2, 2.6),
-      hitProxyMat
-    );
-    aiHit.position.set(0, 1.1, -0.2);
-    aiHit.layers.set(1);
-    aiHit.userData = { pickId: 'research-agent' };
-    aiPodGroup.add(aiHit);
-    pickTargets.push(aiHit);
-
-    scene.add(aiPodGroup);
 
     // =========================================================================
     // 4. BACK-RIGHT KITCHENETTE COUNTER + COFFEE BAR + OPS LOUNGE
@@ -1842,7 +1710,7 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
         'inspect_server',
         'typing',
         'coffee_break',
-        'visit_ai_lab',
+        'visit_standup',
       ];
       const startAct = initialActivities[rigIndex % initialActivities.length];
 
@@ -1918,19 +1786,6 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
           statusColor: '#fbbf24',
         };
       }
-      if (pickId === 'research-agent') {
-        return {
-          id: 'research-agent',
-          label: 'AI Command Desk · Improvement Lab',
-          detail: live.researching
-            ? 'Researching live operations via Google Search...'
-            : `${researcherRig.activityDetail} (${live.newResearchCount} proposals)`,
-          statusText: live.researching
-            ? 'Researching'
-            : researcherRig.activityShort,
-          statusColor: '#c4b5fd',
-        };
-      }
       const rigMatch = stationRigs.find((r) => r.stationId === pickId);
       const snap = live.snapshotMap.get(pickId);
       const stationMeta = MONITOR_STATIONS.find((s) => s.id === pickId);
@@ -1999,8 +1854,6 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
         live.onTriggerSync?.();
       } else if (hitId === 'standup-table') {
         handleToggleStandup();
-      } else if (hitId === 'research-agent') {
-        live.onOpenResearch?.();
       } else {
         setFocusedId(hitId);
         live.onSelectStation(hitId);
@@ -2073,13 +1926,6 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
         rig.activityDetail = loungeSpot
           ? 'Grabbing fresh coffee at kitchenette bar'
           : 'Reviewing notes with coffee in Ops Lounge';
-      } else if (act === 'visit_ai_lab') {
-        goalX = 1.9 + (idx % 2) * 0.8;
-        goalZ = -2.45;
-        faceX = 2.4;
-        faceZ = -3.7;
-        rig.activityShort = 'AI Lab sync';
-        rig.activityDetail = 'Collaborating with AI Lab on improvement ideas';
       } else {
         // visit_standup
         const ang = ((idx + 0.5) / 6) * Math.PI * 2;
@@ -2094,83 +1940,6 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
       rig.faceTarget = [faceX, faceZ];
       rig.waypoints = buildOfficePath(rig.currentPos.x, rig.currentPos.z, goalX, goalZ);
       rig.waypointIdx = 0;
-    };
-
-    const assignResearcherActivity = (
-      elapsed: number,
-      forceResearching: boolean
-    ) => {
-      const cycle: ResearcherSceneRig['activity'][] = [
-        'research_desk',
-        'bookshelf',
-        'writing_board',
-        'inspect_server',
-        'coffee_break',
-      ];
-      const nextAct = forceResearching
-        ? 'research_desk'
-        : cycle[Math.floor(elapsed / 12) % cycle.length];
-
-      if (
-        nextAct === researcherRig.activity &&
-        elapsed < researcherRig.nextSwitchAt &&
-        !forceResearching
-      ) {
-        return;
-      }
-      if (nextAct === researcherRig.activity && forceResearching) return;
-
-      researcherRig.activity = nextAct;
-      researcherRig.nextSwitchAt = elapsed + 11;
-
-      let goalX = 2.45;
-      let goalZ = -4.05;
-      let faceX = 2.45;
-      let faceZ = -3.3;
-
-      if (nextAct === 'research_desk') {
-        researcherRig.activityShort = forceResearching ? 'Researching' : 'Writing specs';
-        researcherRig.activityDetail = forceResearching
-          ? 'Synthesizing Google Search findings at AI Command desk'
-          : 'Writing CMMS improvement specs at AI Command desk';
-      } else if (nextAct === 'bookshelf') {
-        goalX = 3.05;
-        goalZ = -4.75;
-        faceX = 3.05;
-        faceZ = -5.6;
-        researcherRig.activityShort = 'Reading docs';
-        researcherRig.activityDetail = 'Pulling IT runbooks from AI Lab shelf';
-      } else if (nextAct === 'writing_board') {
-        goalX = 0.05;
-        goalZ = -4.95;
-        faceX = 0.05;
-        faceZ = -6.0;
-        researcherRig.activityShort = 'Writing board';
-        researcherRig.activityDetail = 'Diagramming workflow fixes on HQ Whiteboard';
-      } else if (nextAct === 'inspect_server') {
-        goalX = -5.95;
-        goalZ = 3.6;
-        faceX = -8.7;
-        faceZ = 3.6;
-        researcherRig.activityShort = 'Auditing Core';
-        researcherRig.activityDetail = 'Inspecting Sync Core delta telemetry';
-      } else {
-        goalX = 6.35;
-        goalZ = -4.45;
-        faceX = 6.2;
-        faceZ = -5.35;
-        researcherRig.activityShort = 'Coffee break';
-        researcherRig.activityDetail = 'Refilling coffee before next research sprint';
-      }
-
-      researcherRig.faceTarget = [faceX, faceZ];
-      researcherRig.waypoints = buildOfficePath(
-        researcherRig.currentPos.x,
-        researcherRig.currentPos.z,
-        goalX,
-        goalZ
-      );
-      researcherRig.waypointIdx = 0;
     };
 
     const advanceArticulatedWalk = (
@@ -2252,7 +2021,6 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
       'writing_notes',
       'inspect_server',
       'coffee_break',
-      'visit_ai_lab',
       'visit_standup',
     ];
 
@@ -2363,75 +2131,6 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
         lm.emissive.setHex(live.deltaSyncing ? 0xf97316 : 0x0ea5e9);
       }
 
-      // AI Command Core spin
-      aiCoreMesh.rotation.y = elapsed * (live.researching ? 2.6 : 0.85);
-      aiCoreMesh.position.y = 1.24 + Math.sin(elapsed * 2.2) * 0.04;
-      aiCoreMat.emissiveIntensity = live.researching ? 1.8 : 1.05;
-
-      // Update AI Lab Researcher autonomous activity
-      assignResearcherActivity(elapsed, live.researching);
-      const resWalk = advanceArticulatedWalk(
-        researcherRig.rig,
-        researcherRig.currentPos,
-        researcherRig.waypoints,
-        researcherRig.waypointIdx,
-        researcherRig.faceTarget,
-        delta,
-        elapsed,
-        1.7,
-        2.15
-      );
-      researcherRig.waypointIdx = resWalk.nextIdx;
-
-      researcherRig.rig.notepadProp.visible =
-        !resWalk.moving &&
-        (researcherRig.activity === 'research_desk' ||
-          researcherRig.activity === 'bookshelf');
-      researcherRig.rig.penProp.visible =
-        !resWalk.moving &&
-        (researcherRig.activity === 'writing_board' ||
-          researcherRig.activity === 'research_desk');
-      researcherRig.rig.coffeeCupProp.visible =
-        !resWalk.moving && researcherRig.activity === 'coffee_break';
-      researcherRig.rig.tabletProp.visible =
-        researcherRig.activity === 'inspect_server';
-
-      if (!resWalk.moving) {
-        if (researcherRig.activity === 'writing_board') {
-          researcherRig.rig.leftArmPivot.rotation.x = -0.35;
-          researcherRig.rig.rightArmPivot.rotation.x = -1.35 + Math.sin(elapsed * 7.5) * 0.14;
-          researcherRig.rig.rightArmPivot.rotation.z = Math.cos(elapsed * 5.2) * 0.22;
-          researcherRig.rig.headPivot.rotation.x = -0.1;
-          researcherRig.rig.headPivot.rotation.y = Math.sin(elapsed * 2.5) * 0.14;
-        } else if (researcherRig.activity === 'coffee_break') {
-          researcherRig.rig.leftArmPivot.rotation.x = -0.1;
-          researcherRig.rig.rightArmPivot.rotation.x = -0.95 + Math.sin(elapsed * 1.8) * 0.28;
-          researcherRig.rig.rightArmPivot.rotation.z = 0;
-          researcherRig.rig.headPivot.rotation.x = -0.05;
-        } else {
-          const scribble = Math.sin(elapsed * 11) * 0.15;
-          researcherRig.rig.leftArmPivot.rotation.x = -0.68;
-          researcherRig.rig.rightArmPivot.rotation.x = -0.78 + scribble;
-          researcherRig.rig.rightArmPivot.rotation.z = Math.cos(elapsed * 8) * 0.12;
-          researcherRig.rig.headPivot.rotation.x = 0.22;
-          researcherRig.rig.headPivot.rotation.y = Math.sin(elapsed * 1.9) * 0.16;
-        }
-      }
-
-      const resBadgeKey = `res|${live.researching ? 1 : 0}|${live.newResearchCount}|${researcherRig.activityShort}`;
-      if (resBadgeKey !== researcherRig.lastBadgeKey && researcherRig.badgeCtx) {
-        researcherRig.lastBadgeKey = resBadgeKey;
-        drawBadgeCanvas(
-          researcherRig.badgeCtx,
-          'AI Lab',
-          live.researching ? '#c084fc' : '#a78bfa',
-          live.newResearchCount,
-          currentHoveredId === 'research-agent',
-          researcherRig.activityShort
-        );
-        researcherRig.badgeTex.needsUpdate = true;
-      }
-
       // Update each IT station agent + floating nameplate
       for (let i = 0; i < stationRigs.length; i += 1) {
         const rig = stationRigs[i];
@@ -2484,7 +2183,6 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
             'writing_board',
             'typing',
             'inspect_server',
-            'visit_ai_lab',
           ];
           const pool = status === 'Idle' ? ACTIVITY_POOL : urgentPool;
           const step = Math.floor(elapsed / 7) + i * 2;
@@ -2520,8 +2218,7 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
           !forcedMode && atDestination && rig.activity === 'coffee_break';
         const isTablet =
           forcedMode === 'sync' ||
-          (!forcedMode &&
-            (rig.activity === 'inspect_server' || rig.activity === 'visit_ai_lab'));
+          (!forcedMode && rig.activity === 'inspect_server');
 
         rig.rig.notepadProp.visible = isWritingNotes;
         rig.rig.penProp.visible = isWritingNotes || isWritingBoard;
@@ -2558,12 +2255,6 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
             rig.rig.rightArmPivot.rotation.z = 0;
             rig.rig.headPivot.rotation.x = -0.05;
             rig.rig.headPivot.rotation.y = Math.sin(elapsed * 1.2 + i) * 0.26;
-          } else if (rig.activity === 'visit_ai_lab') {
-            rig.rig.leftArmPivot.rotation.x = -0.58;
-            rig.rig.rightArmPivot.rotation.x = -0.6 + Math.sin(elapsed * 4.5 + i) * 0.22;
-            rig.rig.rightArmPivot.rotation.z = 0;
-            rig.rig.headPivot.rotation.x = -0.04;
-            rig.rig.headPivot.rotation.y = Math.sin(elapsed * 2.1 + i) * 0.2;
           } else {
             // typing at desk
             const typeM = Math.sin(elapsed * 13 + i * 2.1) * 0.14;
@@ -2610,7 +2301,6 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
         for (const r of stationRigs) {
           nextMap[r.stationId] = r.activityDetail;
         }
-        nextMap['research-agent'] = researcherRig.activityDetail;
         setAgentActivities((prev) => {
           let changed = false;
           for (const key of Object.keys(nextMap)) {
@@ -2746,21 +2436,6 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
               </button>
             );
           })}
-          {onOpenResearch && (
-            <button
-              type="button"
-              onClick={onOpenResearch}
-              className="inline-flex items-center gap-1.5 rounded-md border border-violet-800/80 bg-violet-950/50 px-2 py-1 text-[11px] font-medium text-violet-200 hover:bg-violet-900/60 whitespace-nowrap shrink-0"
-            >
-              <Sparkles className="w-3 h-3 text-violet-300" />
-              <span>AI Lab</span>
-              {newResearchCount > 0 && (
-                <span className="font-mono text-[10px] text-violet-300">
-                  {newResearchCount}
-                </span>
-              )}
-            </button>
-          )}
         </div>
       </div>
 

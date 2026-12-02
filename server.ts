@@ -19,12 +19,9 @@ import type {
   AgentExecutedAction,
   ChatChannel,
   DeltaSeverity,
-  ImprovementProposal,
   ItNote,
   NoteCategory,
   OnlinePresenceUser,
-  ResearchPriority,
-  ResearchSource,
   TeamChatMessage,
 } from './src/types/cmms.ts';
 
@@ -48,7 +45,6 @@ const SUPABASE_SERVICE_ROLE_KEY = (
 ).trim();
 const MONITOR_SYNC_SECRET = (process.env.MONITOR_SYNC_SECRET || '').trim();
 const MONITOR_STATE_ID = 'cmms_default';
-const RESEARCH_STATE_ID = 'research_agent';
 
 const isValidSupabaseUrl =
   Boolean(SUPABASE_URL) &&
@@ -605,310 +601,6 @@ async function summarizeDeltasWithGemini(deltas: RawDeltaCandidate[]): Promise<
     .filter((item) => Boolean(item.sourceKey && item.summary));
 }
 
-async function gatherProjectResearchContext(client: SupabaseClient): Promise<{
-  operationalSummary: Record<string, unknown>;
-  existingTitles: string[];
-}> {
-  const [stateRes, deltasRes, existingRes] = await Promise.all([
-    client.from('cmms_state').select('payload, updated_at').eq('id', 1).maybeSingle(),
-    client
-      .from('cmms_deltas')
-      .select('category, severity, title, status')
-      .order('detected_at', { ascending: false })
-      .limit(12),
-    client
-      .from('improvement_research')
-      .select('title, status')
-      .order('created_at', { ascending: false })
-      .limit(20),
-  ]);
-
-  const payload =
-    stateRes.data?.payload && typeof stateRes.data.payload === 'object'
-      ? (stateRes.data.payload as Record<string, unknown>)
-      : {};
-
-  const assets = Array.isArray(payload.assets) ? (payload.assets as Record<string, unknown>[]) : [];
-  const tasks = Array.isArray(payload.maintenanceTasks)
-    ? (payload.maintenanceTasks as Record<string, unknown>[])
-    : [];
-  const parts = Array.isArray(payload.spareParts)
-    ? (payload.spareParts as Record<string, unknown>[])
-    : [];
-  const tickets = Array.isArray(payload.helpdeskTickets)
-    ? (payload.helpdeskTickets as Record<string, unknown>[])
-    : [];
-  const vouchers = Array.isArray(payload.wifiVouchers)
-    ? (payload.wifiVouchers as Record<string, unknown>[])
-    : [];
-
-  const categoryCounts = new Map<string, number>();
-  for (const t of tickets) {
-    const cat = String(t.category || 'Uncategorized').trim() || 'Uncategorized';
-    categoryCounts.set(cat, (categoryCounts.get(cat) || 0) + 1);
-  }
-  const topHelpdeskCategories = Array.from(categoryCounts.entries())
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 6)
-    .map(([category, count]) => ({ category, count }));
-
-  const downAssets = assets.filter((a) => {
-    const s = String(a.operationalStatus || '');
-    return s === 'DOWN' || s === 'DEGRADED' || s === 'MAINTENANCE';
-  }).length;
-  const pendingPm = tasks.filter((t) => String(t.status || '') === 'Pending').length;
-  const urgentParts = parts.filter(
-    (p) => Boolean(p.isUrgent) || Number(p.stockLeft ?? 0) === 0
-  ).length;
-
-  const existingTitles = Array.isArray(existingRes.data)
-    ? existingRes.data.map((r) => String(r.title || '').trim()).filter(Boolean)
-    : [];
-
-  return {
-    operationalSummary: {
-      project: 'TRISTELLAR IT DEPT. CMMS (React + TypeScript + Vite + Express + Supabase + Ruijie Wi-Fi Portal)',
-      branches: ['Conchu Warehouse', 'Tanza Main', 'Bacoor', 'Amaya', 'Jack Building', 'Bulacan'],
-      totalAssets: assets.length,
-      assetsNeedingAttention: downAssets,
-      totalPmTasks: tasks.length,
-      pendingPmTasks: pendingPm,
-      urgentOrZeroStockParts: urgentParts,
-      totalHelpdeskTickets: tickets.length,
-      topHelpdeskCategories,
-      totalWifiVouchers: vouchers.length,
-      recentDeltas: Array.isArray(deltasRes.data) ? deltasRes.data : [],
-    },
-    existingTitles,
-  };
-}
-
-async function runProjectImprovementResearch(
-  client: SupabaseClient,
-  options: { focusArea: string; customTopic?: string }
-): Promise<{ proposals: ImprovementProposal[]; researchedAt: string }> {
-  // Fail fast if GEMINI_API_KEY is missing before hitting Supabase state
-  getValidatedGeminiApiKey();
-
-  const { operationalSummary, existingTitles } = await gatherProjectResearchContext(client);
-  const researchedAt = new Date().toISOString();
-
-  await client.from('monitor_state').upsert(
-    {
-      id: RESEARCH_STATE_ID,
-      last_checked_at: researchedAt,
-      last_sync_status: 'researching',
-      last_delta_count: 0,
-      last_error: null,
-      updated_at: researchedAt,
-    },
-    { onConflict: 'id' }
-  );
-
-  try {
-    const researchPrompt = [
-      `Focus Area: ${options.focusArea}`,
-      options.customTopic ? `Specific Question / Topic: ${options.customTopic}` : '',
-      `Live Project Operational Snapshot:\n${JSON.stringify(operationalSummary, null, 2)}`,
-      existingTitles.length > 0
-        ? `Already Researched Topics (DO NOT repeat these—propose fresh angles):\n- ${existingTitles.join('\n- ')}`
-        : '',
-      'Use Google Search to research proven IT CMMS, helpdesk ticket deflection, kiosk/printer/network reliability, Ruijie captive portal security, preventive maintenance automation, and full-stack React + Express + Supabase engineering improvements.',
-      'Produce 2 to 3 specific, practical, high-ROI improvement proposals tailored to TRISTELLAR IT DEPT. CMMS.',
-    ]
-      .filter(Boolean)
-      .join('\n\n');
-
-    // Step 1: Grounded research with Google Search
-    const groundedRes = await generateGeminiContentWithGuardrails({
-      model: 'gemini-4-hydrogen',
-      contents: researchPrompt,
-      config: {
-        systemInstruction:
-          'You are a Principal IT Systems & Full-Stack CMMS Improvement Researcher. Research practical, real-world ways to reduce helpdesk downtime, harden Ruijie Wi-Fi/network operations, streamline preventive maintenance, and modernize this React + Express + Supabase CMMS.',
-        tools: [{ googleSearch: {} }],
-      },
-    });
-
-    const groundedText = (groundedRes.text || '').trim();
-    if (!groundedText) {
-      throw new Error('Gemini research returned empty findings.');
-    }
-
-    const rawChunks =
-      groundedRes.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
-    const extractedSources: ResearchSource[] = [];
-    const seenUris = new Set<string>();
-    for (const chunk of rawChunks) {
-      const web = (chunk as { web?: { uri?: string; title?: string } }).web;
-      const uri = typeof web?.uri === 'string' ? web.uri.trim() : '';
-      const title = typeof web?.title === 'string' ? web.title.trim() : '';
-      if (!uri || !/^https?:\/\//i.test(uri) || seenUris.has(uri)) continue;
-      seenUris.add(uri);
-      extractedSources.push({
-        title: title || uri,
-        uri,
-      });
-      if (extractedSources.length >= 6) break;
-    }
-
-    // Step 2: Structure the grounded findings into actionable CMMS improvement proposals
-    const structuredRes = await generateGeminiContentWithGuardrails({
-      model: 'gemini-4-hydrogen',
-      contents: [
-        `Grounded Research Findings:\n${groundedText}`,
-        `Operational Snapshot Reference:\n${JSON.stringify(operationalSummary)}`,
-      ].join('\n\n'),
-      config: {
-        systemInstruction:
-          'Convert the grounded research findings into 2 to 3 structured, concrete improvement proposals for TRISTELLAR IT DEPT. CMMS. Avoid generic advice; include exact measurable problems observed and concrete implementation steps.',
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              category: { type: Type.STRING },
-              priority: { type: Type.STRING, enum: ['high', 'medium', 'low'] },
-              title: { type: Type.STRING },
-              problemObserved: { type: Type.STRING },
-              recommendation: { type: Type.STRING },
-              expectedImpact: { type: Type.STRING },
-              implementationSteps: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
-              },
-            },
-            required: [
-              'category',
-              'priority',
-              'title',
-              'problemObserved',
-              'recommendation',
-              'expectedImpact',
-              'implementationSteps',
-            ],
-          },
-        },
-      },
-    });
-
-    const structuredRaw = (structuredRes.text || '').trim();
-    if (!structuredRaw) {
-      throw new Error('Gemini failed to format structured research proposals.');
-    }
-
-    const parsed = JSON.parse(structuredRaw) as unknown;
-    if (!Array.isArray(parsed) || parsed.length === 0) {
-      throw new Error('Gemini returned no structured improvement proposals.');
-    }
-
-    const nowIso = new Date().toISOString();
-    const rowsToInsert = parsed
-      .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
-      .slice(0, 3)
-      .map((item, idx) => {
-        const prioRaw = String(item.priority || 'medium').toLowerCase();
-        const priority: ResearchPriority =
-          prioRaw === 'high' || prioRaw === 'low' ? prioRaw : 'medium';
-        const steps = Array.isArray(item.implementationSteps)
-          ? item.implementationSteps
-              .map((s) => String(s || '').trim())
-              .filter(Boolean)
-              .slice(0, 6)
-          : [];
-        const id = `res-${Date.now().toString(36)}-${idx}-${crypto
-          .randomBytes(3)
-          .toString('hex')}`;
-
-        return {
-          id,
-          focus_area: options.focusArea,
-          category: String(item.category || 'Operations').trim().slice(0, 60) || 'Operations',
-          priority,
-          title: String(item.title || 'CMMS Improvement Proposal').trim().slice(0, 140),
-          problem_observed: String(item.problemObserved || '').trim().slice(0, 600),
-          recommendation: String(item.recommendation || '').trim().slice(0, 800),
-          expected_impact: String(item.expectedImpact || '').trim().slice(0, 400),
-          implementation_steps: steps,
-          sources: extractedSources,
-          status: 'new',
-          created_at: nowIso,
-          updated_at: nowIso,
-        };
-      })
-      .filter((r) => Boolean(r.title && r.recommendation));
-
-    if (rowsToInsert.length === 0) {
-      throw new Error('No valid improvement proposals could be parsed.');
-    }
-
-    const { error: insertErr } = await client
-      .from('improvement_research')
-      .insert(rowsToInsert);
-
-    if (insertErr) {
-      if (isMissingRelationError(insertErr)) {
-        throw new Error(
-          'Table "public.improvement_research" does not exist in Supabase yet. Run supabase/migrations/20261128010000_create_improvement_research.sql in the Supabase SQL Editor.'
-        );
-      }
-      throw new Error(`Failed saving research proposals: ${insertErr.message}`);
-    }
-
-    await client.from('monitor_state').upsert(
-      {
-        id: RESEARCH_STATE_ID,
-        last_checked_at: nowIso,
-        last_sync_status: 'ok',
-        last_delta_count: rowsToInsert.length,
-        last_error: null,
-        updated_at: nowIso,
-      },
-      { onConflict: 'id' }
-    );
-
-    const proposals: ImprovementProposal[] = rowsToInsert.map((r) => ({
-      id: r.id,
-      focusArea: r.focus_area,
-      category: r.category,
-      priority: r.priority as ResearchPriority,
-      title: r.title,
-      problemObserved: r.problem_observed,
-      recommendation: r.recommendation,
-      expectedImpact: r.expected_impact,
-      implementationSteps: r.implementation_steps,
-      sources: r.sources,
-      status: 'new',
-      createdAt: r.created_at,
-      updatedAt: r.updated_at,
-    }));
-
-    return { proposals, researchedAt: nowIso };
-  } catch (err) {
-    const cleanErrMsg =
-      err instanceof GeminiAuthError || err instanceof GeminiQuotaError
-        ? err.message
-        : sanitizeGeminiErrorDetail(err) ||
-          (err instanceof Error ? err.message : 'Research agent run failed.');
-    await client.from('monitor_state').upsert(
-      {
-        id: RESEARCH_STATE_ID,
-        last_checked_at: researchedAt,
-        last_sync_status:
-          err instanceof GeminiQuotaError || isGeminiQuotaExceeded(err)
-            ? 'paused_quota'
-            : 'error',
-        last_delta_count: 0,
-        last_error: cleanErrMsg.slice(0, 500),
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: 'id' }
-    );
-    throw err;
-  }
-}
-
 const AGENT_PERSONAS: Record<
   AgentChatId,
   { name: string; role: string; guidance: string }
@@ -955,30 +647,19 @@ const AGENT_PERSONAS: Record<
     guidance:
       'Focus on recent IT shift handover notes, team chat highlights, AnyDesk IDs, CCTV cameras, and two-way radio channels.',
   },
-  'research-agent': {
-    name: 'Improvement Research Agent',
-    role: 'Continuous CMMS Optimization & Reliability Researcher',
-    guidance:
-      'Focus on diagnosing recurring bottlenecks across CMMS metrics, reviewing existing improvement proposals, and suggesting actionable engineering or operational upgrades.',
-  },
 };
 
 async function gatherAgentChatContext(
   client: SupabaseClient,
   agentId: AgentChatId
 ): Promise<Record<string, unknown>> {
-  const [stateRes, deltasRes, researchRes, ticketsRes, vouchersRes] = await Promise.all([
+  const [stateRes, deltasRes, ticketsRes, vouchersRes] = await Promise.all([
     client.from('cmms_state').select('payload, updated_at').eq('id', 1).maybeSingle(),
     client
       .from('cmms_deltas')
       .select('source_table, category, severity, title, summary, status, detected_at')
       .order('detected_at', { ascending: false })
       .limit(20),
-    client
-      .from('improvement_research')
-      .select('focus_area, priority, title, problem_observed, recommendation, status')
-      .order('created_at', { ascending: false })
-      .limit(10),
     client
       .from('helpdesk_tickets')
       .select('ticket_no, date, branch_location, description, category, status, attended_by')
@@ -1193,10 +874,6 @@ async function gatherAgentChatContext(
     baseContext.sampleRadio = radioEntries.slice(0, 10);
   }
 
-  if (agentId === 'all' || agentId === 'research-agent') {
-    baseContext.improvementProposals = Array.isArray(researchRes.data) ? researchRes.data : [];
-  }
-
   return baseContext;
 }
 
@@ -1260,6 +937,15 @@ const AGENT_READ_TOOLS: FunctionDeclaration[] = [
         },
         limit: { type: Type.NUMBER, description: 'Maximum rows to return (default 40).' },
       },
+    },
+  },
+  {
+    name: 'inspect_cmms_health',
+    description:
+      'Analyze CMMS database, background monitor_state errors, orphaned PM links, date typos, and asset maintenance sync gaps without modifying records.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {},
     },
   },
 ];
@@ -1395,6 +1081,20 @@ const AGENT_WRITE_TOOLS: FunctionDeclaration[] = [
       required: ['status'],
     },
   },
+  {
+    name: 'diagnose_and_repair_cmms',
+    description:
+      'Analyze and automatically repair CMMS data & sync errors: relink orphaned PM tasks to assets, fix missing PM year/quarter or 20226 date typos, sync asset lastMaintenanceDate from Done PM logs, and clear stuck monitor_state error flags.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        focus: {
+          type: Type.STRING,
+          description: 'Optional area to repair: all, pm, assets, helpdesk, or monitor.',
+        },
+      },
+    },
+  },
 ];
 
 async function loadCmmsStatePayload(
@@ -1461,6 +1161,7 @@ async function executeAgentTool(params: {
     'update_spare_part',
     'create_it_note',
     'update_delta_alerts',
+    'diagnose_and_repair_cmms',
   ]);
   if (writeToolNames.has(toolName) && !allowWriteActions) {
     return {
@@ -1706,11 +1407,18 @@ async function executeAgentTool(params: {
     });
 
     if (deletedLabels.length === 0) {
+      const sampleSeqs = tasks
+        .slice(0, 10)
+        .map((t) => String(t.seqNumber || t.assetCode || ''))
+        .filter(Boolean);
       return {
-        ok: true,
+        ok: false,
         deletedCount: 0,
         deletedSeqNumbers: [],
-        message: 'No matching PM work orders were found to delete.',
+        error: 'No matching PM work orders were found to delete.',
+        diagnosticHint:
+          'Call search_pm_tasks to inspect actual seqNumber, year, quarter, or task id values before retrying delete_pm_tasks.',
+        sampleSeqNumbers: sampleSeqs,
       };
     }
 
@@ -1795,10 +1503,17 @@ async function executeAgentTool(params: {
     });
 
     if (updatedLabels.length === 0) {
+      const sampleSeqs = tasks
+        .slice(0, 10)
+        .map((t) => String(t.seqNumber || t.assetCode || ''))
+        .filter(Boolean);
       return {
-        ok: true,
+        ok: false,
         updatedCount: 0,
-        message: 'No matching PM work orders found.',
+        error: 'No matching PM work orders found.',
+        diagnosticHint:
+          'Call search_pm_tasks to verify exact seqNumbers or taskIds and retry update_pm_tasks.',
+        sampleSeqNumbers: sampleSeqs,
       };
     }
 
@@ -1868,7 +1583,20 @@ async function executeAgentTool(params: {
     });
 
     if (!matchedAssetLabel) {
-      return { ok: false, error: 'Matching asset not found.' };
+      const closestAssets = assets
+        .filter((a) => {
+          const hay = `${String(a.assetCode || '')} ${String(a.equipmentName || '')}`.toLowerCase();
+          return assetCode ? hay.includes(assetCode.toLowerCase().slice(0, 4)) : false;
+        })
+        .slice(0, 6)
+        .map((a) => ({ id: a.id, assetCode: a.assetCode, equipmentName: a.equipmentName }));
+      return {
+        ok: false,
+        error: 'Matching asset not found.',
+        diagnosticHint:
+          'Call search_assets to find the exact assetCode or assetId and retry update_asset.',
+        closestAssets,
+      };
     }
 
     payload.assets = nextAssets;
@@ -1922,7 +1650,14 @@ async function executeAgentTool(params: {
     });
 
     if (!updatedItemLabel) {
-      return { ok: false, error: 'Matching spare part not found.' };
+      const sampleParts = parts.slice(0, 8).map((p) => ({ id: p.id, item: p.item }));
+      return {
+        ok: false,
+        error: 'Matching spare part not found.',
+        diagnosticHint:
+          'Call search_spare_parts to get the exact partId or item name and retry update_spare_part.',
+        sampleParts,
+      };
     }
 
     payload.spareParts = nextParts;
@@ -2028,6 +1763,227 @@ async function executeAgentTool(params: {
       affectedCount: targetIds.length,
     });
     return { ok: true, updatedCount: targetIds.length, status: targetStatus };
+  }
+
+  if (toolName === 'inspect_cmms_health' || toolName === 'diagnose_and_repair_cmms') {
+    const isRepair = toolName === 'diagnose_and_repair_cmms';
+    const focus = typeof args.focus === 'string' ? args.focus.trim().toLowerCase() : 'all';
+    const payload = await loadCmmsStatePayload(client);
+    const assets = Array.isArray(payload.assets)
+      ? (payload.assets as Record<string, unknown>[])
+      : [];
+    const tasks = Array.isArray(payload.maintenanceTasks)
+      ? (payload.maintenanceTasks as Record<string, unknown>[])
+      : [];
+    const tickets = Array.isArray(payload.helpdeskTickets)
+      ? (payload.helpdeskTickets as Record<string, unknown>[])
+      : [];
+
+    const assetByCode = new Map<string, Record<string, unknown>>();
+    const assetById = new Map<string, Record<string, unknown>>();
+    for (const a of assets) {
+      if (a.id) assetById.set(String(a.id), a);
+      if (a.assetCode) assetByCode.set(String(a.assetCode).trim().toUpperCase(), a);
+    }
+
+    const findings: string[] = [];
+    const fixesApplied: string[] = [];
+    let stateMutated = false;
+
+    const deriveQuarter = (dateStr: string): string => {
+      const m = Number(dateStr.split('-')[1]);
+      if (!Number.isFinite(m) || m < 1 || m > 12) return 'Q4';
+      if (m <= 3) return 'Q1';
+      if (m <= 6) return 'Q2';
+      if (m <= 9) return 'Q3';
+      return 'Q4';
+    };
+
+    // 1. Check & repair PM tasks
+    let relinkedTasks = 0;
+    let normalizedPmMeta = 0;
+    const latestDoneDateByAssetKey = new Map<string, string>();
+    const nextTasks = tasks.map((t) => {
+      const copy = { ...t };
+      const code = String(copy.assetCode || '').trim().toUpperCase();
+      const matchedAsset = assetByCode.get(code);
+      if (matchedAsset && String(copy.assetId || '') !== String(matchedAsset.id || '')) {
+        relinkedTasks += 1;
+        if (isRepair) {
+          copy.assetId = matchedAsset.id;
+          stateMutated = true;
+        }
+      }
+
+      const rawSched = String(copy.scheduledDate || '').replace(/\b20226\b/g, '2026');
+      const rawActual = String(copy.actualDate || '').replace(/\b20226\b/g, '2026');
+      if (rawSched !== String(copy.scheduledDate || '') || rawActual !== String(copy.actualDate || '')) {
+        normalizedPmMeta += 1;
+        if (isRepair) {
+          copy.scheduledDate = rawSched;
+          copy.actualDate = rawActual;
+          stateMutated = true;
+        }
+      }
+
+      const refDate = rawActual || rawSched;
+      const derivedYear = Number(refDate.slice(0, 4));
+      if ((!copy.year || Number(copy.year) < 1990) && Number.isFinite(derivedYear) && derivedYear > 1990) {
+        normalizedPmMeta += 1;
+        if (isRepair) {
+          copy.year = derivedYear;
+          stateMutated = true;
+        }
+      }
+      if (!['Q1', 'Q2', 'Q3', 'Q4'].includes(String(copy.quarter || '')) && /^\d{4}-\d{2}-\d{2}$/.test(refDate)) {
+        normalizedPmMeta += 1;
+        if (isRepair) {
+          copy.quarter = deriveQuarter(refDate);
+          stateMutated = true;
+        }
+      }
+
+      if (copy.status === 'Done' && /^\d{4}-\d{2}-\d{2}$/.test(rawActual)) {
+        const key = String(copy.assetId || code);
+        const prev = latestDoneDateByAssetKey.get(key) || '';
+        if (rawActual > prev) latestDoneDateByAssetKey.set(key, rawActual);
+      }
+
+      return copy;
+    });
+
+    if (relinkedTasks > 0) {
+      findings.push(`${relinkedTasks} PM task(s) had outdated assetId references.`);
+      if (isRepair && (focus === 'all' || focus === 'pm')) {
+        fixesApplied.push(`Relinked ${relinkedTasks} PM task(s) to their matching asset IDs.`);
+      }
+    }
+    if (normalizedPmMeta > 0) {
+      findings.push(`${normalizedPmMeta} PM field(s) had missing year/quarter or malformed date.`);
+      if (isRepair && (focus === 'all' || focus === 'pm')) {
+        fixesApplied.push(`Normalized ${normalizedPmMeta} PM date/year/quarter metadata field(s).`);
+      }
+    }
+
+    // 2. Sync Asset lastMaintenanceDate / missing operationalStatus
+    let syncedAssets = 0;
+    const nextAssets = assets.map((a) => {
+      const copy = { ...a };
+      const keyById = String(copy.id || '');
+      const keyByCode = String(copy.assetCode || '').trim().toUpperCase();
+      const newestPm =
+        latestDoneDateByAssetKey.get(keyById) || latestDoneDateByAssetKey.get(keyByCode) || '';
+      const currentLast = String(copy.lastMaintenanceDate || '');
+      if (newestPm && (!/^\d{4}-\d{2}-\d{2}$/.test(currentLast) || newestPm > currentLast)) {
+        syncedAssets += 1;
+        if (isRepair && (focus === 'all' || focus === 'assets')) {
+          copy.lastMaintenanceDate = newestPm;
+          stateMutated = true;
+        }
+      }
+      if (!copy.operationalStatus) {
+        syncedAssets += 1;
+        if (isRepair && (focus === 'all' || focus === 'assets')) {
+          copy.operationalStatus = 'OPERATIONAL';
+          stateMutated = true;
+        }
+      }
+      return copy;
+    });
+
+    if (syncedAssets > 0) {
+      findings.push(`${syncedAssets} asset(s) had stale lastMaintenanceDate or missing status.`);
+      if (isRepair && (focus === 'all' || focus === 'assets')) {
+        fixesApplied.push(`Synced lastMaintenanceDate/status on ${syncedAssets} asset(s).`);
+      }
+    }
+
+    // 3. Helpdesk date typos
+    let fixedTicketDates = 0;
+    const nextTickets = tickets.map((tk) => {
+      const d = String(tk.date || '');
+      const ds = String(tk.dateStart || '');
+      const df = String(tk.dateFinish || '');
+      if (/\b20226\b/.test(d) || /\b20226\b/.test(ds) || /\b20226\b/.test(df)) {
+        fixedTicketDates += 1;
+        if (isRepair && (focus === 'all' || focus === 'helpdesk')) {
+          stateMutated = true;
+          return {
+            ...tk,
+            date: d.replace(/\b20226\b/g, '2026'),
+            dateStart: ds.replace(/\b20226\b/g, '2026'),
+            dateFinish: df.replace(/\b20226\b/g, '2026'),
+          };
+        }
+      }
+      return tk;
+    });
+    if (fixedTicketDates > 0) {
+      findings.push(`${fixedTicketDates} helpdesk ticket(s) contained a 20226 year typo.`);
+      if (isRepair && (focus === 'all' || focus === 'helpdesk')) {
+        fixesApplied.push(`Fixed year typo on ${fixedTicketDates} helpdesk ticket(s).`);
+      }
+    }
+
+    if (isRepair && stateMutated) {
+      if (focus === 'all' || focus === 'pm') payload.maintenanceTasks = nextTasks;
+      if (focus === 'all' || focus === 'assets') payload.assets = nextAssets;
+      if (focus === 'all' || focus === 'helpdesk') payload.helpdeskTickets = nextTickets;
+      await saveCmmsStatePayload(client, payload, operatorUserId);
+    }
+
+    // 4. Inspect & clear stuck monitor_state errors
+    const { data: monitorRows } = await client
+      .from('monitor_state')
+      .select('id, last_sync_status, last_error');
+    const errorMonitors = (monitorRows ?? []).filter(
+      (r) => String(r.last_sync_status || '').toLowerCase() === 'error' || Boolean(r.last_error)
+    );
+    if (errorMonitors.length > 0) {
+      findings.push(
+        `${errorMonitors.length} background monitor worker(s) recorded an error state (${errorMonitors.map((r) => r.id).join(', ')}).`
+      );
+      if (isRepair && (focus === 'all' || focus === 'monitor')) {
+        await client
+          .from('monitor_state')
+          .update({
+            last_sync_status: 'idle',
+            last_error: null,
+            updated_at: new Date().toISOString(),
+          })
+          .in(
+            'id',
+            errorMonitors.map((r) => String(r.id))
+          );
+        fixesApplied.push(
+          `Cleared stuck error state on ${errorMonitors.map((r) => r.id).join(', ')}.`
+        );
+      }
+    }
+
+    if (isRepair && fixesApplied.length > 0) {
+      executedActions.push({
+        tool: 'diagnose_and_repair_cmms',
+        summary: `Repaired ${fixesApplied.length} CMMS issue group(s)`,
+        affectedCount: fixesApplied.length,
+        items: fixesApplied,
+      });
+    }
+
+    return {
+      ok: true,
+      mode: isRepair ? 'repair' : 'inspect',
+      healthy: findings.length === 0 || (isRepair && fixesApplied.length >= findings.length),
+      findingsCount: findings.length,
+      findings,
+      fixesApplied,
+      summary:
+        findings.length === 0
+          ? 'All CMMS tables, PM links, asset dates, and monitor states are healthy.'
+          : isRepair
+          ? `Analyzed ${findings.length} issue(s) and applied ${fixesApplied.length} repair(s).`
+          : `Detected ${findings.length} issue(s) ready for repair.`,
+    };
   }
 
   return { ok: false, error: `Unknown tool: ${toolName}` };
@@ -2810,100 +2766,6 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.post('/api/research/run', async (req: Request, res: Response) => {
-    try {
-      if (!isValidSupabaseUrl || !SUPABASE_CLIENT_KEY) {
-        return res.status(500).json({
-          error: 'Supabase is not configured on the server.',
-        });
-      }
-
-      const authHeader = String(req.headers.authorization || '').trim();
-      const bearerToken = authHeader.toLowerCase().startsWith('bearer ')
-        ? authHeader.slice(7).trim()
-        : '';
-      const headerSecret = String(req.headers['x-monitor-secret'] || '').trim();
-      const isWorkerSecret =
-        Boolean(MONITOR_SYNC_SECRET) &&
-        (constantTimeMatch(MONITOR_SYNC_SECRET, headerSecret) ||
-          constantTimeMatch(MONITOR_SYNC_SECRET, bearerToken));
-
-      let dbClient: SupabaseClient | null = null;
-      if (isWorkerSecret) {
-        dbClient = serviceRoleSupabase || serverSupabase;
-      } else if (bearerToken && serverSupabase) {
-        const { data: userData, error: authError } = await serverSupabase.auth.getUser(
-          bearerToken
-        );
-        if (authError || !userData.user) {
-          return res.status(401).json({
-            error: 'Unauthorized: valid Supabase session token required.',
-          });
-        }
-        dbClient = createUserScopedSupabase(bearerToken);
-      } else {
-        return res.status(401).json({
-          error: 'Unauthorized: missing authentication token.',
-        });
-      }
-
-      if (!dbClient) {
-        return res.status(500).json({
-          error: 'Failed to initialize Supabase client for research agent.',
-        });
-      }
-
-      const bodyObj = (req.body && typeof req.body === 'object' ? req.body : {}) as {
-        focusArea?: unknown;
-        customTopic?: unknown;
-      };
-      const focusArea =
-        typeof bodyObj.focusArea === 'string' && bodyObj.focusArea.trim()
-          ? bodyObj.focusArea.trim().slice(0, 80)
-          : 'All Areas';
-      const customTopic =
-        typeof bodyObj.customTopic === 'string' && bodyObj.customTopic.trim()
-          ? bodyObj.customTopic.trim().slice(0, 280)
-          : undefined;
-
-      const result = await runProjectImprovementResearch(dbClient, {
-        focusArea,
-        customTopic,
-      });
-
-      return res.json({
-        ok: true,
-        generated: result.proposals.length,
-        proposals: result.proposals,
-        researchedAt: result.researchedAt,
-        focusArea,
-      });
-    } catch (err) {
-      if (err instanceof GeminiAuthError) {
-        return res.status(401).json({ error: err.message });
-      }
-      if (err instanceof GeminiQuotaError || isGeminiQuotaExceeded(err)) {
-        return res.status(429).json({
-          error:
-            err instanceof GeminiQuotaError
-              ? err.message
-              : 'Gemini API rate limit or quota reached. Please wait a minute and retry, or check your Gemini API quota in Google AI Studio.',
-        });
-      }
-      if (isGeminiTransientError(err)) {
-        return res.status(503).json({
-          error:
-            'The AI model is experiencing temporary high demand across Gemini servers. Please retry in a few seconds.',
-        });
-      }
-      console.error('Research agent error:', sanitizeGeminiErrorDetail(err) || err);
-      const detail = sanitizeGeminiErrorDetail(err);
-      const message =
-        detail || (err instanceof Error ? err.message : 'Unexpected research agent error.');
-      return res.status(500).json({ error: message });
-    }
-  });
-
   app.post(
     ['/api/agent/chat', '/TRISTELLAR-IT/api/agent/chat'],
     async (req: Request, res: Response) => {
@@ -3009,16 +2871,16 @@ async function startServer(): Promise<void> {
         const authorizationInstruction = allowWriteActions
           ? [
               `Operator Write Authorization: GRANTED for signed-in operator "${operatorName}".`,
-              'You HAVE live function-calling tools to search and modify CMMS records (delete_pm_tasks, update_pm_tasks, update_asset, update_spare_part, create_it_note, update_delta_alerts, plus search_pm_tasks, search_assets, search_spare_parts).',
+              'You HAVE live function-calling tools to search, diagnose, repair, and modify CMMS records (delete_pm_tasks, update_pm_tasks, update_asset, update_spare_part, create_it_note, update_delta_alerts, diagnose_and_repair_cmms, plus inspect_cmms_health, search_pm_tasks, search_assets, search_spare_parts).',
               'Never claim you are read-only or lack permissions when Write Authorization is GRANTED.',
-              'If the operator asks to find records not visible in the truncated snapshot (e.g. 2030 tasks or specific codes), always call search_pm_tasks / search_assets / search_spare_parts first.',
-              'When the operator explicitly asks to delete, update, reschedule, or mark specific records (such as work orders 20304TH-01 through 20304TH-05), call the matching write tool directly, verify the tool response, and summarize the exact changes made.',
+              'SELF-REPAIR PROTOCOL: If any tool returns ok: false, an error, or 0 matches, NEVER stop or apologize immediately. Analyze the error and diagnosticHint, call search_pm_tasks / search_assets / search_spare_parts / inspect_cmms_health to inspect the real data, adjust your arguments or run diagnose_and_repair_cmms, and retry automatically. Clearly state the root cause found and the fix applied.',
+              'When the operator asks you to check/fix errors or self-repair, call diagnose_and_repair_cmms directly.',
               'Only ask for clarification if a destructive request is ambiguous (e.g. "delete all tasks" without a year, status, or sequence list).',
             ].join('\n')
           : [
               'Operator Write Authorization: READ-ONLY MODE (toggled off by the operator).',
-              'You still have read/search tools (search_pm_tasks, search_assets, search_spare_parts) to inspect full records beyond the snapshot.',
-              'If the operator asks you to modify, create, or delete CMMS records, explain clearly that Write Authorization is currently toggled off and they can click the "Read-Only" -> "Authorize Edits" button in the top bar of this chat modal to grant live edit access.',
+              'You still have read/diagnostic tools (search_pm_tasks, search_assets, search_spare_parts, inspect_cmms_health) to analyze errors and inspect full records.',
+              'If the operator asks you to repair or modify CMMS records, diagnose the issue with inspect_cmms_health and explain that Write Authorization is toggled off — they can click "Edits Authorized" in the top bar of this chat modal to apply the repair.',
             ].join('\n');
 
         const systemInstruction = [
@@ -3048,26 +2910,80 @@ async function startServer(): Promise<void> {
         const executedActions: AgentExecutedAction[] = [];
         let replyText = '';
         let finalResponseText = '';
+        let serverSelfRepair: {
+          repaired: boolean;
+          errorCategory: string;
+          originalError: string;
+          diagnosis: string;
+          fixApplied: string;
+          checksRun: string[];
+        } | undefined;
 
-        for (let step = 0; step < 5; step++) {
-          const stepResponse = await runGeminiWithRetryAndFallback(
-            'gemini-4-hydrogen',
-            (model) =>
-              ai.models.generateContent({
-                model,
-                contents,
-                config: {
-                  systemInstruction,
-                  tools: activeTools,
-                },
-              })
-          );
+        for (let step = 0; step < 6; step++) {
+          let stepResponse;
+          try {
+            stepResponse = await runGeminiWithRetryAndFallback(
+              'gemini-4-hydrogen',
+              (model) =>
+                ai.models.generateContent({
+                  model,
+                  contents,
+                  config: {
+                    systemInstruction,
+                    tools: activeTools,
+                  },
+                })
+            );
+          } catch (stepErr) {
+            if (isGeminiAuthFailure(stepErr) || isGeminiQuotaExceeded(stepErr)) {
+              throw stepErr;
+            }
+            const errMsg =
+              sanitizeGeminiErrorDetail(stepErr) ||
+              (stepErr instanceof Error ? stepErr.message : 'Model step failed');
+            // Self-repair: trim older history turns and retry on fallback model
+            const trimmedContents = contents.slice(-2);
+            stepResponse = await ai.models.generateContent({
+              model: 'gemini-3.1-flash-lite',
+              contents: trimmedContents,
+              config: {
+                systemInstruction,
+                tools: activeTools,
+              },
+            });
+            serverSelfRepair = {
+              repaired: true,
+              errorCategory: 'transient_model',
+              originalError: errMsg,
+              diagnosis: 'Primary model turn failed; analyzed prompt/model state.',
+              fixApplied: 'Switched to gemini-3.1-flash-lite with compacted turn context.',
+              checksRun: ['Retried Gemini turn on fallback model with trimmed context'],
+            };
+          }
 
           const modelContent = stepResponse.candidates?.[0]?.content;
           const functionCalls = stepResponse.functionCalls ?? [];
 
           if (functionCalls.length === 0) {
             finalResponseText = (stepResponse.text || '').trim();
+            if (!finalResponseText && step === 0) {
+              const fallbackRes = await ai.models.generateContent({
+                model: 'gemini-3.1-flash-lite',
+                contents: [{ role: 'user', parts: [{ text: userMessage }] }],
+                config: { systemInstruction },
+              });
+              finalResponseText = (fallbackRes.text || '').trim();
+              if (finalResponseText) {
+                serverSelfRepair = {
+                  repaired: true,
+                  errorCategory: 'transient_model',
+                  originalError: 'Primary model returned an empty response.',
+                  diagnosis: 'Empty response detected on primary turn.',
+                  fixApplied: 'Re-queried gemini-3.1-flash-lite cleanly to complete reply.',
+                  checksRun: ['Verified empty response and retried on fallback model'],
+                };
+              }
+            }
             break;
           }
 
@@ -3100,6 +3016,8 @@ async function startServer(): Promise<void> {
                   toolErr instanceof Error
                     ? toolErr.message
                     : 'Tool execution failed.',
+                diagnosticHint:
+                  'Analyze this tool error, adjust arguments or run inspect_cmms_health / search tools, and retry.',
               };
             }
 
@@ -3136,6 +3054,7 @@ async function startServer(): Promise<void> {
           answeredAt: new Date().toISOString(),
           actions: executedActions,
           authorized: allowWriteActions,
+          ...(serverSelfRepair ? { selfRepair: serverSelfRepair } : {}),
         });
       } catch (err) {
         if (err instanceof GeminiAuthError) {
@@ -3163,68 +3082,6 @@ async function startServer(): Promise<void> {
       }
     }
   );
-
-  // Autonomous background research loop when service-role + Gemini key are configured
-  let backgroundResearchBusy = false;
-  let backgroundResearchHalted = false;
-  let backgroundCooldownUntil = 0;
-  const BACKGROUND_FOCUS_ROTATION = [
-    'Helpdesk & SLA Reduction',
-    'Fleet & Preventive Maintenance',
-    'Ruijie Wi-Fi & Network Reliability',
-    'CMMS Architecture & Automation',
-  ];
-  let rotationIndex = 0;
-
-  if (
-    serviceRoleSupabase &&
-    (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '').trim() &&
-    (process.env.GEMINI_API_KEY || '').trim() !== 'MY_GEMINI_API_KEY'
-  ) {
-    const researchTimer = setInterval(() => {
-      if (
-        backgroundResearchBusy ||
-        backgroundResearchHalted ||
-        Date.now() < backgroundCooldownUntil
-      ) {
-        return;
-      }
-      backgroundResearchBusy = true;
-      const focusArea =
-        BACKGROUND_FOCUS_ROTATION[rotationIndex % BACKGROUND_FOCUS_ROTATION.length];
-      rotationIndex += 1;
-      void runProjectImprovementResearch(serviceRoleSupabase, { focusArea })
-        .catch((err) => {
-          if (err instanceof GeminiAuthError || isGeminiAuthFailure(err)) {
-            backgroundResearchHalted = true;
-            clearInterval(researchTimer);
-            console.info('Background improvement research paused: invalid or missing Gemini API key.');
-            return;
-          }
-          if (err instanceof GeminiQuotaError || isGeminiQuotaExceeded(err)) {
-            backgroundCooldownUntil = Date.now() + 2 * 60 * 60 * 1000;
-            console.info(
-              'Background improvement research paused for 2h due to Gemini API quota/rate limit.'
-            );
-            return;
-          }
-          if (isGeminiTransientError(err)) {
-            backgroundCooldownUntil = Date.now() + 30 * 60 * 1000;
-            console.info(
-              'Background improvement research deferred due to temporary Gemini server demand.'
-            );
-            return;
-          }
-          console.warn(
-            'Background improvement research cycle skipped:',
-            sanitizeGeminiErrorDetail(err) || (err instanceof Error ? err.message : String(err))
-          );
-        })
-        .finally(() => {
-          backgroundResearchBusy = false;
-        });
-    }, 30 * 60 * 1000);
-  }
 
   app.all('/api/*', (_req: Request, res: Response) => {
     return res.status(404).json({ error: 'API endpoint not found.' });

@@ -434,40 +434,6 @@ export interface MonitorStationSnapshot {
   lastActivityAt: string | null;
 }
 
-export type ResearchPriority = 'high' | 'medium' | 'low';
-export type ResearchStatus = 'new' | 'planned' | 'implemented' | 'dismissed';
-
-export interface ResearchSource {
-  title: string;
-  uri: string;
-}
-
-export interface ImprovementProposal {
-  id: string;
-  focusArea: string;
-  category: string;
-  priority: ResearchPriority;
-  title: string;
-  problemObserved: string;
-  recommendation: string;
-  expectedImpact: string;
-  implementationSteps: string[];
-  sources: ResearchSource[];
-  status: ResearchStatus;
-  reviewedBy?: string;
-  reviewedAt?: string;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface ResearchRunResponse {
-  ok: boolean;
-  generated: number;
-  proposals: ImprovementProposal[];
-  researchedAt: string;
-  focusArea: string;
-}
-
 export type AgentChatId =
   | 'all'
   | 'assets-fleet'
@@ -475,8 +441,7 @@ export type AgentChatId =
   | 'helpdesk-triage'
   | 'parts-disposal'
   | 'wifi-portal'
-  | 'comms-handover'
-  | 'research-agent';
+  | 'comms-handover';
 
 export type AgentChatRole = 'user' | 'model';
 
@@ -487,6 +452,25 @@ export interface AgentExecutedAction {
   items?: string[];
 }
 
+export type AgentErrorCategory =
+  | 'auth'
+  | 'routing'
+  | 'transient_model'
+  | 'quota'
+  | 'tool_execution'
+  | 'data_integrity'
+  | 'configuration'
+  | 'unknown';
+
+export interface AgentSelfRepairReport {
+  repaired: boolean;
+  errorCategory: AgentErrorCategory;
+  originalError: string;
+  diagnosis: string;
+  fixApplied: string;
+  checksRun: string[];
+}
+
 export interface AgentChatMessage {
   id: string;
   role: AgentChatRole;
@@ -495,6 +479,7 @@ export interface AgentChatMessage {
   agentId: AgentChatId;
   error?: boolean;
   actions?: AgentExecutedAction[];
+  selfRepair?: AgentSelfRepairReport;
 }
 
 export interface AgentChatResponse {
@@ -505,4 +490,5 @@ export interface AgentChatResponse {
   answeredAt: string;
   actions?: AgentExecutedAction[];
   authorized?: boolean;
+  selfRepair?: AgentSelfRepairReport;
 }

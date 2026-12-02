@@ -15,7 +15,6 @@ import {
   Trash2,
   RotateCcw,
   BellRing,
-  Lightbulb,
 } from 'lucide-react';
 import {
   ActiveModule,
@@ -52,9 +51,6 @@ interface ExecutiveDashboardProps {
   deltaSyncing?: boolean;
   onTriggerDeltaSync?: () => void;
   onOpenDeltaAlertsForStation?: (stationId: string | null) => void;
-  researching?: boolean;
-  newResearchCount?: number;
-  onOpenResearchModal?: () => void;
   onOpenAgentChat?: (agentId?: string) => void;
 }
 
@@ -73,9 +69,6 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
   deltaSyncing = false,
   onTriggerDeltaSync,
   onOpenDeltaAlertsForStation,
-  researching = false,
-  newResearchCount = 0,
-  onOpenResearchModal,
   onOpenAgentChat,
 }) => {
   const [selectedQuarter, setSelectedQuarter] = useState<'ALL' | Quarter>('ALL');
@@ -272,28 +265,6 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {onOpenResearchModal && (
-            <button
-              type="button"
-              onClick={onOpenResearchModal}
-              className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
-                researching
-                  ? 'border-sky-300 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/50 text-sky-800 dark:text-sky-200'
-                  : newResearchCount > 0
-                    ? 'border-violet-300 dark:border-violet-800 bg-violet-50 dark:bg-violet-950/50 text-violet-800 dark:text-violet-200 hover:bg-violet-100 dark:hover:bg-violet-950'
-                    : 'border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200 hover:bg-stone-50 dark:hover:bg-stone-800'
-              }`}
-            >
-              <Lightbulb className={`w-3.5 h-3.5 ${researching ? 'animate-pulse text-sky-500' : ''}`} />
-              <span>{researching ? 'AI Researching...' : 'AI Research Agent'}</span>
-              {newResearchCount > 0 && (
-                <span className="font-mono tabular-nums text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-violet-600 text-white">
-                  {newResearchCount > 99 ? '99+' : newResearchCount}
-                </span>
-              )}
-            </button>
-          )}
-
           {onOpenDeltaAlerts && (
             <button
               type="button"
@@ -447,10 +418,7 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
           deltas={deltas}
           monitorState={monitorState}
           syncing={deltaSyncing}
-          researching={researching}
-          newResearchCount={newResearchCount}
           onTriggerSync={onTriggerDeltaSync}
-          onOpenResearch={onOpenResearchModal}
           onOpenAgentChat={onOpenAgentChat}
           onOpenAllAlerts={
             onOpenDeltaAlertsForStation
