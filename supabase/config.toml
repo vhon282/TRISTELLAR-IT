@@ -1,0 +1,10 @@
+project_id = "zpjndjczefcsitdlszxo"
+
+[functions.agent-chat]
+verify_jwt = true
+
+[functions.telegram-bot]
+# Telegram webhooks cannot send a Supabase user JWT.
+# Requests are authenticated inside supabase/functions/telegram-bot/index.ts
+# via constant-time verification of X-Telegram-Bot-Api-Secret-Token.
+verify_jwt = false
