@@ -1,7 +1,9 @@
 project_id = "zpjndjczefcsitdlszxo"
 
 [functions.agent-chat]
-verify_jwt = true
+# Gateway verify_jwt is disabled so asymmetric/modern Supabase Auth JWTs and CORS
+# preflights reach the handler; agent-chat/index.ts strictly enforces auth.getUser().
+verify_jwt = false
 
 [functions.telegram-bot]
 # Telegram webhooks cannot send a Supabase user JWT.
