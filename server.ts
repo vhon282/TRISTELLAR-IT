@@ -11,6 +11,7 @@ import {
   type Content,
   type FunctionDeclaration,
   GoogleGenAI,
+  ThinkingLevel,
   Type,
 } from '@google/genai';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
@@ -426,7 +427,7 @@ function isGeminiTransientError(err: unknown): boolean {
   );
 }
 
-const MODEL_COOLDOWN_MS = 3 * 60 * 1000;
+const MODEL_COOLDOWN_MS = 15 * 60 * 1000;
 const modelCooldownUntil = new Map<string, number>();
 
 function isGeminiCapacityError(err: unknown): boolean {
@@ -450,18 +451,17 @@ async function runGeminiWithRetryAndFallback<T>(
   const attempts: Array<{ model: string; delayBeforeMs: number }> = primaryInCooldown
     ? [
         { model: fallbackModel, delayBeforeMs: 0 },
-        { model: fallbackModel, delayBeforeMs: 600 },
-        { model: primaryModel, delayBeforeMs: 400 },
+        { model: fallbackModel, delayBeforeMs: 250 },
       ]
     : primaryModel !== fallbackModel
       ? [
           { model: primaryModel, delayBeforeMs: 0 },
-          { model: fallbackModel, delayBeforeMs: 300 },
-          { model: fallbackModel, delayBeforeMs: 700 },
+          { model: fallbackModel, delayBeforeMs: 200 },
+          { model: fallbackModel, delayBeforeMs: 400 },
         ]
       : [
           { model: primaryModel, delayBeforeMs: 0 },
-          { model: primaryModel, delayBeforeMs: 700 },
+          { model: primaryModel, delayBeforeMs: 400 },
         ];
 
   let lastErr: unknown;
@@ -948,6 +948,15 @@ const AGENT_READ_TOOLS: FunctionDeclaration[] = [
       properties: {},
     },
   },
+  {
+    name: 'check_telegram_bot',
+    description:
+      'Verify whether the Telegram bot integration (TELEGRAM_BOT_TOKEN and target chat ID) is configured and reachable.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {},
+    },
+  },
 ];
 
 const AGENT_WRITE_TOOLS: FunctionDeclaration[] = [
@@ -1095,6 +1104,26 @@ const AGENT_WRITE_TOOLS: FunctionDeclaration[] = [
       },
     },
   },
+  {
+    name: 'send_telegram_message',
+    description:
+      'Send a message or CMMS alert update to the configured Telegram bot chat using TELEGRAM_BOT_TOKEN.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        message: {
+          type: Type.STRING,
+          description: 'Plain-text message to send to Telegram (max 3900 characters).',
+        },
+        chatId: {
+          type: Type.STRING,
+          description:
+            'Optional numeric Telegram chat ID. Defaults to TELEGRAM_DEFAULT_CHAT_ID or first entry in TELEGRAM_ALLOWED_CHAT_IDS.',
+        },
+      },
+      required: ['message'],
+    },
+  },
 ];
 
 async function loadCmmsStatePayload(
@@ -1162,6 +1191,7 @@ async function executeAgentTool(params: {
     'create_it_note',
     'update_delta_alerts',
     'diagnose_and_repair_cmms',
+    'send_telegram_message',
   ]);
   if (writeToolNames.has(toolName) && !allowWriteActions) {
     return {
@@ -1983,6 +2013,123 @@ async function executeAgentTool(params: {
           : isRepair
           ? `Analyzed ${findings.length} issue(s) and applied ${fixesApplied.length} repair(s).`
           : `Detected ${findings.length} issue(s) ready for repair.`,
+    };
+  }
+
+  if (toolName === 'check_telegram_bot') {
+    const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+    const defaultChatId = (process.env.TELEGRAM_DEFAULT_CHAT_ID || '').trim();
+    const allowedRaw = (process.env.TELEGRAM_ALLOWED_CHAT_IDS || '').trim();
+    const allowedIds = allowedRaw
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    if (!botToken) {
+      return {
+        ok: false,
+        configured: false,
+        error: 'TELEGRAM_BOT_TOKEN is not configured on this server.',
+        setupHint:
+          'Set TELEGRAM_BOT_TOKEN and TELEGRAM_DEFAULT_CHAT_ID (or TELEGRAM_ALLOWED_CHAT_IDS) in server environment secrets.',
+      };
+    }
+
+    const res = await fetch(`https://api.telegram.org/bot${botToken}/getMe`);
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      result?: { username?: string; first_name?: string };
+      description?: string;
+    };
+    if (!res.ok || !data.ok) {
+      return {
+        ok: false,
+        configured: true,
+        reachable: false,
+        error: data.description || `Telegram API returned HTTP ${res.status}.`,
+      };
+    }
+
+    return {
+      ok: true,
+      configured: true,
+      reachable: true,
+      botUsername: data.result?.username ? `@${data.result.username}` : data.result?.first_name || 'Telegram Bot',
+      hasTargetChatId: Boolean(defaultChatId || allowedIds.length > 0),
+      allowedChatCount: allowedIds.length,
+    };
+  }
+
+  if (toolName === 'send_telegram_message') {
+    const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+    if (!botToken) {
+      return {
+        ok: false,
+        error: 'TELEGRAM_BOT_TOKEN is not configured on this server.',
+      };
+    }
+
+    const allowedRaw = (process.env.TELEGRAM_ALLOWED_CHAT_IDS || '').trim();
+    const allowedIds = allowedRaw
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const defaultChatId = (process.env.TELEGRAM_DEFAULT_CHAT_ID || '').trim() || allowedIds[0] || '';
+    const requestedChatId = typeof args.chatId === 'string' ? args.chatId.trim() : '';
+    const targetChatId = requestedChatId || defaultChatId;
+
+    if (!targetChatId) {
+      return {
+        ok: false,
+        error:
+          'No target Telegram chat ID is configured. Set TELEGRAM_DEFAULT_CHAT_ID or TELEGRAM_ALLOWED_CHAT_IDS (send /id to your bot in Telegram to get your chat ID).',
+      };
+    }
+    if (!/^-?\d+$/.test(targetChatId)) {
+      return { ok: false, error: 'Telegram chatId must be a valid numeric ID.' };
+    }
+    if (allowedIds.length > 0 && !allowedIds.includes(targetChatId)) {
+      return {
+        ok: false,
+        error: 'Target chatId is not in TELEGRAM_ALLOWED_CHAT_IDS.',
+      };
+    }
+
+    const text = typeof args.message === 'string' ? args.message.trim().slice(0, 3900) : '';
+    if (!text) {
+      return { ok: false, error: 'Message text cannot be empty.' };
+    }
+
+    const res = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chat_id: targetChatId,
+        text,
+      }),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      description?: string;
+      result?: { message_id?: number };
+    };
+    if (!res.ok || !data.ok) {
+      return {
+        ok: false,
+        error: data.description || `Telegram sendMessage failed (HTTP ${res.status}).`,
+      };
+    }
+
+    executedActions.push({
+      tool: 'send_telegram_message',
+      summary: `Sent message to Telegram chat ${targetChatId}`,
+      affectedCount: 1,
+      items: [text.slice(0, 80)],
+    });
+    return {
+      ok: true,
+      chatId: targetChatId,
+      messageId: data.result?.message_id ?? null,
     };
   }
 
@@ -2871,7 +3018,8 @@ async function startServer(): Promise<void> {
         const authorizationInstruction = allowWriteActions
           ? [
               `Operator Write Authorization: GRANTED for signed-in operator "${operatorName}".`,
-              'You HAVE live function-calling tools to search, diagnose, repair, and modify CMMS records (delete_pm_tasks, update_pm_tasks, update_asset, update_spare_part, create_it_note, update_delta_alerts, diagnose_and_repair_cmms, plus inspect_cmms_health, search_pm_tasks, search_assets, search_spare_parts).',
+              'You HAVE live function-calling tools to search, diagnose, repair, modify CMMS records, and message Telegram (delete_pm_tasks, update_pm_tasks, update_asset, update_spare_part, create_it_note, update_delta_alerts, diagnose_and_repair_cmms, send_telegram_message, plus inspect_cmms_health, check_telegram_bot, search_pm_tasks, search_assets, search_spare_parts).',
+              'You CAN communicate with the Telegram bot using check_telegram_bot and send_telegram_message whenever asked about Telegram or asked to send an update to Telegram.',
               'Never claim you are read-only or lack permissions when Write Authorization is GRANTED.',
               'SELF-REPAIR PROTOCOL: If any tool returns ok: false, an error, or 0 matches, NEVER stop or apologize immediately. Analyze the error and diagnosticHint, call search_pm_tasks / search_assets / search_spare_parts / inspect_cmms_health to inspect the real data, adjust your arguments or run diagnose_and_repair_cmms, and retry automatically. Clearly state the root cause found and the fix applied.',
               'When the operator asks you to check/fix errors or self-repair, call diagnose_and_repair_cmms directly.',
@@ -2879,8 +3027,8 @@ async function startServer(): Promise<void> {
             ].join('\n')
           : [
               'Operator Write Authorization: READ-ONLY MODE (toggled off by the operator).',
-              'You still have read/diagnostic tools (search_pm_tasks, search_assets, search_spare_parts, inspect_cmms_health) to analyze errors and inspect full records.',
-              'If the operator asks you to repair or modify CMMS records, diagnose the issue with inspect_cmms_health and explain that Write Authorization is toggled off — they can click "Edits Authorized" in the top bar of this chat modal to apply the repair.',
+              'You still have read/diagnostic tools (search_pm_tasks, search_assets, search_spare_parts, inspect_cmms_health, check_telegram_bot) to analyze errors and inspect full records.',
+              'If the operator asks you to repair, modify CMMS records, or send Telegram messages, explain that Write Authorization is toggled off — they can click "Edits Authorized" in the top bar of this chat modal.',
             ].join('\n');
 
         const systemInstruction = [
@@ -2931,6 +3079,9 @@ async function startServer(): Promise<void> {
                   config: {
                     systemInstruction,
                     tools: activeTools,
+                    ...(model === 'gemini-4-hydrogen'
+                      ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                      : {}),
                   },
                 })
             );

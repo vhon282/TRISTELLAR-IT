@@ -1,5 +1,5 @@
 import { createClient } from 'npm:@supabase/supabase-js@2';
-import { GoogleGenAI } from 'npm:@google/genai@2.4.0';
+import { GoogleGenAI } from 'npm:@google/genai@3';
 
 interface TelegramChat {
   id: number;
@@ -208,9 +208,20 @@ Deno.serve(async (req: Request) => {
         '/status — Live CMMS counts across assets, PM, parts, and alerts',
         '/pm — Pending Preventive Maintenance work orders summary',
         '/alerts — Recent unacknowledged delta alerts',
+        '/id — Show this chat ID for TELEGRAM_DEFAULT_CHAT_ID setup',
         '',
         'Or send any question about assets, PM schedules, tickets, or spare parts.',
       ].join('\n'),
+      message.message_id
+    );
+    return jsonResponse({ ok: true });
+  }
+
+  if (commandToken === '/id') {
+    await sendTelegramMessage(
+      botToken,
+      chatId,
+      `Your Telegram Chat ID: ${chatId}`,
       message.message_id
     );
     return jsonResponse({ ok: true });
