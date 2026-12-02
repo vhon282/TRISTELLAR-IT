@@ -270,7 +270,7 @@ export default function App() {
   const remoteLoadedDbRef = useRef<CmmsDatabase | null>(null);
 
   const HELPDESK_SEED_KEY = 'tristellar_helpdesk_tickets_seeded_v5';
-  const WIFI_VOUCHER_SEED_KEY = 'tristellar_wifi_vouchers_seeded_v2';
+  const WIFI_VOUCHER_SEED_KEY = 'tristellar_wifi_vouchers_seeded_v3';
 
   const handleReloadInitialVouchers = async () => {
     setReloadingVouchers(true);

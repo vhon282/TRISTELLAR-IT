@@ -195,7 +195,7 @@ export const DeltaStationBoard: React.FC<DeltaStationBoardProps> = ({
                 }`}
               >
                 <Box className="w-3.5 h-3.5" />
-                <span>3D Office View</span>
+                <span>2D RPG Office</span>
               </button>
               <button
                 type="button"
@@ -277,8 +277,8 @@ export const DeltaStationBoard: React.FC<DeltaStationBoardProps> = ({
       ) : viewMode === '3d' ? (
         <Suspense
           fallback={
-            <div className="h-[380px] rounded-xl border border-stone-800 bg-[#11151d] flex items-center justify-center text-xs text-stone-400">
-              Loading 3D IT Operations Floor...
+            <div className="h-[380px] rounded-xl border border-stone-800 bg-[#0f1623] flex items-center justify-center text-xs text-stone-400">
+              Loading 2D RPG IT Operations Office...
             </div>
           }
         >
