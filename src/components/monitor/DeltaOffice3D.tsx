@@ -3,73 +3,117 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import {
+  CalendarDays,
   ChevronDown,
   ChevronUp,
+  Coffee,
   Compass,
   Crosshair,
+  LayoutDashboard,
   Maximize2,
   Minimize2,
   MessageSquare,
+  Moon,
   Move,
+  Network,
   RefreshCw,
   RotateCcw,
   Sparkles,
+  Sun,
+  Sunrise,
   Users,
+  Volume2,
+  VolumeX,
   Wrench,
 } from 'lucide-react';
 import type {
   ActiveModule,
   AgentChatId,
+  CmmsDatabase,
   CmmsDelta,
+  ItNote,
   MonitorState,
   MonitorStationSnapshot,
+  WifiVoucherSubmission,
 } from '../../types/cmms';
 import { buildStationSnapshots } from '../../services/deltaMonitor';
 import { AgentChatDrawer } from './office3d/AgentChatDrawer';
 import {
+  playOfficeKeyClick,
+  playOfficeReadyChime,
+  playOfficeSelectPop,
+  unlockOfficeAudio,
+} from './office3d/officeAudio';
+import {
   type AgentRig,
   type ServerRackRig,
   type SyncCoreRig,
+  type WorkstationRig,
   createAgentMesh,
   createConferenceTableGroup,
   createEspressoCounterGroup,
+  createHardwareCratesGroup,
   createLoungeCoffeeTableGroup,
   createPlantGroup,
   createServerRackGroup,
   createSofaGroup,
   createSyncCoreGroup,
+  createWaterCoolerGroup,
   createWorkstationGroup,
 } from './office3d/officeBuilders';
 import {
   AGENT_CONFIGS,
   type AgentActivityStatus,
+  type AgentEmoteKind,
   type AgentOfficeConfig,
   CAMERA_PRESETS,
   type CameraPresetId,
+  type LightingTimeMode,
   type OfficeLayoutPositions,
   buildWorldWaypoints,
   clampOfficePos,
+  createClockFaceTexture,
   createServerTileTexture,
-  createWhiteboardTexture,
   createWoodFloorTexture,
   createWovenRugTexture,
   getDefaultLayoutPositions,
   loadSavedOfficeLayout,
+  resolveAtmospherePreset,
   saveOfficeLayout,
 } from './office3d/officeConfig';
+import {
+  type OfficeWallMetrics,
+  type WallDashboardAssembly,
+  computeOfficeWallMetrics,
+  createWallDashboardAssembly,
+} from './office3d/wallDashboards';
 
 interface DeltaOffice3DProps {
+  db?: CmmsDatabase;
   deltas: CmmsDelta[];
   monitorState: MonitorState | null;
+  voucherSubmissions?: WifiVoucherSubmission[];
+  itNotes?: ItNote[];
   selectedStationId?: string | null;
   deltaSyncing?: boolean;
   compact?: boolean;
+  fillViewport?: boolean;
   operatorName?: string;
   onSelectStation: (stationId: string) => void;
   onTriggerSync?: () => void;
   onOpenModule?: (module: ActiveModule, subTab?: string) => void;
   onDataMutated?: () => Promise<void> | void;
 }
+
+type DestinationKind =
+  | 'desk'
+  | 'standup'
+  | 'synccore'
+  | 'manual'
+  | 'coffee'
+  | 'water'
+  | 'whiteboard'
+  | 'handover';
 
 interface AgentSimRuntime {
   config: AgentOfficeConfig;
@@ -79,10 +123,23 @@ interface AgentSimRuntime {
   rotY: number;
   waypoints: Array<[number, number]>;
   waypointIdx: number;
-  destinationKind: 'desk' | 'standup' | 'synccore';
+  destinationKind: DestinationKind;
   activity: AgentActivityStatus;
   bubbleText: string;
+  emote: AgentEmoteKind;
   nextRoutineAt: number;
+  waveUntil: number;
+  ideaUntil: number;
+  manualHoldUntil: number;
+}
+
+interface ProjectedLabelSlot {
+  stationId: string;
+  sx: number;
+  sy: number;
+  hasBubble: boolean;
+  hasEmote: boolean;
+  visible: boolean;
 }
 
 function detectSoftwareWebGL(): boolean {
@@ -112,12 +169,57 @@ function getStationStatusDotClass(snapshot?: MonitorStationSnapshot): string {
   return 'bg-emerald-400';
 }
 
+function getEmoteVisuals(
+  emote: AgentEmoteKind,
+  zzzFrame: number,
+  isWifiWarn = false
+): { text: string; className: string } {
+  const base =
+    'px-1.5 py-0.5 rounded border text-[9px] font-mono font-bold shadow-sm whitespace-nowrap ';
+  if (emote === 'idea') {
+    return {
+      text: '💡 IDEA!',
+      className: `${base}bg-yellow-950/95 border-yellow-400/80 text-yellow-200`,
+    };
+  }
+  if (emote === 'warning') {
+    return {
+      text: isWifiWarn ? '⚠ NET WARN' : '⚠ ALERT',
+      className: `${base}bg-rose-950/95 border-rose-500/80 text-rose-200`,
+    };
+  }
+  if (emote === 'coffee') {
+    return {
+      text: '☕ BREAK',
+      className: `${base}bg-amber-950/95 border-amber-500/70 text-amber-200`,
+    };
+  }
+  if (emote === 'handover') {
+    return {
+      text: '⇄ SYNC',
+      className: `${base}bg-emerald-950/95 border-emerald-500/75 text-emerald-200`,
+    };
+  }
+  if (emote === 'zzz') {
+    const steps = ['Z', 'Zz', 'Zzz'];
+    return {
+      text: steps[zzzFrame % steps.length],
+      className: `${base}bg-indigo-950/95 border-indigo-400/70 text-indigo-200`,
+    };
+  }
+  return { text: '', className: base };
+}
+
 export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
+  db,
   deltas,
   monitorState,
+  voucherSubmissions = [],
+  itNotes = [],
   selectedStationId = null,
   deltaSyncing = false,
   compact = false,
+  fillViewport = false,
   operatorName = 'IT Operator',
   onSelectStation,
   onTriggerSync,
@@ -128,10 +230,24 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
   const canvasHostRef = useRef<HTMLDivElement | null>(null);
   const labelRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const bubbleRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const emoteRefs = useRef<Record<string, HTMLSpanElement | null>>({});
 
   const snapshots = useMemo(
     () => buildStationSnapshots(deltas, monitorState),
     [deltas, monitorState]
+  );
+
+  const wallMetrics = useMemo<OfficeWallMetrics>(
+    () =>
+      computeOfficeWallMetrics(
+        db,
+        deltas,
+        monitorState,
+        snapshots,
+        voucherSubmissions,
+        itNotes
+      ),
+    [db, deltas, monitorState, snapshots, voucherSubmissions, itNotes]
   );
 
   const snapshotById = useMemo(() => {
@@ -151,9 +267,16 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
   const [cameraMode, setCameraMode] = useState<CameraPresetId>('isometric');
   const [standUpMode, setStandUpMode] = useState(false);
   const [editLayoutMode, setEditLayoutMode] = useState(false);
+  const [lightingMode, setLightingMode] = useState<LightingTimeMode>('auto');
+  const [soundEnabled, setSoundEnabled] = useState(false);
   const [controlsCollapsed, setControlsCollapsed] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [autoSendRequest, setAutoSendRequest] = useState<{
+    id: number;
+    agentId: AgentChatId;
+    prompt: string;
+  } | null>(null);
   const [typingAgentId, setTypingAgentId] = useState<string | null>(null);
   const [webglLost, setWebglLost] = useState(false);
   const [agentLiveStatuses, setAgentLiveStatuses] = useState<
@@ -168,7 +291,6 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
     loadSavedOfficeLayout()
   );
 
-  // Sync external selectedStationId if passed
   useEffect(() => {
     if (
       selectedStationId &&
@@ -178,48 +300,131 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
     }
   }, [selectedStationId]);
 
+  const activeAtmosphere = useMemo(
+    () => resolveAtmospherePreset(lightingMode),
+    [lightingMode]
+  );
+
   // Mutable refs for the single-mount Three.js animation loop
   const focusedIdRef = useRef(focusedId);
   const hoveredIdRef = useRef(hoveredId);
   const cameraModeRef = useRef<CameraPresetId>(cameraMode);
   const standUpModeRef = useRef(standUpMode);
   const editLayoutModeRef = useRef(editLayoutMode);
+  const lightingModeRef = useRef<LightingTimeMode>(lightingMode);
+  const soundEnabledRef = useRef(soundEnabled);
   const deltaSyncingRef = useRef(deltaSyncing);
   const typingAgentIdRef = useRef(typingAgentId);
   const snapshotsRef = useRef(snapshots);
+  const wallMetricsRef = useRef<OfficeWallMetrics>(wallMetrics);
+  const wallDashboardRef = useRef<WallDashboardAssembly | null>(null);
   const layoutPositionsRef = useRef(layoutPositions);
+  const onTriggerSyncRef = useRef(onTriggerSync);
 
   focusedIdRef.current = focusedId;
   hoveredIdRef.current = hoveredId;
   cameraModeRef.current = cameraMode;
   standUpModeRef.current = standUpMode;
   editLayoutModeRef.current = editLayoutMode;
+  lightingModeRef.current = lightingMode;
+  soundEnabledRef.current = soundEnabled;
   deltaSyncingRef.current = deltaSyncing;
   typingAgentIdRef.current = typingAgentId;
   snapshotsRef.current = snapshots;
+  wallMetricsRef.current = wallMetrics;
   layoutPositionsRef.current = layoutPositions;
+  onTriggerSyncRef.current = onTriggerSync;
 
-  // Imperative bridge into the Three.js scene
+  useEffect(() => {
+    wallDashboardRef.current?.updateMetrics(wallMetrics);
+  }, [wallMetrics]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      wallDashboardRef.current?.updateMetrics(wallMetricsRef.current);
+    }, 30000);
+    return () => window.clearInterval(timer);
+  }, []);
+
   const applyPresetCameraRef = useRef<(preset: CameraPresetId) => void>(() => undefined);
   const applyLayoutPositionsToSceneRef = useRef<(pos: OfficeLayoutPositions) => void>(
     () => undefined
   );
   const triggerSyncPulseRef = useRef<() => void>(() => undefined);
+  const triggerAgentIdeaRef = useRef<(stationId: string) => void>(() => undefined);
+  const commandAgentRef = useRef<
+    (
+      stationId: string,
+      action: 'wave' | 'desk' | 'synccore' | 'standup' | 'coffee' | 'handover' | 'huddle'
+    ) => void
+  >(() => undefined);
 
-  const handleFocusAgent = (stationId: string, engageFollow = true) => {
+  const handleFocusAgent = (
+    stationId: string,
+    engageFollow = true,
+    openChatDrawer = false
+  ) => {
     setFocusedId(stationId);
+    commandAgentRef.current(stationId, 'wave');
+    if (soundEnabledRef.current) {
+      unlockOfficeAudio();
+      playOfficeSelectPop();
+    }
     if (engageFollow) {
       setCameraMode('follow');
       applyPresetCameraRef.current('follow');
+    }
+    if (openChatDrawer) {
+      setDrawerOpen(true);
     }
   };
 
   const handleOpenChatForFocused = (stationId?: string) => {
     const target = stationId || focusedId;
     setFocusedId(target);
+    commandAgentRef.current(target, 'wave');
+    if (soundEnabledRef.current) {
+      unlockOfficeAudio();
+      playOfficeSelectPop();
+    }
     setCameraMode('follow');
     applyPresetCameraRef.current('follow');
     setDrawerOpen(true);
+  };
+
+  const handleBriefFocusedAgent = (stationId?: string) => {
+    const target = (stationId || focusedId || 'assets-fleet') as AgentChatId;
+    setFocusedId(target);
+    commandAgentRef.current(target, 'wave');
+    if (soundEnabledRef.current) {
+      unlockOfficeAudio();
+      playOfficeSelectPop();
+    }
+    setCameraMode('follow');
+    applyPresetCameraRef.current('follow');
+    setDrawerOpen(true);
+    setAutoSendRequest({
+      id: Date.now(),
+      agentId: target,
+      prompt: 'Give me a quick live status summary and flag anything needing attention.',
+    });
+  };
+
+  const handleCycleLighting = () => {
+    const order: LightingTimeMode[] = ['auto', 'morning', 'afternoon', 'night'];
+    const idx = order.indexOf(lightingMode);
+    setLightingMode(order[(idx + 1) % order.length]);
+  };
+
+  const handleToggleSound = () => {
+    setSoundEnabled((prev) => {
+      const next = !prev;
+      if (next) {
+        unlockOfficeAudio();
+        playOfficeReadyChime();
+      }
+      return next;
+    });
   };
 
   const handleResetLayout = () => {
@@ -251,7 +456,6 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
 
-  // Re-route agents immediately when Stand-Up Mode or Delta Syncing changes
   useEffect(() => {
     if (standUpMode) {
       setCameraMode('standup');
@@ -302,9 +506,12 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
     renderer.domElement.addEventListener('webglcontextlost', handleContextLost);
     renderer.domElement.addEventListener('webglcontextrestored', handleContextRestored);
 
+    const initAtmo = resolveAtmospherePreset(lightingModeRef.current);
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color(0x0b1220);
-    scene.fog = new THREE.FogExp2(0x0b1220, 0.013);
+    const bgColor = new THREE.Color(initAtmo.bgHex);
+    scene.background = bgColor;
+    const fog = new THREE.FogExp2(initAtmo.bgHex, 0.013);
+    scene.fog = fog;
 
     const pmremGenerator = new THREE.PMREMGenerator(renderer);
     const envRT = pmremGenerator.fromScene(new RoomEnvironment(), 0.04);
@@ -323,12 +530,16 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
     controls.target.set(...isoPreset.target);
     controls.update();
 
-    // Lighting
-    const hemiLight = new THREE.HemisphereLight(0xc7d2fe, 0x3f2e21, 0.72);
+    // Lighting (dynamic day/night cycle + cozy warm lamp fill)
+    const hemiLight = new THREE.HemisphereLight(
+      initAtmo.hemiSkyHex,
+      initAtmo.hemiGroundHex,
+      initAtmo.hemiIntensity
+    );
     scene.add(hemiLight);
 
-    const keyLight = new THREE.DirectionalLight(0xfff1dc, 1.85);
-    keyLight.position.set(11, 16, 10);
+    const keyLight = new THREE.DirectionalLight(initAtmo.keyHex, initAtmo.keyIntensity);
+    keyLight.position.set(...initAtmo.keyPos);
     if (!isSoftwareGl) {
       keyLight.castShadow = true;
       keyLight.shadow.mapSize.set(2048, 2048);
@@ -342,9 +553,22 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
     }
     scene.add(keyLight);
 
-    const rimLight = new THREE.DirectionalLight(0x38bdf8, 0.55);
+    const rimLight = new THREE.DirectionalLight(initAtmo.rimHex, initAtmo.rimIntensity);
     rimLight.position.set(-12, 8, -10);
     scene.add(rimLight);
+
+    const deskLampFillLight = new THREE.PointLight(0xfbbf24, initAtmo.lampIntensity, 14);
+    deskLampFillLight.position.set(-2.8, 2.4, -1.8);
+    scene.add(deskLampFillLight);
+
+    const loungeWarmLight = new THREE.PointLight(0xf97316, initAtmo.lampIntensity * 0.7, 9);
+    loungeWarmLight.position.set(6.5, 2.2, 3.6);
+    scene.add(loungeWarmLight);
+
+    // Subtle monitor bounce light onto focused/typing agent's face (stronger at night)
+    const monitorBounceLight = new THREE.PointLight('#38bdf8', 0.45, 3.8);
+    monitorBounceLight.position.set(-6.4, 1.25, -3.25);
+    scene.add(monitorBounceLight);
 
     // Procedural Textures
     const maxAniso = renderer.capabilities.getMaxAnisotropy();
@@ -352,7 +576,7 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
     const serverTex = createServerTileTexture(maxAniso);
     const standupRugTex = createWovenRugTexture('#334155', '#475569', '#ea580c');
     const loungeRugTex = createWovenRugTexture('#1e293b', '#0f766e', '#38bdf8');
-    const whiteboardTex = createWhiteboardTexture();
+    const clockFaceTex = createClockFaceTexture();
 
     // Cutaway Architectural Shell
     const roomGroup = new THREE.Group();
@@ -366,7 +590,6 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
     mainFloor.receiveShadow = true;
     roomGroup.add(mainFloor);
 
-    // Server room slate floor overlay ([+3.8..+10, -7..0.2])
     const serverFloor = new THREE.Mesh(
       new THREE.PlaneGeometry(6.15, 7.15),
       new THREE.MeshStandardMaterial({ map: serverTex, roughness: 0.45, metalness: 0.2 })
@@ -376,7 +599,6 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
     serverFloor.receiveShadow = true;
     roomGroup.add(serverFloor);
 
-    // Zone rugs
     const standupRug = new THREE.Mesh(
       new THREE.PlaneGeometry(4.8, 3.3),
       new THREE.MeshStandardMaterial({ map: standupRugTex, roughness: 0.9 })
@@ -417,31 +639,41 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
     eastLedge.position.set(10.08, 0.14, 0);
     roomGroup.add(eastLedge);
 
-    // North Wall Telemetry Whiteboard + Framed Art + AC Unit
-    const boardFrame = new THREE.Mesh(new THREE.BoxGeometry(4.2, 2.0, 0.08), trimMat);
-    boardFrame.position.set(-2.8, 2.0, -6.94);
-    const boardFace = new THREE.Mesh(
-      new THREE.PlaneGeometry(3.96, 1.78),
-      new THREE.MeshStandardMaterial({ map: whiteboardTex, roughness: 0.35 })
+    // Live CMMS Wall Dashboards (North Wall Command + Infra/Wi-Fi + West Wall Agent Triage)
+    const wallDashboards = createWallDashboardAssembly(maxAniso);
+    wallDashboards.updateMetrics(wallMetricsRef.current);
+    wallDashboardRef.current = wallDashboards;
+    roomGroup.add(wallDashboards.group);
+
+    const filingCabinet = new THREE.Mesh(
+      new THREE.BoxGeometry(0.62, 1.32, 0.9),
+      new THREE.MeshStandardMaterial({ color: '#334155', roughness: 0.55, metalness: 0.35 })
     );
-    boardFace.position.set(-2.8, 2.0, -6.89);
-    roomGroup.add(boardFrame, boardFace);
+    filingCabinet.position.set(-9.45, 0.66, -4.35);
+    filingCabinet.castShadow = true;
+    filingCabinet.receiveShadow = true;
+    roomGroup.add(filingCabinet);
+
+    // Wall Clock nestled between Left and Center North Wall Dashboards
+    const clockRim = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.3, 0.3, 0.06, 20),
+      trimMat
+    );
+    clockRim.rotation.x = Math.PI / 2;
+    clockRim.position.set(-5.68, 2.45, -6.93);
+    const clockFace = new THREE.Mesh(
+      new THREE.CircleGeometry(0.24, 24),
+      new THREE.MeshStandardMaterial({ map: clockFaceTex, roughness: 0.35 })
+    );
+    clockFace.position.set(-5.68, 2.45, -6.895);
+    roomGroup.add(clockRim, clockFace);
 
     const acUnit = new THREE.Mesh(
       new THREE.BoxGeometry(1.75, 0.52, 0.36),
       new THREE.MeshStandardMaterial({ color: '#e2e8f0', roughness: 0.4 })
     );
-    acUnit.position.set(1.5, 3.05, -6.8);
+    acUnit.position.set(1.85, 3.05, -6.8);
     roomGroup.add(acUnit);
-
-    const artFrame = new THREE.Mesh(new THREE.BoxGeometry(1.4, 1.1, 0.06), trimMat);
-    artFrame.position.set(-7.6, 2.05, -6.94);
-    const artCanvas = new THREE.Mesh(
-      new THREE.PlaneGeometry(1.22, 0.92),
-      new THREE.MeshStandardMaterial({ color: '#ea580c', roughness: 0.7 })
-    );
-    artCanvas.position.set(-7.6, 2.05, -6.9);
-    roomGroup.add(artFrame, artCanvas);
 
     // Server Room Glass Divider at x = 3.8 with open doorway z ∈ [-3.2, -1.2]
     const glassMat = new THREE.MeshPhysicalMaterial({
@@ -451,7 +683,11 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
       roughness: 0.12,
       metalness: 0.1,
     });
-    const mullionMat = new THREE.MeshStandardMaterial({ color: '#0f172a', metalness: 0.65, roughness: 0.35 });
+    const mullionMat = new THREE.MeshStandardMaterial({
+      color: '#0f172a',
+      metalness: 0.65,
+      roughness: 0.35,
+    });
 
     const glassNorth = new THREE.Mesh(new THREE.BoxGeometry(0.08, 2.8, 3.8), glassMat);
     glassNorth.position.set(3.8, 1.4, -5.1);
@@ -481,10 +717,11 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
     scene.add(createSofaGroup(6.6, 5.7, 0));
     scene.add(createSofaGroup(8.9, 4.1, -Math.PI / 2));
 
-    // Draggable Furniture Registry
+    // Draggable Furniture Registry & Workstation Light/Screen Rigs
     const initialPositions = layoutPositionsRef.current;
     const draggableGroups = new Map<string, THREE.Group>();
-    const syncCoreRig = createSyncCoreGroup();
+    const workstationRigs: WorkstationRig[] = [];
+    const syncCoreRig: SyncCoreRig = createSyncCoreGroup();
 
     const registerDraggable = (id: string, group: THREE.Group) => {
       const pos = initialPositions[id] || { x: 0, z: 0 };
@@ -494,12 +731,16 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
     };
 
     for (const cfg of AGENT_CONFIGS) {
-      registerDraggable(cfg.deskId, createWorkstationGroup(cfg));
+      const ws = createWorkstationGroup(cfg);
+      workstationRigs.push(ws);
+      registerDraggable(cfg.deskId, ws.group);
     }
     registerDraggable('prop-conference', createConferenceTableGroup());
     registerDraggable('prop-synccore', syncCoreRig.root);
     registerDraggable('prop-lounge-table', createLoungeCoffeeTableGroup());
     registerDraggable('prop-coffee-bar', createEspressoCounterGroup());
+    registerDraggable('prop-water-cooler', createWaterCoolerGroup());
+    registerDraggable('prop-parts-crates', createHardwareCratesGroup());
     registerDraggable('plant-nw', createPlantGroup('plant-nw'));
     registerDraggable('plant-mid', createPlantGroup('plant-mid'));
     registerDraggable('plant-sw', createPlantGroup('plant-sw'));
@@ -508,7 +749,7 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
     // Agents Runtime Simulation
     const agentSims: AgentSimRuntime[] = AGENT_CONFIGS.map((cfg, idx) => {
       const deskGroup = draggableGroups.get(cfg.deskId);
-      const startX = (deskGroup?.position.x ?? 0);
+      const startX = deskGroup?.position.x ?? 0;
       const startZ = (deskGroup?.position.z ?? 0) + 0.92;
       const rig = createAgentMesh(cfg);
       rig.root.position.set(startX, 0, startZ);
@@ -526,13 +767,51 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
         destinationKind: 'desk',
         activity: 'Working',
         bubbleText: 'ONLINE',
-        nextRoutineAt: performance.now() + 5500 + idx * 3200,
+        emote: 'none',
+        nextRoutineAt: performance.now() + 4500 + idx * 2700,
+        waveUntil: 0,
+        ideaUntil: 0,
+        manualHoldUntil: 0,
       };
     });
 
+    const projectedLabels: ProjectedLabelSlot[] = AGENT_CONFIGS.map((cfg) => ({
+      stationId: cfg.stationId,
+      sx: 0,
+      sy: 0,
+      hasBubble: false,
+      hasEmote: false,
+      visible: false,
+    }));
+
+    // Interactive floor click-to-walk waypoint marker + 3D data beam
+    const waypointMat = new THREE.MeshBasicMaterial({
+      color: 0x38bdf8,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0,
+    });
+    const waypointRing = new THREE.Mesh(new THREE.RingGeometry(0.24, 0.36, 28), waypointMat);
+    waypointRing.rotation.x = -Math.PI / 2;
+    waypointRing.position.set(0, 0.03, 0);
+    scene.add(waypointRing);
+    let waypointPulseUntil = 0;
+
+    const beamPositions = new Float32Array(6);
+    const beamGeo = new THREE.BufferGeometry();
+    beamGeo.setAttribute('position', new THREE.BufferAttribute(beamPositions, 3));
+    const beamMat = new THREE.LineBasicMaterial({
+      color: 0x22d3ee,
+      transparent: true,
+      opacity: 0.75,
+    });
+    const dataBeamLine = new THREE.Line(beamGeo, beamMat);
+    dataBeamLine.visible = false;
+    scene.add(dataBeamLine);
+
     const getDestinationCoords = (
       sim: AgentSimRuntime,
-      kind: 'desk' | 'standup' | 'synccore'
+      kind: Exclude<DestinationKind, 'manual'>
     ): [number, number] => {
       if (kind === 'standup') {
         const tablePos = draggableGroups.get('prop-conference')?.position;
@@ -548,15 +827,31 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
           (corePos?.z ?? -2.7) + sim.config.syncOffset[1],
         ];
       }
+      if (kind === 'coffee') {
+        const barPos = draggableGroups.get('prop-coffee-bar')?.position;
+        return [(barPos?.x ?? 8.3) - 1.15, (barPos?.z ?? 2.2) + 0.15];
+      }
+      if (kind === 'water') {
+        const coolerPos = draggableGroups.get('prop-water-cooler')?.position;
+        return [(coolerPos?.x ?? 2.8) - 0.55, (coolerPos?.z ?? -4.65) + 0.7];
+      }
+      if (kind === 'whiteboard') {
+        return sim.config.whiteboardOffset;
+      }
+      if (kind === 'handover') {
+        const peerDesk = draggableGroups.get(`desk-${sim.config.handoverPeerId}`)?.position;
+        return [(peerDesk?.x ?? 0) - 0.95, (peerDesk?.z ?? 0) + 0.92];
+      }
       const deskPos = draggableGroups.get(sim.config.deskId)?.position;
       return [deskPos?.x ?? 0, (deskPos?.z ?? 0) + 0.92];
     };
 
     const routeAgentTo = (
       sim: AgentSimRuntime,
-      kind: 'desk' | 'standup' | 'synccore',
+      kind: Exclude<DestinationKind, 'manual'>,
       status: AgentActivityStatus,
-      bubble: string
+      bubble: string,
+      emote: AgentEmoteKind = 'none'
     ) => {
       const [tx, tz] = getDestinationCoords(sim, kind);
       sim.destinationKind = kind;
@@ -564,6 +859,76 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
       sim.waypointIdx = 0;
       sim.activity = status;
       sim.bubbleText = bubble;
+      sim.emote = emote;
+    };
+
+    const routeAgentToPoint = (sim: AgentSimRuntime, tx: number, tz: number) => {
+      const clamped = clampOfficePos(tx, tz);
+      sim.destinationKind = 'manual';
+      sim.waypoints = buildWorldWaypoints(sim.x, sim.z, clamped.x, clamped.z);
+      sim.waypointIdx = 0;
+      sim.activity = 'Working';
+      sim.bubbleText = 'ON MY WAY';
+      sim.emote = 'none';
+      sim.manualHoldUntil = performance.now() + 9000;
+      sim.nextRoutineAt = performance.now() + 10000;
+      waypointRing.position.set(clamped.x, 0.03, clamped.z);
+      waypointPulseUntil = performance.now() + 1800;
+    };
+
+    triggerAgentIdeaRef.current = (stationId: string) => {
+      const sim = agentSims.find((s) => s.config.stationId === stationId);
+      if (!sim) return;
+      const now = performance.now();
+      sim.ideaUntil = now + 4500;
+      sim.emote = 'idea';
+      sim.bubbleText = 'READY!';
+      if (soundEnabledRef.current) {
+        playOfficeReadyChime();
+      }
+    };
+
+    commandAgentRef.current = (stationId, action) => {
+      const sim = agentSims.find((s) => s.config.stationId === stationId);
+      if (!sim) return;
+      const now = performance.now();
+      if (action === 'wave') {
+        sim.waveUntil = now + 2200;
+        sim.manualHoldUntil = now + 4500;
+        sim.bubbleText = 'HELLO! READY';
+      } else if (action === 'synccore') {
+        setStandUpMode(false);
+        sim.manualHoldUntil = now + 10000;
+        sim.nextRoutineAt = now + 11500;
+        routeAgentTo(sim, 'synccore', 'Checking Core', 'CHECKING CORE');
+      } else if (action === 'coffee') {
+        setStandUpMode(false);
+        sim.manualHoldUntil = now + 10000;
+        sim.nextRoutineAt = now + 11500;
+        routeAgentTo(sim, 'coffee', 'Coffee Break', 'COFFEE BREAK', 'coffee');
+      } else if (action === 'handover') {
+        setStandUpMode(false);
+        sim.manualHoldUntil = now + 10000;
+        sim.nextRoutineAt = now + 11500;
+        routeAgentTo(sim, 'handover', 'Handover', 'HANDOVER SYNC', 'handover');
+      } else if (action === 'huddle') {
+        setStandUpMode(false);
+        agentSims.forEach((member, mIdx) => {
+          if (member === sim || mIdx % 2 === 0) {
+            member.manualHoldUntil = now + 10500;
+            member.nextRoutineAt = now + 12000;
+            routeAgentTo(member, 'whiteboard', 'Planning', 'WHITEBOARD HUDDLE');
+          }
+        });
+      } else if (action === 'desk') {
+        setStandUpMode(false);
+        sim.manualHoldUntil = now + 10000;
+        sim.nextRoutineAt = now + 11500;
+        routeAgentTo(sim, 'desk', 'Typing', 'AT DESK');
+      } else if (action === 'standup') {
+        setStandUpMode(true);
+        routeAgentTo(sim, 'standup', 'Stand-Up', 'STAND-UP');
+      }
     };
 
     // Camera transition target
@@ -600,6 +965,7 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
     };
 
     applyLayoutPositionsToSceneRef.current = (positions: OfficeLayoutPositions) => {
+      layoutPositionsRef.current = positions;
       for (const [id, group] of draggableGroups.entries()) {
         const next = positions[id];
         if (next) {
@@ -637,12 +1003,17 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
 
     const agentPickRoots = agentSims.map((s) => s.rig.root);
     const draggableRoots = Array.from(draggableGroups.values());
+    const interactivePropRoots = [
+      ...draggableRoots,
+      wallDashboards.group,
+    ];
 
     const setSelectionRingsVisible = (activeId: string | null) => {
       for (const [id, group] of draggableGroups.entries()) {
         const ring = group.getObjectByName('selection-ring');
         if (ring instanceof THREE.Mesh && ring.material instanceof THREE.MeshBasicMaterial) {
-          ring.material.visible = editLayoutModeRef.current && (activeId === null || id === activeId);
+          ring.material.visible =
+            editLayoutModeRef.current && (activeId === null || id === activeId);
           ring.material.color.setHex(id === activeId ? 0xf59e0b : 0x38bdf8);
           ring.material.opacity = id === activeId ? 0.92 : 0.42;
         }
@@ -668,6 +1039,24 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
       let cur: THREE.Object3D | null = obj;
       while (cur) {
         if (typeof cur.userData?.draggableId === 'string') return cur.userData.draggableId;
+        cur = cur.parent;
+      }
+      return null;
+    };
+
+    const findInteractivePropUpward = (obj: THREE.Object3D | null): string | null => {
+      let cur: THREE.Object3D | null = obj;
+      while (cur) {
+        if (typeof cur.userData?.interactiveProp === 'string') return cur.userData.interactiveProp;
+        cur = cur.parent;
+      }
+      return null;
+    };
+
+    const findWallboardIdUpward = (obj: THREE.Object3D | null): string | null => {
+      let cur: THREE.Object3D | null = obj;
+      while (cur) {
+        if (typeof cur.userData?.wallboardId === 'string') return cur.userData.wallboardId;
         cur = cur.parent;
       }
       return null;
@@ -709,9 +1098,12 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
           const clamped = clampOfficePos(rawX, rawZ);
           targetGroup.position.set(clamped.x, 0, clamped.z);
 
-          // If dragging a desk, gently keep seated agent synced with desk
           const matchingSim = agentSims.find((s) => s.config.deskId === draggingId);
-          if (matchingSim && matchingSim.destinationKind === 'desk' && matchingSim.waypoints.length === 0) {
+          if (
+            matchingSim &&
+            matchingSim.destinationKind === 'desk' &&
+            matchingSim.waypoints.length === 0
+          ) {
             matchingSim.x = clamped.x;
             matchingSim.z = clamped.z + 0.92;
             matchingSim.rig.root.position.set(matchingSim.x, 0, matchingSim.z);
@@ -728,14 +1120,18 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
         return;
       }
 
-      // Hover detection on agents & desks
-      const agentHits = raycaster.intersectObjects([...agentPickRoots, ...draggableRoots], true);
+      const agentHits = raycaster.intersectObjects(
+        [...agentPickRoots, ...interactivePropRoots],
+        true
+      );
       const hoveredStation =
         agentHits.length > 0 ? findStationIdUpward(agentHits[0].object) : null;
+      const hoveredProp =
+        agentHits.length > 0 ? findInteractivePropUpward(agentHits[0].object) : null;
       if (hoveredStation !== hoveredIdRef.current) {
         setHoveredId(hoveredStation);
       }
-      renderer.domElement.style.cursor = hoveredStation ? 'pointer' : 'grab';
+      renderer.domElement.style.cursor = hoveredStation || hoveredProp ? 'pointer' : 'grab';
     };
 
     const handlePointerUp = (e: PointerEvent) => {
@@ -768,13 +1164,88 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
       if (movedPx < 6) {
         updateNdc(e.clientX, e.clientY);
         raycaster.setFromCamera(pointerNdc, camera);
-        const hits = raycaster.intersectObjects([...agentPickRoots, ...draggableRoots], true);
+        const hits = raycaster.intersectObjects(
+          [...agentPickRoots, ...interactivePropRoots],
+          true
+        );
         if (hits.length > 0) {
           const stId = findStationIdUpward(hits[0].object);
           if (stId) {
             setFocusedId(stId);
+            commandAgentRef.current(stId, 'wave');
+            if (soundEnabledRef.current) {
+              unlockOfficeAudio();
+              playOfficeSelectPop();
+            }
             setCameraMode('follow');
             applyPresetCameraRef.current('follow');
+            setDrawerOpen(true);
+            return;
+          }
+          const propId = findInteractivePropUpward(hits[0].object);
+          const activeSim = agentSims.find(
+            (s) => s.config.stationId === focusedIdRef.current
+          );
+          if (propId === 'synccore') {
+            triggerSyncPulseRef.current();
+            if (soundEnabledRef.current) {
+              unlockOfficeAudio();
+              playOfficeReadyChime();
+            }
+            setCameraMode('synccore');
+            applyPresetCameraRef.current('synccore');
+            onTriggerSyncRef.current?.();
+            return;
+          }
+          if (propId === 'standup') {
+            setStandUpMode((prev) => !prev);
+            return;
+          }
+          if (propId === 'coffee' && activeSim) {
+            setStandUpMode(false);
+            activeSim.manualHoldUntil = performance.now() + 9000;
+            activeSim.nextRoutineAt = performance.now() + 10000;
+            routeAgentTo(activeSim, 'coffee', 'Coffee Break', 'COFFEE BREAK', 'coffee');
+            return;
+          }
+          if (propId === 'water' && activeSim) {
+            setStandUpMode(false);
+            activeSim.manualHoldUntil = performance.now() + 9000;
+            activeSim.nextRoutineAt = performance.now() + 10000;
+            routeAgentTo(activeSim, 'water', 'Water Break', 'WATER BREAK', 'coffee');
+            return;
+          }
+          if (propId === 'wallboard') {
+            const wallboardId = findWallboardIdUpward(hits[0].object);
+            const targetCam: CameraPresetId =
+              wallboardId === 'west-calendar'
+                ? 'wallcalendar'
+                : wallboardId === 'north-topology'
+                ? 'wallnetwork'
+                : 'wallboard';
+            setStandUpMode(false);
+            if (soundEnabledRef.current) {
+              unlockOfficeAudio();
+              playOfficeSelectPop();
+            }
+            setCameraMode(targetCam);
+            applyPresetCameraRef.current(targetCam);
+            return;
+          }
+          if (propId === 'whiteboard' && activeSim) {
+            setStandUpMode(false);
+            commandAgentRef.current(activeSim.config.stationId, 'huddle');
+            return;
+          }
+        }
+
+        if (raycaster.ray.intersectPlane(groundPlane, dragIntersect)) {
+          const activeSim = agentSims.find(
+            (s) => s.config.stationId === focusedIdRef.current
+          );
+          if (activeSim) {
+            setStandUpMode(false);
+            routeAgentToPoint(activeSim, dragIntersect.x, dragIntersect.z);
           }
         }
       }
@@ -784,7 +1255,6 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
     window.addEventListener('pointermove', handlePointerMove);
     window.addEventListener('pointerup', handlePointerUp);
 
-    // ResizeObserver for crisp responsive viewport
     const resizeObserver = new ResizeObserver((entries) => {
       for (const entry of entries) {
         const w = Math.max(300, Math.floor(entry.contentRect.width));
@@ -796,10 +1266,14 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
     });
     resizeObserver.observe(host);
 
-    // Pre-allocated scratch vectors (zero allocations inside rAF)
     const projVec = new THREE.Vector3();
+    const targetBgColor = new THREE.Color();
+    const targetHemiSky = new THREE.Color();
+    const targetHemiGround = new THREE.Color();
+    const targetKeyColor = new THREE.Color();
     let prevTime = performance.now();
     let lastStatusPushAt = 0;
+    let lastTypeClickAt = 0;
     let rafId = 0;
     let swTimerId = 0;
     let disposed = false;
@@ -837,7 +1311,99 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
       const dt = Math.min(0.08, Math.max(0.008, (now - prevTime) / 1000));
       prevTime = now;
 
-      // Update selection ring visibility cleanly if editLayoutMode toggled
+      // Smooth Time-of-Day Atmosphere Transition + Desk Lamp Glow
+      const atmo = resolveAtmospherePreset(lightingModeRef.current);
+      targetBgColor.setHex(atmo.bgHex);
+      bgColor.lerp(targetBgColor, Math.min(1, dt * 3));
+      fog.color.copy(bgColor);
+
+      targetHemiSky.setHex(atmo.hemiSkyHex);
+      targetHemiGround.setHex(atmo.hemiGroundHex);
+      targetKeyColor.setHex(atmo.keyHex);
+      hemiLight.color.lerp(targetHemiSky, Math.min(1, dt * 3));
+      hemiLight.groundColor.lerp(targetHemiGround, Math.min(1, dt * 3));
+      hemiLight.intensity = THREE.MathUtils.damp(hemiLight.intensity, atmo.hemiIntensity, 4, dt);
+      keyLight.color.lerp(targetKeyColor, Math.min(1, dt * 3));
+      keyLight.intensity = THREE.MathUtils.damp(keyLight.intensity, atmo.keyIntensity, 4, dt);
+      keyLight.position.x = THREE.MathUtils.damp(keyLight.position.x, atmo.keyPos[0], 3.2, dt);
+      keyLight.position.y = THREE.MathUtils.damp(keyLight.position.y, atmo.keyPos[1], 3.2, dt);
+      keyLight.position.z = THREE.MathUtils.damp(keyLight.position.z, atmo.keyPos[2], 3.2, dt);
+      rimLight.intensity = THREE.MathUtils.damp(rimLight.intensity, atmo.rimIntensity, 4, dt);
+      deskLampFillLight.intensity = THREE.MathUtils.damp(
+        deskLampFillLight.intensity,
+        atmo.lampIntensity,
+        4,
+        dt
+      );
+      loungeWarmLight.intensity = THREE.MathUtils.damp(
+        loungeWarmLight.intensity,
+        atmo.lampIntensity * 0.72,
+        4,
+        dt
+      );
+
+      // Subtle monitor light bounce on the focused/typing agent's face
+      const bounceAgent =
+        agentSims.find((s) => s.config.stationId === typingAgentIdRef.current) ||
+        agentSims.find((s) => s.config.stationId === focusedIdRef.current);
+      if (bounceAgent) {
+        const bDesk = draggableGroups.get(bounceAgent.config.deskId)?.position;
+        if (bDesk) {
+          monitorBounceLight.position.x = THREE.MathUtils.damp(
+            monitorBounceLight.position.x,
+            bDesk.x,
+            6,
+            dt
+          );
+          monitorBounceLight.position.z = THREE.MathUtils.damp(
+            monitorBounceLight.position.z,
+            bDesk.z + 0.45,
+            6,
+            dt
+          );
+          monitorBounceLight.color.set(bounceAgent.config.accentHex);
+          monitorBounceLight.intensity = THREE.MathUtils.damp(
+            monitorBounceLight.intensity,
+            0.3 + atmo.monitorGlow * 1.15,
+            5,
+            dt
+          );
+        }
+      }
+
+      const wifiSnap = snapshotsRef.current.find((s) => s.id === 'wifi-portal');
+      for (const ws of workstationRigs) {
+        ws.lampBulbMat.emissiveIntensity = THREE.MathUtils.damp(
+          ws.lampBulbMat.emissiveIntensity,
+          0.25 + atmo.lampIntensity * 0.9,
+          4,
+          dt
+        );
+        ws.lampGlowMat.opacity = THREE.MathUtils.damp(
+          ws.lampGlowMat.opacity,
+          atmo.lampIntensity * 0.16,
+          4,
+          dt
+        );
+        ws.screenMat.emissiveIntensity = THREE.MathUtils.damp(
+          ws.screenMat.emissiveIntensity,
+          atmo.monitorGlow,
+          4,
+          dt
+        );
+        if (ws.wifiBeaconMat) {
+          const isWarn =
+            wifiSnap?.status === 'Needs Triage' || wifiSnap?.status === 'New Deltas';
+          const pulse = Math.sin(now * 0.008) > 0;
+          ws.wifiBeaconMat.color.setHex(
+            isWarn ? (pulse ? 0xf43f5e : 0xf97316) : pulse ? 0x22d3ee : 0x0284c7
+          );
+        }
+      }
+
+      wallDashboards.setGlowIntensity(0.42 + atmo.monitorGlow * 0.42);
+      wallDashboards.animate(now, isSoftwareGl);
+
       if (!draggingId) {
         for (const [, group] of draggableGroups.entries()) {
           const ring = group.getObjectByName('selection-ring');
@@ -866,7 +1432,6 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
         ? 3.2 + Math.sin(now * 0.01) * 0.6
         : 2.0 + Math.sin(now * 0.004) * 0.25;
 
-      // Server Rack LED subtle activity blink
       rackRigs.forEach((rack, rIdx) => {
         rack.ledMeshes.forEach((led, lIdx) => {
           const mat = led.material;
@@ -889,6 +1454,8 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
 
       const currentHostWidth = renderer.domElement.clientWidth || 900;
       const currentHostHeight = renderer.domElement.clientHeight || 540;
+      const zzzFrame = Math.floor(now / 650);
+      let anyTypingSoundTrigger = false;
 
       // Agent state machine + locomotion
       agentSims.forEach((sim, idx) => {
@@ -896,13 +1463,13 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
         const isChatTyping = typingAgentIdRef.current === sim.config.stationId;
         const isStandUp = standUpModeRef.current;
 
-        // Enforce priority overrides: Chat Typing -> Stand-Up -> Periodic Routines
         if (isChatTyping) {
-          if (sim.destinationKind !== 'desk') {
+          if (sim.destinationKind !== 'desk' && sim.destinationKind !== 'manual') {
             routeAgentTo(sim, 'desk', 'Typing', 'TYPING...');
           } else {
             sim.activity = 'Typing';
             sim.bubbleText = 'TYPING...';
+            sim.emote = 'none';
           }
         } else if (isStandUp) {
           if (sim.destinationKind !== 'standup') {
@@ -910,23 +1477,45 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
           }
         } else if (sim.destinationKind === 'standup') {
           routeAgentTo(sim, 'desk', 'Working', 'WORKING');
-        } else if (now >= sim.nextRoutineAt && sim.waypoints.length === 0) {
-          sim.nextRoutineAt = now + 7500 + ((idx * 1900) % 5000);
-          const roll = (idx + Math.floor(now / 7000)) % 4;
-          if (roll === 0 && sim.destinationKind !== 'synccore') {
+        } else if (
+          now >= sim.nextRoutineAt &&
+          now >= sim.manualHoldUntil &&
+          sim.waypoints.length === 0
+        ) {
+          sim.nextRoutineAt = now + 7500 + ((idx * 2300) % 5200);
+          const roll = (idx + Math.floor(now / 6800)) % 8;
+          if (roll === 0) {
             routeAgentTo(sim, 'synccore', 'Checking Core', 'CHECKING CORE');
+          } else if (roll === 1) {
+            routeAgentTo(sim, 'coffee', 'Coffee Break', 'COFFEE BREAK', 'coffee');
+          } else if (roll === 2) {
+            routeAgentTo(sim, 'water', 'Water Break', 'WATER BREAK', 'coffee');
+          } else if (roll === 3) {
+            routeAgentTo(sim, 'whiteboard', 'Planning', 'PLANNING');
+          } else if (roll === 4) {
+            routeAgentTo(sim, 'handover', 'Handover', 'HANDOVER', 'handover');
           } else if (sim.destinationKind !== 'desk') {
             routeAgentTo(sim, 'desk', 'Typing', 'TYPING...');
-          } else if (roll === 1) {
+          } else if (roll === 5) {
             sim.activity = 'Typing';
             sim.bubbleText = 'TYPING...';
-          } else if (roll === 2) {
+            sim.emote = 'none';
+          } else if (roll === 6) {
             sim.activity = 'Working';
-            sim.bubbleText = snap && snap.unacknowledgedCount > 0 ? `${snap.unacknowledgedCount} ALERTS` : 'MONITORING';
+            sim.bubbleText =
+              snap && snap.unacknowledgedCount > 0
+                ? `${snap.unacknowledgedCount} ALERTS`
+                : 'MONITORING';
+            sim.emote = snap?.status === 'Needs Triage' ? 'warning' : 'none';
           } else {
             sim.activity = 'Idle';
             sim.bubbleText = snap?.status === 'Needs Triage' ? 'TRIAGE!' : '';
+            sim.emote = snap?.status === 'Needs Triage' ? 'warning' : 'zzz';
           }
+        }
+
+        if (sim.activity === 'Typing' && focusedIdRef.current === sim.config.stationId) {
+          anyTypingSoundTrigger = true;
         }
 
         // Advance along waypoints
@@ -937,7 +1526,7 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
           const dx = wx - sim.x;
           const dz = wz - sim.z;
           const dist = Math.hypot(dx, dz);
-          const speed = 2.35;
+          const speed = 2.45;
 
           if (dist < 0.08) {
             sim.x = wx;
@@ -945,6 +1534,13 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
             sim.waypointIdx += 1;
             if (sim.waypointIdx >= sim.waypoints.length) {
               sim.waypoints = [];
+              if (sim.destinationKind === 'manual') {
+                sim.waveUntil = now + 1400;
+                sim.bubbleText = 'READY!';
+                if (soundEnabledRef.current) {
+                  playOfficeReadyChime();
+                }
+              }
             }
           } else {
             const step = Math.min(dist, speed * dt);
@@ -958,9 +1554,10 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
             sim.rotY += angleDiff * Math.min(1, dt * 10);
           }
         } else {
-          // Face target station naturally when arrived
           let desiredRot = Math.PI;
-          if (sim.destinationKind === 'standup') {
+          if (now < sim.waveUntil) {
+            desiredRot = Math.atan2(camera.position.x - sim.x, camera.position.z - sim.z);
+          } else if (sim.destinationKind === 'standup') {
             const tablePos = draggableGroups.get('prop-conference')?.position;
             if (tablePos) {
               desiredRot = Math.atan2(tablePos.x - sim.x, tablePos.z - sim.z);
@@ -969,6 +1566,23 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
             const corePos = draggableGroups.get('prop-synccore')?.position;
             if (corePos) {
               desiredRot = Math.atan2(corePos.x - sim.x, corePos.z - sim.z);
+            }
+          } else if (sim.destinationKind === 'coffee') {
+            const barPos = draggableGroups.get('prop-coffee-bar')?.position;
+            if (barPos) {
+              desiredRot = Math.atan2(barPos.x - sim.x, barPos.z - sim.z);
+            }
+          } else if (sim.destinationKind === 'water') {
+            const coolerPos = draggableGroups.get('prop-water-cooler')?.position;
+            if (coolerPos) {
+              desiredRot = Math.atan2(coolerPos.x - sim.x, coolerPos.z - sim.z);
+            }
+          } else if (sim.destinationKind === 'whiteboard') {
+            desiredRot = Math.PI;
+          } else if (sim.destinationKind === 'handover') {
+            const peerPos = draggableGroups.get(`desk-${sim.config.handoverPeerId}`)?.position;
+            if (peerPos) {
+              desiredRot = Math.atan2(peerPos.x - sim.x, peerPos.z + 0.92 - sim.z);
             }
           }
           const angleDiff = Math.atan2(
@@ -981,29 +1595,37 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
         sim.rig.root.position.set(sim.x, 0, sim.z);
         sim.rig.root.rotation.y = sim.rotY;
 
-        // Articulated Walk vs Typing vs Idle Pose
         if (isWalking) {
           const swing = Math.sin(now * 0.011 + idx) * 0.62;
           sim.rig.leftLeg.rotation.x = swing;
           sim.rig.rightLeg.rotation.x = -swing;
           sim.rig.leftArm.rotation.x = -swing * 0.75;
           sim.rig.rightArm.rotation.x = swing * 0.75;
+          sim.rig.rightArm.rotation.z = 0;
           sim.rig.bodyGroup.position.y = Math.abs(Math.sin(now * 0.011 + idx)) * 0.045;
+        } else if (now < sim.waveUntil) {
+          sim.rig.leftLeg.rotation.x = 0;
+          sim.rig.rightLeg.rotation.x = 0;
+          sim.rig.leftArm.rotation.x = 0;
+          sim.rig.rightArm.rotation.x = -0.35;
+          sim.rig.rightArm.rotation.z = -2.25 + Math.sin(now * 0.018) * 0.35;
+          sim.rig.bodyGroup.position.y = Math.abs(Math.sin(now * 0.009)) * 0.035;
         } else if (sim.activity === 'Typing' || sim.activity === 'Working') {
           sim.rig.leftLeg.rotation.x = 0;
           sim.rig.rightLeg.rotation.x = 0;
           sim.rig.leftArm.rotation.x = -0.85 + Math.sin(now * 0.02 + idx) * 0.16;
           sim.rig.rightArm.rotation.x = -0.85 - Math.sin(now * 0.02 + idx) * 0.16;
+          sim.rig.rightArm.rotation.z = 0;
           sim.rig.bodyGroup.position.y = Math.sin(now * 0.004 + idx) * 0.015;
         } else {
           sim.rig.leftLeg.rotation.x = 0;
           sim.rig.rightLeg.rotation.x = 0;
           sim.rig.leftArm.rotation.x = 0;
           sim.rig.rightArm.rotation.x = 0;
+          sim.rig.rightArm.rotation.z = 0;
           sim.rig.bodyGroup.position.y = Math.sin(now * 0.003 + idx) * 0.02;
         }
 
-        // Halo color reflecting triage urgency or focus
         const isFocused = focusedIdRef.current === sim.config.stationId;
         const haloColor =
           snap?.status === 'Needs Triage'
@@ -1017,40 +1639,165 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
         sim.rig.haloMaterial.opacity = isFocused ? 0.92 : 0.45;
         sim.rig.statusHalo.scale.setScalar(isFocused ? 1.24 : 1.0);
 
-        // Update Projected HTML Nameplate & Speech Bubble without React re-renders
+        // Compute initial screen projection into pre-allocated slot
         projVec.set(sim.x, 1.56, sim.z);
         projVec.project(camera);
-        const btn = labelRefs.current[sim.config.stationId];
-        if (btn) {
-          if (projVec.z > 1 || projVec.z < -1) {
-            btn.style.opacity = '0';
-            btn.style.pointerEvents = 'none';
-          } else {
-            const sx = (projVec.x * 0.5 + 0.5) * currentHostWidth;
-            const sy = (-projVec.y * 0.5 + 0.5) * currentHostHeight;
-            btn.style.opacity = '1';
-            btn.style.pointerEvents = editLayoutModeRef.current ? 'none' : 'auto';
-            btn.style.transform = `translate3d(${sx.toFixed(1)}px, ${sy.toFixed(1)}px, 0) translate(-50%, -100%)`;
-          }
-        }
-        const bubbleEl = bubbleRefs.current[sim.config.stationId];
-        if (bubbleEl) {
-          const showBubble = Boolean(sim.bubbleText) && (
-            isChatTyping ||
+        const slot = projectedLabels[idx];
+        const isWifiIssue =
+          sim.config.stationId === 'wifi-portal' &&
+          (snap?.status === 'Needs Triage' || snap?.status === 'New Deltas');
+        const activeEmote: AgentEmoteKind =
+          now < sim.ideaUntil
+            ? 'idea'
+            : snap?.status === 'Needs Triage' || isWifiIssue
+            ? 'warning'
+            : sim.emote;
+        const showBubble =
+          Boolean(sim.bubbleText) &&
+          (isChatTyping ||
             isStandUp ||
+            now < sim.waveUntil ||
+            now < sim.ideaUntil ||
             sim.activity === 'Checking Core' ||
             sim.activity === 'Typing' ||
+            sim.activity === 'Coffee Break' ||
+            sim.activity === 'Water Break' ||
+            sim.activity === 'Planning' ||
+            sim.activity === 'Handover' ||
             isFocused ||
-            (snap && snap.unacknowledgedCount > 0)
-          );
+            Boolean(snap && snap.unacknowledgedCount > 0));
+
+        slot.visible = projVec.z <= 1 && projVec.z >= -1;
+        slot.sx = (projVec.x * 0.5 + 0.5) * currentHostWidth;
+        slot.sy = (-projVec.y * 0.5 + 0.5) * currentHostHeight;
+        slot.hasBubble = showBubble;
+        slot.hasEmote = activeEmote !== 'none';
+
+        const bubbleEl = bubbleRefs.current[sim.config.stationId];
+        if (bubbleEl) {
           bubbleEl.style.display = showBubble ? 'block' : 'none';
           if (showBubble && bubbleEl.textContent !== sim.bubbleText) {
             bubbleEl.textContent = sim.bubbleText;
           }
         }
+        const emoteEl = emoteRefs.current[sim.config.stationId];
+        if (emoteEl) {
+          const emoteSpec = getEmoteVisuals(activeEmote, zzzFrame, isWifiIssue);
+          emoteEl.style.display = emoteSpec.text ? 'inline-flex' : 'none';
+          if (emoteSpec.text) {
+            if (emoteEl.textContent !== emoteSpec.text) {
+              emoteEl.textContent = emoteSpec.text;
+            }
+            if (emoteEl.className !== emoteSpec.className) {
+              emoteEl.className = emoteSpec.className;
+            }
+          }
+        }
       });
 
-      // Push subtle live status badges to React card HUD every ~500ms only when changed
+      // Dynamic Label Collision De-overlapping (calculates exact vertical height of stacked pill+bubble+emote)
+      const sortedIndices = [0, 1, 2, 3, 4, 5].sort(
+        (a, b) => projectedLabels[b].sy - projectedLabels[a].sy
+      );
+      for (let pass = 0; pass < 2; pass += 1) {
+        for (let i = 0; i < sortedIndices.length; i += 1) {
+          const cur = projectedLabels[sortedIndices[i]];
+          if (!cur.visible) continue;
+          for (let j = 0; j < i; j += 1) {
+            const prev = projectedLabels[sortedIndices[j]];
+            if (!prev.visible) continue;
+            const prevStackHeight =
+              26 + (prev.hasBubble ? 24 : 0) + (prev.hasEmote ? 22 : 0);
+            const curStackHeight =
+              26 + (cur.hasBubble ? 24 : 0) + (cur.hasEmote ? 22 : 0);
+            if (Math.abs(cur.sx - prev.sx) < 118) {
+              if (cur.sy <= prev.sy && prev.sy - cur.sy < prevStackHeight) {
+                cur.sy = prev.sy - prevStackHeight;
+              } else if (cur.sy > prev.sy && cur.sy - prev.sy < curStackHeight) {
+                cur.sy = prev.sy - prevStackHeight;
+              }
+            }
+          }
+          cur.sy = Math.max(58, Math.min(currentHostHeight - 16, cur.sy));
+        }
+      }
+
+      for (let i = 0; i < projectedLabels.length; i += 1) {
+        const slot = projectedLabels[i];
+        const btn = labelRefs.current[slot.stationId];
+        if (!btn) continue;
+        if (!slot.visible) {
+          btn.style.opacity = '0';
+          btn.style.pointerEvents = 'none';
+        } else {
+          btn.style.opacity = '1';
+          btn.style.pointerEvents = editLayoutModeRef.current ? 'none' : 'auto';
+          btn.style.transform = `translate3d(${slot.sx.toFixed(1)}px, ${slot.sy.toFixed(1)}px, 0) translate(-50%, -100%)`;
+        }
+      }
+
+      // Throttled subtle keyboard click sound when focused agent is typing
+      if (
+        soundEnabledRef.current &&
+        anyTypingSoundTrigger &&
+        now - lastTypeClickAt > 240
+      ) {
+        lastTypeClickAt = now;
+        playOfficeKeyClick();
+      }
+
+      // Floor waypoint pulse & live 3D data beam (Sync Core or Peer Handover)
+      if (now < waypointPulseUntil) {
+        const remain = (waypointPulseUntil - now) / 1800;
+        waypointMat.opacity = remain * 0.85;
+        waypointRing.scale.setScalar(1 + (1 - remain) * 0.65);
+      } else {
+        waypointMat.opacity = 0;
+      }
+
+      const activeCoreAgent = agentSims.find(
+        (s) =>
+          typingAgentIdRef.current === s.config.stationId ||
+          s.activity === 'Checking Core'
+      );
+      const activeHandoverAgent = !activeCoreAgent
+        ? agentSims.find((s) => s.activity === 'Handover')
+        : undefined;
+
+      if (activeCoreAgent) {
+        const corePos = draggableGroups.get('prop-synccore')?.position;
+        if (corePos) {
+          beamPositions[0] = activeCoreAgent.x;
+          beamPositions[1] = 1.25;
+          beamPositions[2] = activeCoreAgent.z;
+          beamPositions[3] = corePos.x;
+          beamPositions[4] = 1.45;
+          beamPositions[5] = corePos.z;
+          beamGeo.attributes.position.needsUpdate = true;
+          beamMat.color.setHex(typingAgentIdRef.current ? 0x38bdf8 : 0xf59e0b);
+          beamMat.opacity = 0.45 + Math.abs(Math.sin(now * 0.008)) * 0.45;
+          dataBeamLine.visible = true;
+        }
+      } else if (activeHandoverAgent) {
+        const peerPos = draggableGroups.get(
+          `desk-${activeHandoverAgent.config.handoverPeerId}`
+        )?.position;
+        if (peerPos) {
+          beamPositions[0] = activeHandoverAgent.x;
+          beamPositions[1] = 1.2;
+          beamPositions[2] = activeHandoverAgent.z;
+          beamPositions[3] = peerPos.x;
+          beamPositions[4] = 1.2;
+          beamPositions[5] = peerPos.z + 0.92;
+          beamGeo.attributes.position.needsUpdate = true;
+          beamMat.color.setHex(0x34d399);
+          beamMat.opacity = 0.55;
+          dataBeamLine.visible = true;
+        }
+      } else {
+        dataBeamLine.visible = false;
+      }
+
       if (now - lastStatusPushAt > 500) {
         lastStatusPushAt = now;
         setAgentLiveStatuses((prev) => {
@@ -1068,7 +1815,6 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
         });
       }
 
-      // Smooth Camera Follow or Preset Lerp
       if (cameraModeRef.current === 'follow' && !editLayoutModeRef.current) {
         const targetAgent = agentSims.find((s) => s.config.stationId === focusedIdRef.current);
         if (targetAgent) {
@@ -1123,6 +1869,7 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
 
     return () => {
       disposed = true;
+      wallDashboardRef.current = null;
       cancelAnimationFrame(rafId);
       clearTimeout(swTimerId);
       resizeObserver.disconnect();
@@ -1133,20 +1880,23 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', handlePointerUp);
       controls.dispose();
+      wallDashboards.dispose();
       envRT.dispose();
       pmremGenerator.dispose();
       scene.traverse((obj) => {
-        if (obj instanceof THREE.Mesh) {
+        if (obj instanceof THREE.Mesh || obj instanceof THREE.Line) {
           obj.geometry?.dispose();
           if (Array.isArray(obj.material)) {
             obj.material.forEach((m) => {
-              const maybeMap = (m as THREE.MeshStandardMaterial).map;
-              if (maybeMap) maybeMap.dispose();
+              const std = m as THREE.MeshStandardMaterial;
+              if (std.map) std.map.dispose();
+              if (std.emissiveMap && std.emissiveMap !== std.map) std.emissiveMap.dispose();
               m.dispose();
             });
           } else if (obj.material) {
-            const maybeMap = (obj.material as THREE.MeshStandardMaterial).map;
-            if (maybeMap) maybeMap.dispose();
+            const std = obj.material as THREE.MeshStandardMaterial;
+            if (std.map) std.map.dispose();
+            if (std.emissiveMap && std.emissiveMap !== std.map) std.emissiveMap.dispose();
             obj.material.dispose();
           }
         }
@@ -1172,6 +1922,8 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
       className={`relative rounded-xl border border-slate-800 bg-[#0b1220] overflow-hidden select-none ${
         isFullscreen
           ? 'h-screen w-screen rounded-none'
+          : fillViewport
+          ? 'h-[calc(100vh-7.5rem)] min-h-[580px]'
           : compact
           ? 'h-[470px]'
           : 'h-[580px] lg:h-[640px]'
@@ -1180,7 +1932,7 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
       {/* Three.js Canvas Host */}
       <div ref={canvasHostRef} className="absolute inset-0 w-full h-full" />
 
-      {/* Projected Screen-Space Agent Nameplates & Speech Bubbles */}
+      {/* Projected Screen-Space Agent Nameplates, Emotes & De-Overlapped Speech Bubbles */}
       <div className="absolute inset-0 pointer-events-none overflow-hidden z-10">
         {AGENT_CONFIGS.map((cfg) => {
           const snap = snapshotById.get(cfg.stationId);
@@ -1194,10 +1946,17 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
                 labelRefs.current[cfg.stationId] = el;
               }}
               type="button"
-              onClick={() => handleFocusAgent(cfg.stationId, true)}
-              className="absolute top-0 left-0 flex flex-col items-center gap-1 focus:outline-none group"
+              onClick={() => handleFocusAgent(cfg.stationId, true, true)}
+              className="absolute top-0 left-0 flex flex-col items-center gap-0.5 focus:outline-none group"
               style={{ opacity: 0 }}
             >
+              <span
+                ref={(el) => {
+                  emoteRefs.current[cfg.stationId] = el;
+                }}
+                className="px-1.5 py-0.5 rounded bg-amber-950/95 border border-amber-500/70 text-[9px] font-mono font-bold text-amber-200 shadow-sm whitespace-nowrap"
+                style={{ display: 'none' }}
+              />
               <div
                 ref={(el) => {
                   bubbleRefs.current[cfg.stationId] = el;
@@ -1220,7 +1979,7 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
         })}
       </div>
 
-      {/* Floating Top Agent Pill Bar + Follow / Overview Toggle */}
+      {/* Floating Top Agent Pill Bar + Follow / Lighting / Sound Controls */}
       <div className="absolute top-3 left-3 right-3 z-20 flex flex-wrap items-center justify-between gap-2 pointer-events-none">
         <div className="pointer-events-auto flex flex-wrap items-center gap-1.5 bg-slate-950/95 border border-slate-800 rounded-xl px-2.5 py-1.5 shadow-xl max-w-full overflow-x-auto">
           {AGENT_CONFIGS.map((cfg) => {
@@ -1306,6 +2065,49 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
             </button>
           </div>
 
+          {/* Lighting Cycle Toggle (Auto / Morning / Afternoon / Night) */}
+          <button
+            type="button"
+            onClick={handleCycleLighting}
+            title={`Atmosphere Lighting: ${
+              lightingMode === 'auto'
+                ? `Auto (${activeAtmosphere.periodLabel})`
+                : activeAtmosphere.periodLabel
+            }`}
+            className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-xl bg-slate-950/95 border border-slate-800 text-[11px] font-medium text-slate-300 hover:text-white hover:border-slate-700 shadow-xl transition-colors whitespace-nowrap"
+          >
+            {activeAtmosphere.periodLabel === 'Morning' ? (
+              <Sunrise className="w-3.5 h-3.5 text-amber-300" />
+            ) : activeAtmosphere.periodLabel === 'Afternoon' ? (
+              <Sun className="w-3.5 h-3.5 text-orange-400" />
+            ) : (
+              <Moon className="w-3.5 h-3.5 text-cyan-300" />
+            )}
+            <span className="hidden sm:inline">
+              {lightingMode === 'auto'
+                ? `Auto · ${activeAtmosphere.periodLabel}`
+                : activeAtmosphere.periodLabel}
+            </span>
+          </button>
+
+          {/* Toggleable Sound FX */}
+          <button
+            type="button"
+            onClick={handleToggleSound}
+            title={soundEnabled ? 'Mute Office Audio FX' : 'Enable Subtle Office Audio FX'}
+            className={`p-2 rounded-xl border shadow-xl transition-colors ${
+              soundEnabled
+                ? 'bg-cyan-950/95 border-cyan-600/80 text-cyan-200'
+                : 'bg-slate-950/95 border-slate-800 text-slate-400 hover:text-white'
+            }`}
+          >
+            {soundEnabled ? (
+              <Volume2 className="w-3.5 h-3.5" />
+            ) : (
+              <VolumeX className="w-3.5 h-3.5" />
+            )}
+          </button>
+
           <button
             type="button"
             onClick={() => void handleToggleFullscreen()}
@@ -1326,7 +2128,7 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
         <div className="absolute top-16 left-3 z-20 flex flex-wrap items-center gap-2 bg-amber-950/95 border border-amber-600/80 text-amber-100 rounded-lg px-3 py-1.5 text-[11px] shadow-lg">
           <Move className="w-3.5 h-3.5 text-amber-400 shrink-0" />
           <span>
-            Edit Layout Active: drag desks, tables, plants, or Sync Core to rearrange.
+            Edit Layout Active: drag desks, crates, water cooler, plants, or Sync Core to rearrange.
           </span>
           <button
             type="button"
@@ -1345,7 +2147,7 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
           <div className="space-y-2 max-w-sm">
             <p className="text-sm font-semibold text-white">3D Viewport Paused</p>
             <p className="text-xs text-slate-400">
-              WebGL rendering context was interrupted. Wait a moment for automatic recovery or switch to Card View.
+              WebGL rendering context was interrupted. Wait a moment for automatic recovery.
             </p>
           </div>
         </div>
@@ -1353,10 +2155,10 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
 
       {/* Bottom Floating Status Card + Room Switcher & Edit Layout Toolbar */}
       <div className="absolute bottom-3 left-3 right-3 z-20 flex flex-col lg:flex-row lg:items-end justify-between gap-2.5 pointer-events-none">
-        {/* Focused Agent Status Card */}
+        {/* Focused Interactive Agent Status Card */}
         {focusedSnapshot && (
-          <div className="pointer-events-auto bg-slate-950/95 border border-slate-800 rounded-xl px-3.5 py-2.5 shadow-xl max-w-md flex items-center justify-between gap-3">
-            <div className="min-w-0">
+          <div className="pointer-events-auto bg-slate-950/95 border border-slate-800 rounded-xl px-3.5 py-2.5 shadow-xl max-w-2xl flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0 flex-1">
               <div className="flex items-center gap-2">
                 <span
                   className={`w-2 h-2 rounded-full shrink-0 ${getStationStatusDotClass(
@@ -1373,11 +2175,11 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
               <p className="text-[11px] text-slate-400 truncate mt-0.5">
                 {focusedSnapshot.latestDelta
                   ? focusedSnapshot.latestDelta.title
-                  : focusedSnapshot.role}
+                  : `${focusedSnapshot.role} · Click agent to chat or floor to move`}
               </p>
             </div>
 
-            <div className="flex items-center gap-1.5 shrink-0">
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
               <button
                 type="button"
                 onClick={() => handleOpenChatForFocused(focusedSnapshot.id)}
@@ -1388,10 +2190,52 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => handleOpenChatForFocused(focusedSnapshot.id)}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-200 text-[11px] font-medium transition-colors"
+                onClick={() => handleBriefFocusedAgent(focusedSnapshot.id)}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-cyan-700/80 bg-cyan-950/60 hover:bg-cyan-900/60 text-cyan-200 text-[11px] font-medium transition-colors"
               >
-                <span>Triage</span>
+                <Sparkles className="w-3 h-3" />
+                <span>Brief Me</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => commandAgentRef.current(focusedSnapshot.id, 'coffee')}
+                title="Send agent to coffee machine"
+                className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-200 text-[11px] font-medium transition-colors"
+              >
+                <Coffee className="w-3 h-3 text-amber-300" />
+                <span>Break</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => commandAgentRef.current(focusedSnapshot.id, 'huddle')}
+                title="Gather agents around the whiteboard"
+                className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-200 text-[11px] font-medium transition-colors"
+              >
+                <span>Huddle</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => commandAgentRef.current(focusedSnapshot.id, 'handover')}
+                title="Send agent to peer desk for handover"
+                className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-200 text-[11px] font-medium transition-colors"
+              >
+                <span>Handover</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => commandAgentRef.current(focusedSnapshot.id, 'synccore')}
+                title="Send agent to inspect Sync Core"
+                className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-200 text-[11px] font-medium transition-colors"
+              >
+                <span>Core</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => commandAgentRef.current(focusedSnapshot.id, 'desk')}
+                title="Return agent to desk"
+                className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-200 text-[11px] font-medium transition-colors"
+              >
+                <span>Desk</span>
               </button>
             </div>
           </div>
@@ -1419,7 +2263,18 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
 
           {!controlsCollapsed && (
             <div className="flex flex-wrap items-center gap-1 bg-slate-950/95 border border-slate-800 rounded-xl p-1.5 shadow-xl">
-              {(['isometric', 'standup', 'server', 'lounge', 'synccore'] as const).map(
+              {(
+                [
+                  'isometric',
+                  'wallboard',
+                  'wallnetwork',
+                  'wallcalendar',
+                  'standup',
+                  'server',
+                  'lounge',
+                  'synccore',
+                ] as const
+              ).map(
                 (presetKey) => {
                   const preset = CAMERA_PRESETS[presetKey];
                   const isActive =
@@ -1447,11 +2302,46 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
                       }`}
                     >
                       {presetKey === 'standup' && <Users className="w-3 h-3" />}
+                      {presetKey === 'wallboard' && <LayoutDashboard className="w-3 h-3 text-cyan-400" />}
+                      {presetKey === 'wallnetwork' && <Network className="w-3 h-3 text-emerald-400" />}
+                      {presetKey === 'wallcalendar' && <CalendarDays className="w-3 h-3 text-indigo-400" />}
                       <span>{preset.label}</span>
                     </button>
                   );
                 }
               )}
+
+              {(cameraMode === 'wallboard' ||
+                cameraMode === 'wallcalendar' ||
+                cameraMode === 'wallnetwork') &&
+                onOpenModule && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => onOpenModule('dashboard')}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-cyan-500/20 border border-cyan-400/70 text-cyan-200 hover:bg-cyan-500/30 text-[11px] font-medium transition-colors whitespace-nowrap"
+                    >
+                      <LayoutDashboard className="w-3 h-3" />
+                      <span>Open Full Dashboard</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onOpenModule('calendar')}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-500/20 border border-indigo-400/70 text-indigo-200 hover:bg-indigo-500/30 text-[11px] font-medium transition-colors whitespace-nowrap"
+                    >
+                      <CalendarDays className="w-3 h-3" />
+                      <span>Open Full Calendar</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onOpenModule('comms', 'wifi')}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500/20 border border-emerald-400/70 text-emerald-200 hover:bg-emerald-500/30 text-[11px] font-medium transition-colors whitespace-nowrap"
+                    >
+                      <Network className="w-3 h-3" />
+                      <span>Open Network &amp; Wi-Fi</span>
+                    </button>
+                  </>
+                )}
 
               <div className="w-px h-4 bg-slate-800 mx-0.5" />
 
@@ -1508,12 +2398,16 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
         agentId={drawerAgentId}
         station={drawerStation}
         operatorName={operatorName}
+        autoSendRequest={autoSendRequest}
         onClose={() => setDrawerOpen(false)}
         onOpenTriageModal={(stationId) => onSelectStation(stationId)}
         onOpenModule={onOpenModule}
         onDataMutated={onDataMutated}
         onTypingStateChange={(agentId, isTyping) => {
           setTypingAgentId(isTyping ? agentId : null);
+        }}
+        onReplyCompleted={(agentId) => {
+          triggerAgentIdeaRef.current(agentId);
         }}
       />
     </div>

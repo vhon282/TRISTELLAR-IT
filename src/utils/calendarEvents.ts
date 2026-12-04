@@ -139,6 +139,44 @@ const CATEGORY_PRIORITY: Record<CalendarCategoryId, number> = {
   wifi: 8,
 };
 
+export const CALENDAR_CATEGORY_HEX: Record<CalendarCategoryId, string> = {
+  pm_done: '#10b981',
+  pm_pending: '#f43f5e',
+  helpdesk: '#0ea5e9',
+  assets: '#6366f1',
+  disposal: '#f59e0b',
+  wifi: '#14b8a6',
+  notes: '#8b5cf6',
+  alerts: '#f97316',
+};
+
+const MONTH_ABBR_MAP: Record<string, number> = {
+  jan: 1,
+  january: 1,
+  feb: 2,
+  february: 2,
+  mar: 3,
+  march: 3,
+  apr: 4,
+  april: 4,
+  may: 5,
+  jun: 6,
+  june: 6,
+  jul: 7,
+  july: 7,
+  aug: 8,
+  august: 8,
+  sep: 9,
+  sept: 9,
+  september: 9,
+  oct: 10,
+  october: 10,
+  nov: 11,
+  november: 11,
+  dec: 12,
+  december: 12,
+};
+
 export function getLocalIsoDate(date: Date = new Date()): string {
   const y = date.getFullYear();
   const m = String(date.getMonth() + 1).padStart(2, '0');
@@ -149,7 +187,16 @@ export function getLocalIsoDate(date: Date = new Date()): string {
 export function normalizeToIsoDate(raw?: string | null): string | null {
   if (!raw) return null;
   const trimmed = raw.trim();
-  if (!trimmed || trimmed === '-' || trimmed.toLowerCase() === 'pending') return null;
+  if (
+    !trimmed ||
+    trimmed === '-' ||
+    trimmed === '—' ||
+    trimmed.toLowerCase() === 'pending' ||
+    trimmed.toLowerCase() === 'tbd' ||
+    trimmed.toLowerCase() === 'n/a'
+  ) {
+    return null;
+  }
 
   const pad = (n: number) => String(n).padStart(2, '0');
 
@@ -161,8 +208,8 @@ export function normalizeToIsoDate(raw?: string | null): string | null {
     }
   }
 
-  // YYYY-MM-DD or YYYY/MM/DD (with optional time suffix like "2026-11-30 09:15:00")
-  const ymd = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:\s.*)?$/.exec(trimmed);
+  // YYYY-MM-DD, YYYY/MM/DD, or YYYY.MM.DD (with optional time suffix)
+  const ymd = /^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:\s.*)?$/.exec(trimmed);
   if (ymd) {
     const y = Number(ymd[1]);
     const m = Number(ymd[2]);
@@ -172,19 +219,50 @@ export function normalizeToIsoDate(raw?: string | null): string | null {
     }
   }
 
-  // MM/DD/YYYY or MM-DD-YYYY
-  const mdy = /^(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})(?:\s.*)?$/.exec(trimmed);
-  if (mdy) {
-    const m = Number(mdy[1]);
-    const d = Number(mdy[2]);
-    const rawY = Number(mdy[3]);
-    const y = rawY < 100 ? 2000 + rawY : rawY;
+  // Compact YYYYMMDD
+  const compactYmd = /^(\d{4})(\d{2})(\d{2})$/.exec(trimmed);
+  if (compactYmd) {
+    const y = Number(compactYmd[1]);
+    const m = Number(compactYmd[2]);
+    const d = Number(compactYmd[3]);
     if (y >= 1990 && y <= 2100 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
       return `${y}-${pad(m)}-${pad(d)}`;
     }
   }
 
-  // Natural language dates like "January 5, 2026"
+  // MM/DD/YYYY or DD/MM/YYYY (auto-detect DD/MM when first part > 12)
+  const slash = /^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})(?:\s.*)?$/.exec(trimmed);
+  if (slash) {
+    const p1 = Number(slash[1]);
+    const p2 = Number(slash[2]);
+    const rawY = Number(slash[3]);
+    const y = rawY < 100 ? 2000 + rawY : rawY;
+    if (y >= 1990 && y <= 2100) {
+      let m = p1;
+      let d = p2;
+      if (p1 > 12 && p2 >= 1 && p2 <= 12) {
+        d = p1;
+        m = p2;
+      }
+      if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+        return `${y}-${pad(m)}-${pad(d)}`;
+      }
+    }
+  }
+
+  // DD-Mon-YYYY or DD Mon YYYY (e.g. "03-Dec-2026" or "3 Dec 2026")
+  const dMonY = /^(\d{1,2})[-\s]([A-Za-z]+)[-\s,]+\s*(\d{2,4})$/.exec(trimmed);
+  if (dMonY) {
+    const d = Number(dMonY[1]);
+    const m = MONTH_ABBR_MAP[dMonY[2].toLowerCase()];
+    const rawY = Number(dMonY[3]);
+    const y = rawY < 100 ? 2000 + rawY : rawY;
+    if (m && y >= 1990 && y <= 2100 && d >= 1 && d <= 31) {
+      return `${y}-${pad(m)}-${pad(d)}`;
+    }
+  }
+
+  // Natural language dates like "December 3, 2026"
   if (/\b(19|20)\d{2}\b/.test(trimmed)) {
     const parsed = new Date(trimmed);
     if (!Number.isNaN(parsed.getTime())) {
@@ -220,7 +298,9 @@ export function buildUnifiedCalendarEvents(
   // 1. Preventive Maintenance Work Orders
   const pmTasks = maintenanceTasksOverride ?? db.maintenanceTasks ?? [];
   for (const task of pmTasks) {
-    const date = normalizeToIsoDate(task.actualDate || task.scheduledDate);
+    const actualIso = normalizeToIsoDate(task.actualDate);
+    const schedIso = normalizeToIsoDate(task.scheduledDate);
+    const date = actualIso || schedIso;
     if (!date) continue;
 
     if (task.assetId) pmAssetDateKeys.add(`${task.assetId}|${date}`);
@@ -240,12 +320,12 @@ export function buildUnifiedCalendarEvents(
     });
   }
 
-  // 2. Helpdesk Tickets
+  // 2. Helpdesk Tickets (logged/start date + distinct finish date when completed)
   for (const ticket of db.helpdeskTickets ?? []) {
-    const date =
-      normalizeToIsoDate(ticket.date) ||
-      normalizeToIsoDate(ticket.dateStart) ||
-      normalizeToIsoDate(ticket.dateFinish);
+    const startOrLogged =
+      normalizeToIsoDate(ticket.date) || normalizeToIsoDate(ticket.dateStart);
+    const finishIso = normalizeToIsoDate(ticket.dateFinish);
+    const date = startOrLogged || finishIso;
     if (!date) continue;
 
     const statusUpper = (ticket.status || 'LOGGED').trim().toUpperCase();
@@ -267,11 +347,25 @@ export function buildUnifiedCalendarEvents(
       searchHaystack: `#${ticket.ticketNo} ${ticket.description} ${ticket.category} ${ticket.branchLocation} ${ticket.department} ${ticket.attendedBy} ${ticket.notedBy} ${ticket.status}`.toLowerCase(),
       targetModule: 'helpdesk',
     });
+
+    if (finishIso && finishIso !== date) {
+      events.push({
+        id: `hd-${ticket.id}-fin`,
+        date: finishIso,
+        category: 'helpdesk',
+        title: `#${ticket.ticketNo} Closed · ${ticket.description || ticket.category}`,
+        subtitle: `Finished${ticket.attendedBy ? ` by ${ticket.attendedBy}` : ''} · ${ticket.branchLocation || 'Branch'}`,
+        badgeText: 'CLOSED',
+        searchHaystack: `#${ticket.ticketNo} ${ticket.description} ${ticket.category} ${ticket.branchLocation} ${ticket.attendedBy} closed finished`.toLowerCase(),
+        targetModule: 'helpdesk',
+      });
+    }
   }
 
   // 3. Asset Bundles & Asset Last Service Dates
   for (const bundle of db.assetBundles ?? []) {
-    const date = normalizeToIsoDate(bundle.issuedDate);
+    const date =
+      normalizeToIsoDate(bundle.issuedDate) || normalizeToIsoDate(bundle.updatedAt);
     if (!date) continue;
     events.push({
       id: `bnd-${bundle.id}`,
@@ -329,8 +423,10 @@ export function buildUnifiedCalendarEvents(
   for (const v of db.wifiVouchers ?? []) {
     const date =
       normalizeToIsoDate(v.activatedAt) ||
+      normalizeToIsoDate(v.submittedAt) ||
       normalizeToIsoDate(v.date) ||
-      normalizeToIsoDate(v.createdAt);
+      normalizeToIsoDate(v.createdAt) ||
+      normalizeToIsoDate(v.expiredAt);
     if (!date) continue;
     if (v.voucherCode) {
       voucherCodeDateKeys.add(`${v.voucherCode.toLowerCase()}|${date}`);
@@ -388,7 +484,8 @@ export function buildUnifiedCalendarEvents(
 
   // 7. Delta Alerts
   for (const delta of cmmsDeltas) {
-    const date = normalizeToIsoDate(delta.detectedAt);
+    const date =
+      normalizeToIsoDate(delta.detectedAt) || normalizeToIsoDate(delta.acknowledgedAt);
     if (!date) continue;
     events.push({
       id: `dlt-${delta.id}`,

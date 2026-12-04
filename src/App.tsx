@@ -70,6 +70,7 @@ import {
   teamSocket,
 } from './services/teamSocket';
 import { ExecutiveDashboard } from './components/modules/ExecutiveDashboard';
+import { AiAgentOfficeModule } from './components/modules/AiAgentOfficeModule';
 import { AssetRegistryModule } from './components/modules/AssetRegistryModule';
 import { PreventiveMaintenanceModule } from './components/modules/PreventiveMaintenanceModule';
 import { PartsDisposalModule } from './components/modules/PartsDisposalModule';
@@ -123,6 +124,11 @@ interface NavItem {
 
 const NAV_ITEMS: NavItem[] = [
   {
+    id: 'ai-office',
+    label: 'AI Agent Office',
+    icon: <Bot className="w-4 h-4 shrink-0" />,
+  },
+  {
     id: 'dashboard',
     label: 'Dashboard',
     icon: <LayoutDashboard className="w-4 h-4 shrink-0" />,
@@ -172,7 +178,7 @@ export default function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  const [activeModule, setActiveModule] = useState<ActiveModule>('dashboard');
+  const [activeModule, setActiveModule] = useState<ActiveModule>('ai-office');
   const [commsSubTab, setCommsSubTab] = useState<CommsSubTab>('anydesk');
   const [assetViewMode, setAssetViewMode] = useState<
     'inventory' | 'schedule' | 'bundles'
@@ -1342,6 +1348,7 @@ export default function App() {
         onLoginSuccess={(user) => {
           saveAuthSession(user);
           setAuthUser(user);
+          setActiveModule('ai-office');
         }}
       />
     );
@@ -1410,6 +1417,8 @@ export default function App() {
           {NAV_ITEMS.map((item) => {
             const active = activeModule === item.id;
             const showUnread = item.id === 'team' && unreadChatCount > 0;
+            const showDeltaBadge = item.id === 'ai-office' && unacknowledgedDeltaCount > 0;
+            const badgeCount = showUnread ? unreadChatCount : showDeltaBadge ? unacknowledgedDeltaCount : 0;
             return (
               <button
                 key={item.id}
@@ -1426,13 +1435,13 @@ export default function App() {
                   {item.icon}
                   {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
                 </span>
-                {showUnread && (
+                {(showUnread || showDeltaBadge) && (
                   <span
                     className={`font-mono tabular-nums text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-orange-600 text-white ${
                       sidebarCollapsed ? 'absolute top-1.5 right-1.5 px-1 py-0' : ''
                     }`}
                   >
-                    {unreadChatCount > 9 ? '9+' : unreadChatCount}
+                    {badgeCount > 9 ? '9+' : badgeCount}
                   </span>
                 )}
               </button>
@@ -1676,6 +1685,31 @@ export default function App() {
                   }}
                   onOpenAgentChat={(agentId) => openAgentChat(agentId)}
                   operatorName={authUser.displayName}
+                  onDataMutated={refreshWorkspaceAfterAgentMutation}
+                />
+              )}
+
+              {activeModule === 'ai-office' && (
+                <AiAgentOfficeModule
+                  db={db}
+                  deltas={cmmsDeltas}
+                  monitorState={monitorState}
+                  voucherSubmissions={voucherSubmissions}
+                  itNotes={itNotes}
+                  deltaSyncing={deltaSyncing}
+                  operatorName={authUser.displayName}
+                  onTriggerDeltaSync={handleTriggerDeltaSync}
+                  onOpenDeltaAlerts={() => {
+                    setDeltaSyncError(null);
+                    setSelectedDeltaStationId(null);
+                    setDeltaModalOpen(true);
+                  }}
+                  onOpenDeltaAlertsForStation={(stationId) => {
+                    setDeltaSyncError(null);
+                    setSelectedDeltaStationId(stationId);
+                    setDeltaModalOpen(true);
+                  }}
+                  onNavigate={handleNavigate}
                   onDataMutated={refreshWorkspaceAfterAgentMutation}
                 />
               )}

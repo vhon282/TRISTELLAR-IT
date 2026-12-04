@@ -6,16 +6,109 @@ export type CameraPresetId =
   | 'standup'
   | 'server'
   | 'lounge'
-  | 'synccore';
+  | 'synccore'
+  | 'wallboard'
+  | 'wallcalendar'
+  | 'wallnetwork';
 
 export type AgentActivityStatus =
   | 'Idle'
   | 'Working'
   | 'Typing'
   | 'Checking Core'
-  | 'Stand-Up';
+  | 'Stand-Up'
+  | 'Coffee Break'
+  | 'Water Break'
+  | 'Planning'
+  | 'Handover';
 
-export type DraggableItemKind = 'desk' | 'plant' | 'conference' | 'synccore' | 'lounge';
+export type AgentEmoteKind = 'none' | 'idea' | 'warning' | 'zzz' | 'coffee' | 'handover';
+
+export type LightingTimeMode = 'auto' | 'morning' | 'afternoon' | 'night';
+
+export interface AtmospherePreset {
+  periodLabel: 'Morning' | 'Afternoon' | 'Night';
+  bgHex: number;
+  hemiSkyHex: number;
+  hemiGroundHex: number;
+  hemiIntensity: number;
+  keyHex: number;
+  keyIntensity: number;
+  keyPos: [number, number, number];
+  rimHex: number;
+  rimIntensity: number;
+  lampIntensity: number;
+  monitorGlow: number;
+}
+
+export function resolveAtmospherePreset(
+  mode: LightingTimeMode,
+  hour = new Date().getHours()
+): AtmospherePreset {
+  const effective: 'morning' | 'afternoon' | 'night' =
+    mode !== 'auto'
+      ? mode
+      : hour >= 6 && hour < 12
+      ? 'morning'
+      : hour >= 12 && hour < 18
+      ? 'afternoon'
+      : 'night';
+
+  if (effective === 'morning') {
+    return {
+      periodLabel: 'Morning',
+      bgHex: 0x162235,
+      hemiSkyHex: 0xe0f2fe,
+      hemiGroundHex: 0x5c422c,
+      hemiIntensity: 0.95,
+      keyHex: 0xfff6e5,
+      keyIntensity: 2.15,
+      keyPos: [12, 17, 10],
+      rimHex: 0x7dd3fc,
+      rimIntensity: 0.6,
+      lampIntensity: 0.15,
+      monitorGlow: 0.32,
+    };
+  }
+  if (effective === 'afternoon') {
+    return {
+      periodLabel: 'Afternoon',
+      bgHex: 0x101828,
+      hemiSkyHex: 0xfde68a,
+      hemiGroundHex: 0x452d1d,
+      hemiIntensity: 0.78,
+      keyHex: 0xffedd5,
+      keyIntensity: 1.9,
+      keyPos: [-10, 14, 12],
+      rimHex: 0x38bdf8,
+      rimIntensity: 0.55,
+      lampIntensity: 0.55,
+      monitorGlow: 0.42,
+    };
+  }
+  return {
+    periodLabel: 'Night',
+    bgHex: 0x070c16,
+    hemiSkyHex: 0x64748b,
+    hemiGroundHex: 0x1e293b,
+    hemiIntensity: 0.42,
+    keyHex: 0x93c5fd,
+    keyIntensity: 0.75,
+    keyPos: [9, 14, 9],
+    rimHex: 0x0ea5e9,
+    rimIntensity: 0.65,
+    lampIntensity: 1.85,
+    monitorGlow: 0.85,
+  };
+}
+
+export type DraggableItemKind =
+  | 'desk'
+  | 'plant'
+  | 'conference'
+  | 'synccore'
+  | 'lounge'
+  | 'utility';
 
 export interface DraggableItemDef {
   id: string;
@@ -47,17 +140,19 @@ export interface AgentOfficeConfig {
   hasGlasses?: boolean;
   hasCap?: boolean;
   hasHeadset?: boolean;
+  handoverPeerId: string;
   standupOffset: [number, number];
   syncOffset: [number, number];
+  whiteboardOffset: [number, number];
 }
 
 export const OFFICE_LAYOUT_STORAGE_KEY = 'tristellar_claw3d_office_layout_v1';
 
 export const OFFICE_BOUNDS = {
-  minX: -8.6,
-  maxX: 8.6,
-  minZ: -5.6,
-  maxZ: 5.6,
+  minX: -8.8,
+  maxX: 8.8,
+  minZ: -5.8,
+  maxZ: 5.8,
 } as const;
 
 export const SERVER_DOORWAY_OUTSIDE: [number, number] = [2.85, -2.2];
@@ -76,8 +171,10 @@ export const AGENT_CONFIGS: AgentOfficeConfig[] = [
     accentHex: '#38bdf8',
     propType: 'dual_monitor',
     hasGlasses: true,
+    handoverPeerId: 'preventive-maint',
     standupOffset: [-1.55, -0.9],
     syncOffset: [-1.25, -0.95],
+    whiteboardOffset: [-4.2, -5.55],
   },
   {
     stationId: 'preventive-maint',
@@ -91,8 +188,10 @@ export const AGENT_CONFIGS: AgentOfficeConfig[] = [
     accentHex: '#fb923c',
     propType: 'qa_bench',
     hasCap: true,
+    handoverPeerId: 'assets-fleet',
     standupOffset: [0.0, -1.1],
     syncOffset: [0.0, -1.35],
+    whiteboardOffset: [-3.1, -5.65],
   },
   {
     stationId: 'helpdesk-triage',
@@ -106,8 +205,10 @@ export const AGENT_CONFIGS: AgentOfficeConfig[] = [
     accentHex: '#34d399',
     propType: 'headset',
     hasHeadset: true,
+    handoverPeerId: 'parts-disposal',
     standupOffset: [1.55, -0.9],
     syncOffset: [1.25, -0.95],
+    whiteboardOffset: [-1.9, -5.55],
   },
   {
     stationId: 'parts-disposal',
@@ -120,8 +221,10 @@ export const AGENT_CONFIGS: AgentOfficeConfig[] = [
     skinHex: '#d2996c',
     accentHex: '#fbbf24',
     propType: 'parts_tray',
+    handoverPeerId: 'helpdesk-triage',
     standupOffset: [-1.55, 0.9],
     syncOffset: [-1.25, 1.05],
+    whiteboardOffset: [-3.7, -4.95],
   },
   {
     stationId: 'wifi-portal',
@@ -135,8 +238,10 @@ export const AGENT_CONFIGS: AgentOfficeConfig[] = [
     accentHex: '#22d3ee',
     propType: 'wifi_ap',
     hasGlasses: true,
+    handoverPeerId: 'comms-handover',
     standupOffset: [0.0, 1.1],
     syncOffset: [0.0, 1.4],
+    whiteboardOffset: [-2.6, -4.95],
   },
   {
     stationId: 'comms-handover',
@@ -149,8 +254,10 @@ export const AGENT_CONFIGS: AgentOfficeConfig[] = [
     skinHex: '#e8be94',
     accentHex: '#a78bfa',
     propType: 'comms_desk',
+    handoverPeerId: 'wifi-portal',
     standupOffset: [1.55, 0.9],
     syncOffset: [1.25, 1.05],
+    whiteboardOffset: [-1.4, -4.95],
   },
 ];
 
@@ -240,6 +347,22 @@ export const DRAGGABLE_ITEMS: DraggableItemDef[] = [
     defaultX: 8.3,
     defaultZ: 2.2,
     radius: 0.9,
+  },
+  {
+    id: 'prop-water-cooler',
+    label: 'Water Cooler',
+    kind: 'utility',
+    defaultX: 2.8,
+    defaultZ: -4.65,
+    radius: 0.55,
+  },
+  {
+    id: 'prop-parts-crates',
+    label: 'Hardware & Parts Stack',
+    kind: 'utility',
+    defaultX: -8.65,
+    defaultZ: 0.5,
+    radius: 0.85,
   },
   {
     id: 'plant-nw',
@@ -364,6 +487,24 @@ export const CAMERA_PRESETS: Record<Exclude<CameraPresetId, 'follow'>, CameraPre
     label: 'Sync Core',
     position: [10.4, 4.8, 1.6],
     target: [6.9, 1.2, -2.7],
+  },
+  wallboard: {
+    id: 'wallboard',
+    label: 'Wall Dashboards',
+    position: [2.4, 3.8, 3.8],
+    target: [-6.2, 2.0, -2.8],
+  },
+  wallcalendar: {
+    id: 'wallcalendar',
+    label: 'Wall Calendar',
+    position: [-1.4, 2.8, 3.35],
+    target: [-9.9, 2.08, 3.35],
+  },
+  wallnetwork: {
+    id: 'wallnetwork',
+    label: 'Network Wall',
+    position: [1.72, 2.15, -1.75],
+    target: [1.72, 1.62, -6.92],
   },
 };
 
@@ -518,6 +659,102 @@ export function createWhiteboardTexture(): THREE.CanvasTexture {
       ctx.fillStyle = bar.color;
       ctx.fillRect(110, y, bar.w, 18);
     });
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+export function createSprintBoardTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 512;
+  canvas.height = 256;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillRect(0, 0, 512, 256);
+    ctx.fillStyle = '#0f172a';
+    ctx.font = 'bold 19px monospace';
+    ctx.fillText('SHIFT HANDOVER · TRIAGE BOARD', 22, 36);
+
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fillRect(22, 48, 468, 2);
+
+    const cols = [
+      { title: 'QUEUE', x: 24, color: '#f97316', cards: ['#fed7aa', '#ffedd5'] },
+      { title: 'ACTIVE', x: 184, color: '#0284c7', cards: ['#bae6fd', '#e0f2fe'] },
+      { title: 'DONE', x: 344, color: '#10b981', cards: ['#a7f3d0', '#d1fae5'] },
+    ];
+    cols.forEach((col) => {
+      ctx.fillStyle = col.color;
+      ctx.font = 'bold 14px monospace';
+      ctx.fillText(col.title, col.x, 74);
+      ctx.fillStyle = '#e2e8f0';
+      ctx.fillRect(col.x, 82, 140, 2);
+      col.cards.forEach((cardBg, cIdx) => {
+        const cy = 94 + cIdx * 64;
+        ctx.fillStyle = cardBg;
+        ctx.fillRect(col.x, cy, 138, 50);
+        ctx.fillStyle = '#334155';
+        ctx.fillRect(col.x + 10, cy + 12, 86, 6);
+        ctx.fillStyle = '#64748b';
+        ctx.fillRect(col.x + 10, cy + 26, 112, 5);
+      });
+    });
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+export function createClockFaceTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 256;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.fillStyle = '#f8fafc';
+    ctx.beginPath();
+    ctx.arc(128, 128, 122, 0, Math.PI * 2);
+    ctx.fill();
+
+    for (let i = 0; i < 12; i += 1) {
+      const ang = (i / 12) * Math.PI * 2 - Math.PI / 2;
+      const rOuter = 110;
+      const rInner = i % 3 === 0 ? 88 : 98;
+      ctx.strokeStyle = i % 3 === 0 ? '#0f172a' : '#64748b';
+      ctx.lineWidth = i % 3 === 0 ? 6 : 3;
+      ctx.beginPath();
+      ctx.moveTo(128 + Math.cos(ang) * rInner, 128 + Math.sin(ang) * rInner);
+      ctx.lineTo(128 + Math.cos(ang) * rOuter, 128 + Math.sin(ang) * rOuter);
+      ctx.stroke();
+    }
+
+    const now = new Date();
+    const hr = (now.getHours() % 12) + now.getMinutes() / 60;
+    const min = now.getMinutes();
+    const hrAng = (hr / 12) * Math.PI * 2 - Math.PI / 2;
+    const minAng = (min / 60) * Math.PI * 2 - Math.PI / 2;
+
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineCap = 'round';
+    ctx.lineWidth = 8;
+    ctx.beginPath();
+    ctx.moveTo(128, 128);
+    ctx.lineTo(128 + Math.cos(hrAng) * 58, 128 + Math.sin(hrAng) * 58);
+    ctx.stroke();
+
+    ctx.lineWidth = 5;
+    ctx.strokeStyle = '#ea580c';
+    ctx.beginPath();
+    ctx.moveTo(128, 128);
+    ctx.lineTo(128 + Math.cos(minAng) * 86, 128 + Math.sin(minAng) * 86);
+    ctx.stroke();
+
+    ctx.fillStyle = '#0f172a';
+    ctx.beginPath();
+    ctx.arc(128, 128, 8, 0, Math.PI * 2);
+    ctx.fill();
   }
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;

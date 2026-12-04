@@ -25,6 +25,16 @@ export interface SyncCoreRig {
   coreLight: THREE.PointLight;
 }
 
+export interface WorkstationRig {
+  stationId: string;
+  accentHex: string;
+  group: THREE.Group;
+  screenMat: THREE.MeshStandardMaterial;
+  lampBulbMat: THREE.MeshStandardMaterial;
+  lampGlowMat: THREE.MeshBasicMaterial;
+  wifiBeaconMat?: THREE.MeshBasicMaterial;
+}
+
 export interface ServerRackRig {
   ledMeshes: THREE.Mesh[];
 }
@@ -54,7 +64,7 @@ function createDraggableSelectionRing(radius: number): THREE.Mesh {
   return mesh;
 }
 
-export function createWorkstationGroup(cfg: AgentOfficeConfig): THREE.Group {
+export function createWorkstationGroup(cfg: AgentOfficeConfig): WorkstationRig {
   const group = new THREE.Group();
   group.userData = {
     draggableId: cfg.deskId,
@@ -142,6 +152,46 @@ export function createWorkstationGroup(cfg: AgentOfficeConfig): THREE.Group {
   mug.position.set(-0.74, 0.835, 0.18);
   group.add(mug);
 
+  // Desk Lamp (warm glow increases at night)
+  const lampBase = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.1, 0.03, 12), darkMetalMat);
+  lampBase.position.set(-0.82, 0.8, -0.28);
+  const lampPost = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.016, 0.34, 8), darkMetalMat);
+  lampPost.position.set(-0.82, 0.97, -0.28);
+  lampPost.rotation.z = -0.18;
+  const lampShade = new THREE.Mesh(
+    new THREE.ConeGeometry(0.11, 0.12, 14),
+    new THREE.MeshStandardMaterial({ color: '#334155', roughness: 0.4, metalness: 0.5 })
+  );
+  lampShade.position.set(-0.74, 1.12, -0.26);
+  lampShade.rotation.z = -0.3;
+  const lampBulbMat = new THREE.MeshStandardMaterial({
+    color: '#fef3c7',
+    emissive: new THREE.Color('#f59e0b'),
+    emissiveIntensity: 0.4,
+    roughness: 0.2,
+  });
+  const lampBulb = new THREE.Mesh(new THREE.SphereGeometry(0.045, 10, 10), lampBulbMat);
+  lampBulb.position.set(-0.73, 1.08, -0.26);
+  const lampGlowMat = new THREE.MeshBasicMaterial({
+    color: 0xfbbf24,
+    transparent: true,
+    opacity: 0.08,
+  });
+  const lampGlowDisc = new THREE.Mesh(new THREE.CircleGeometry(0.32, 20), lampGlowMat);
+  lampGlowDisc.rotation.x = -Math.PI / 2;
+  lampGlowDisc.position.set(-0.68, 0.789, -0.14);
+  group.add(lampBase, lampPost, lampShade, lampBulb, lampGlowDisc);
+
+  // Under-desk wastebasket bin
+  const trashBin = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.14, 0.11, 0.3, 12),
+    new THREE.MeshStandardMaterial({ color: '#334155', roughness: 0.65 })
+  );
+  trashBin.position.set(-0.86, 0.15, 0.25);
+  group.add(trashBin);
+
+  let wifiBeaconMat: THREE.MeshBasicMaterial | undefined;
+
   // Station-specific desk props
   if (cfg.propType === 'dual_monitor') {
     const sideFrame = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.42, 0.05), darkMetalMat);
@@ -151,57 +201,124 @@ export function createWorkstationGroup(cfg: AgentOfficeConfig): THREE.Group {
     const sideScreen = new THREE.Mesh(new THREE.PlaneGeometry(0.5, 0.36), screenMat);
     sideScreen.position.set(0.61, 1.08, -0.15);
     sideScreen.rotation.y = -0.34;
-    group.add(sideScreen);
+    // Barcode scanner & miniature blade stack
+    const scanner = new THREE.Mesh(
+      new THREE.BoxGeometry(0.12, 0.14, 0.08),
+      new THREE.MeshStandardMaterial({ color: '#0ea5e9', roughness: 0.4 })
+    );
+    scanner.position.set(0.74, 0.85, 0.26);
+    scanner.rotation.y = -0.4;
+    group.add(sideScreen, scanner);
   } else if (cfg.propType === 'qa_bench') {
     const clipboard = new THREE.Mesh(
       new THREE.BoxGeometry(0.32, 0.03, 0.4),
       new THREE.MeshStandardMaterial({ color: '#f59e0b', roughness: 0.5 })
     );
-    clipboard.position.set(0.6, 0.8, 0.14);
+    clipboard.position.set(0.58, 0.8, 0.15);
     clipboard.rotation.y = 0.15;
-    group.add(clipboard);
+    const binder = new THREE.Mesh(
+      new THREE.BoxGeometry(0.28, 0.1, 0.24),
+      new THREE.MeshStandardMaterial({ color: '#ea580c', roughness: 0.6 })
+    );
+    binder.position.set(0.66, 0.84, -0.22);
+    group.add(clipboard, binder);
   } else if (cfg.propType === 'headset') {
     const stand = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.08, 0.3, 12), darkMetalMat);
     stand.position.set(0.65, 0.93, -0.1);
-    group.add(stand);
+    const headsetMat = new THREE.MeshStandardMaterial({ color: '#10b981', roughness: 0.35 });
     const arc = new THREE.Mesh(
       new THREE.TorusGeometry(0.09, 0.02, 8, 16, Math.PI),
-      new THREE.MeshStandardMaterial({ color: '#10b981', roughness: 0.35 })
+      headsetMat
     );
     arc.position.set(0.65, 1.07, -0.1);
-    group.add(arc);
+    const earCupL = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.045, 0.035, 12), headsetMat);
+    earCupL.rotation.z = Math.PI / 2;
+    earCupL.position.set(0.56, 1.03, -0.1);
+    const earCupR = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.045, 0.035, 12), headsetMat);
+    earCupR.rotation.z = Math.PI / 2;
+    earCupR.position.set(0.74, 1.03, -0.1);
+    // Desk VoIP Phone + sticky note pad
+    const phoneBase = new THREE.Mesh(
+      new THREE.BoxGeometry(0.22, 0.06, 0.18),
+      new THREE.MeshStandardMaterial({ color: '#0f172a', roughness: 0.45 })
+    );
+    phoneBase.position.set(0.56, 0.81, 0.22);
+    const stickyNote = new THREE.Mesh(
+      new THREE.BoxGeometry(0.14, 0.02, 0.14),
+      new THREE.MeshStandardMaterial({ color: '#fde047', roughness: 0.8 })
+    );
+    stickyNote.position.set(-0.56, 0.795, 0.26);
+    group.add(stand, arc, earCupL, earCupR, phoneBase, stickyNote);
   } else if (cfg.propType === 'parts_tray') {
     const bin = new THREE.Mesh(
-      new THREE.BoxGeometry(0.42, 0.16, 0.34),
+      new THREE.BoxGeometry(0.4, 0.15, 0.3),
       new THREE.MeshStandardMaterial({ color: '#d97706', roughness: 0.55 })
     );
-    bin.position.set(0.64, 0.86, 0.02);
-    group.add(bin);
+    bin.position.set(0.64, 0.86, -0.06);
+    // Metallic Wrench with open C-jaw & screwdriver on tabletop
+    const wrenchMat = new THREE.MeshStandardMaterial({ color: '#cbd5e1', metalness: 0.85, roughness: 0.25 });
+    const wrenchShaft = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.025, 0.048), wrenchMat);
+    wrenchShaft.position.set(0.58, 0.8, 0.24);
+    wrenchShaft.rotation.y = 0.45;
+    const wrenchHead = new THREE.Mesh(
+      new THREE.TorusGeometry(0.048, 0.016, 6, 12, Math.PI * 1.45),
+      wrenchMat
+    );
+    wrenchHead.rotation.x = Math.PI / 2;
+    wrenchHead.position.set(0.46, 0.8, 0.3);
+    const driverHandle = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.022, 0.022, 0.14, 10),
+      new THREE.MeshStandardMaterial({ color: '#ef4444', roughness: 0.5 })
+    );
+    driverHandle.rotation.z = Math.PI / 2;
+    driverHandle.rotation.y = -0.3;
+    driverHandle.position.set(0.76, 0.805, 0.24);
+    // Spare PCB RAM board
+    const pcb = new THREE.Mesh(
+      new THREE.BoxGeometry(0.18, 0.018, 0.08),
+      new THREE.MeshStandardMaterial({ color: '#16a34a', roughness: 0.45 })
+    );
+    pcb.position.set(0.68, 0.94, -0.06);
+    group.add(bin, wrenchShaft, wrenchHead, driverHandle, pcb);
   } else if (cfg.propType === 'wifi_ap') {
     const router = new THREE.Mesh(
-      new THREE.BoxGeometry(0.34, 0.06, 0.22),
+      new THREE.BoxGeometry(0.36, 0.07, 0.24),
       new THREE.MeshStandardMaterial({ color: '#e2e8f0', roughness: 0.4 })
     );
-    router.position.set(0.62, 0.81, -0.12);
-    group.add(router);
+    router.position.set(0.62, 0.815, -0.1);
     const antMat = new THREE.MeshStandardMaterial({ color: '#0f172a', roughness: 0.4 });
-    const ant1 = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.014, 0.24, 8), antMat);
-    ant1.position.set(0.5, 0.94, -0.18);
+    const ant1 = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.014, 0.26, 8), antMat);
+    ant1.position.set(0.49, 0.96, -0.18);
     ant1.rotation.z = 0.18;
-    const ant2 = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.014, 0.24, 8), antMat);
-    ant2.position.set(0.74, 0.94, -0.18);
+    const ant2 = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.014, 0.26, 8), antMat);
+    ant2.position.set(0.75, 0.96, -0.18);
     ant2.rotation.z = -0.18;
-    group.add(ant1, ant2);
+    const towerMast = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.032, 0.42, 8), antMat);
+    towerMast.position.set(0.62, 1.03, -0.2);
+    wifiBeaconMat = new THREE.MeshBasicMaterial({ color: 0x22d3ee });
+    const beacon = new THREE.Mesh(new THREE.SphereGeometry(0.038, 10, 10), wifiBeaconMat);
+    beacon.position.set(0.62, 1.25, -0.2);
+    group.add(router, ant1, ant2, towerMast, beacon);
   } else if (cfg.propType === 'comms_desk') {
     const radioBase = new THREE.Mesh(
-      new THREE.BoxGeometry(0.24, 0.14, 0.2),
+      new THREE.BoxGeometry(0.28, 0.14, 0.22),
       new THREE.MeshStandardMaterial({ color: '#4c1d95', roughness: 0.45 })
     );
     radioBase.position.set(0.62, 0.85, -0.12);
-    const micArm = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 0.28, 8), darkMetalMat);
-    micArm.position.set(0.62, 1.02, -0.08);
-    micArm.rotation.x = 0.3;
-    group.add(radioBase, micArm);
+    const txLed = new THREE.Mesh(
+      new THREE.BoxGeometry(0.08, 0.025, 0.02),
+      new THREE.MeshBasicMaterial({ color: 0xa78bfa })
+    );
+    txLed.position.set(0.62, 0.88, -0.005);
+    const micArm = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 0.3, 8), darkMetalMat);
+    micArm.position.set(0.62, 1.02, -0.06);
+    micArm.rotation.x = 0.32;
+    const handset = new THREE.Mesh(
+      new THREE.BoxGeometry(0.08, 0.18, 0.06),
+      new THREE.MeshStandardMaterial({ color: '#1e1b4b', roughness: 0.4 })
+    );
+    handset.position.set(0.64, 0.87, 0.2);
+    group.add(radioBase, txLed, micArm, handset);
   }
 
   // Ergonomic task chair tucked behind desk (+Z seat offset)
@@ -234,7 +351,15 @@ export function createWorkstationGroup(cfg: AgentOfficeConfig): THREE.Group {
 
   group.add(createDraggableSelectionRing(1.22));
   enableShadows(group, true, true);
-  return group;
+  return {
+    stationId: cfg.stationId,
+    accentHex: cfg.accentHex,
+    group,
+    screenMat,
+    lampBulbMat,
+    lampGlowMat,
+    wifiBeaconMat,
+  };
 }
 
 export function createAgentMesh(cfg: AgentOfficeConfig): AgentRig {
@@ -401,7 +526,7 @@ export function createServerRackGroup(x: number, z: number): {
 
 export function createSyncCoreGroup(): SyncCoreRig {
   const root = new THREE.Group();
-  root.userData = { draggableId: 'prop-synccore' };
+  root.userData = { draggableId: 'prop-synccore', interactiveProp: 'synccore' };
 
   const base = new THREE.Mesh(
     new THREE.CylinderGeometry(0.72, 0.88, 0.32, 24),
@@ -461,7 +586,7 @@ export function createSyncCoreGroup(): SyncCoreRig {
 
 export function createConferenceTableGroup(): THREE.Group {
   const group = new THREE.Group();
-  group.userData = { draggableId: 'prop-conference' };
+  group.userData = { draggableId: 'prop-conference', interactiveProp: 'standup' };
 
   const tableTop = new THREE.Mesh(
     new THREE.BoxGeometry(2.55, 0.1, 1.45),
@@ -537,7 +662,7 @@ export function createLoungeCoffeeTableGroup(): THREE.Group {
 
 export function createEspressoCounterGroup(): THREE.Group {
   const group = new THREE.Group();
-  group.userData = { draggableId: 'prop-coffee-bar' };
+  group.userData = { draggableId: 'prop-coffee-bar', interactiveProp: 'coffee' };
 
   const cabinet = new THREE.Mesh(
     new THREE.BoxGeometry(1.15, 0.84, 0.64),
@@ -559,7 +684,113 @@ export function createEspressoCounterGroup(): THREE.Group {
     new THREE.MeshBasicMaterial({ color: 0xf97316 })
   );
   accentStripe.position.set(-0.2, 1.24, 0.14);
-  group.add(cabinet, counterTop, machine, accentStripe);
+
+  // Stacked white mugs + glass carafe + espresso portafilter
+  const cupMat = new THREE.MeshStandardMaterial({ color: '#f8fafc', roughness: 0.25 });
+  const cup1 = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.045, 0.09, 12), cupMat);
+  cup1.position.set(0.28, 0.945, 0.08);
+  const cup2 = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.045, 0.09, 12), cupMat);
+  cup2.position.set(0.42, 0.945, -0.05);
+  const carafe = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.08, 0.09, 0.16, 12),
+    new THREE.MeshPhysicalMaterial({ color: '#78350f', transparent: true, opacity: 0.75, roughness: 0.15 })
+  );
+  carafe.position.set(0.28, 0.98, -0.14);
+  const portafilter = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.018, 0.018, 0.18, 8),
+    new THREE.MeshStandardMaterial({ color: '#cbd5e1', metalness: 0.85, roughness: 0.25 })
+  );
+  portafilter.rotation.x = Math.PI / 2;
+  portafilter.position.set(-0.2, 1.04, 0.18);
+
+  group.add(cabinet, counterTop, machine, accentStripe, cup1, cup2, carafe, portafilter);
+  group.add(createDraggableSelectionRing(0.95));
+  enableShadows(group, true, true);
+  return group;
+}
+
+export function createWaterCoolerGroup(): THREE.Group {
+  const group = new THREE.Group();
+  group.userData = { draggableId: 'prop-water-cooler', interactiveProp: 'water' };
+
+  const body = new THREE.Mesh(
+    new THREE.BoxGeometry(0.46, 0.95, 0.46),
+    new THREE.MeshStandardMaterial({ color: '#e2e8f0', roughness: 0.4 })
+  );
+  body.position.y = 0.475;
+  const tapPanel = new THREE.Mesh(
+    new THREE.BoxGeometry(0.32, 0.22, 0.06),
+    new THREE.MeshStandardMaterial({ color: '#1e293b', roughness: 0.45 })
+  );
+  tapPanel.position.set(0, 0.76, 0.22);
+
+  const coldTap = new THREE.Mesh(
+    new THREE.BoxGeometry(0.05, 0.05, 0.04),
+    new THREE.MeshBasicMaterial({ color: 0x38bdf8 })
+  );
+  coldTap.position.set(-0.07, 0.77, 0.26);
+  const hotTap = new THREE.Mesh(
+    new THREE.BoxGeometry(0.05, 0.05, 0.04),
+    new THREE.MeshBasicMaterial({ color: 0xef4444 })
+  );
+  hotTap.position.set(0.07, 0.77, 0.26);
+  const cupSleeve = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.045, 0.045, 0.34, 10),
+    new THREE.MeshStandardMaterial({ color: '#94a3b8', roughness: 0.35 })
+  );
+  cupSleeve.position.set(0.26, 0.74, 0);
+
+  const jug = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.18, 0.18, 0.48, 16),
+    new THREE.MeshPhysicalMaterial({
+      color: '#38bdf8',
+      transparent: true,
+      opacity: 0.58,
+      roughness: 0.12,
+    })
+  );
+  jug.position.y = 1.19;
+  const cap = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.07, 0.07, 0.06, 12),
+    new THREE.MeshStandardMaterial({ color: '#0284c7', roughness: 0.4 })
+  );
+  cap.position.y = 1.44;
+
+  group.add(body, tapPanel, coldTap, hotTap, cupSleeve, jug, cap);
+  group.add(createDraggableSelectionRing(0.62));
+  enableShadows(group, true, true);
+  return group;
+}
+
+export function createHardwareCratesGroup(): THREE.Group {
+  const group = new THREE.Group();
+  group.userData = { draggableId: 'prop-parts-crates', stationId: 'parts-disposal' };
+
+  const crateMat = new THREE.MeshStandardMaterial({ color: '#b48a5a', roughness: 0.75 });
+  const esdMat = new THREE.MeshStandardMaterial({ color: '#1e293b', roughness: 0.5, metalness: 0.4 });
+  const labelMat = new THREE.MeshBasicMaterial({ color: 0xf59e0b });
+  const tapeMat = new THREE.MeshStandardMaterial({ color: '#d97706', roughness: 0.65 });
+
+  // Bottom cardboard & ESD crate stack
+  const boxA = new THREE.Mesh(new THREE.BoxGeometry(0.64, 0.44, 0.54), crateMat);
+  boxA.position.set(-0.22, 0.22, 0.08);
+  const boxB = new THREE.Mesh(new THREE.BoxGeometry(0.54, 0.36, 0.46), esdMat);
+  boxB.position.set(-0.2, 0.62, 0.06);
+  boxB.rotation.y = 0.12;
+  const tapeStrip = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.02, 0.08), tapeMat);
+  tapeStrip.position.set(-0.2, 0.805, 0.06);
+  tapeStrip.rotation.y = 0.12;
+  const chassisC = new THREE.Mesh(new THREE.BoxGeometry(0.48, 0.56, 0.46), esdMat);
+  chassisC.position.set(0.36, 0.28, -0.08);
+  const chassisLed = new THREE.Mesh(
+    new THREE.BoxGeometry(0.14, 0.03, 0.02),
+    new THREE.MeshBasicMaterial({ color: 0x10b981 })
+  );
+  chassisLed.position.set(0.36, 0.44, 0.155);
+  const tagSticker = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.08, 0.02), labelMat);
+  tagSticker.position.set(-0.22, 0.24, 0.36);
+
+  group.add(boxA, boxB, tapeStrip, chassisC, chassisLed, tagSticker);
   group.add(createDraggableSelectionRing(0.95));
   enableShadows(group, true, true);
   return group;
@@ -569,13 +800,14 @@ export function createPlantGroup(id: string): THREE.Group {
   const group = new THREE.Group();
   group.userData = { draggableId: id };
 
+  const isTallPalm = id.endsWith('-mid') || id.endsWith('-se');
   const pot = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.32, 0.24, 0.46, 14),
-    new THREE.MeshStandardMaterial({ color: '#b45309', roughness: 0.75 })
+    new THREE.CylinderGeometry(isTallPalm ? 0.28 : 0.32, 0.23, 0.46, 14),
+    new THREE.MeshStandardMaterial({ color: isTallPalm ? '#334155' : '#b45309', roughness: 0.7 })
   );
   pot.position.y = 0.23;
   const soil = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.29, 0.29, 0.06, 14),
+    new THREE.CylinderGeometry(isTallPalm ? 0.25 : 0.29, 0.25, 0.06, 14),
     new THREE.MeshStandardMaterial({ color: '#3f2e21', roughness: 0.9 })
   );
   soil.position.y = 0.44;
@@ -584,19 +816,30 @@ export function createPlantGroup(id: string): THREE.Group {
   const leafMatA = new THREE.MeshStandardMaterial({ color: '#15803d', roughness: 0.68 });
   const leafMatB = new THREE.MeshStandardMaterial({ color: '#16a34a', roughness: 0.65 });
   const stem = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.04, 0.05, 0.55, 8),
+    new THREE.CylinderGeometry(0.04, 0.05, isTallPalm ? 0.85 : 0.55, 8),
     new THREE.MeshStandardMaterial({ color: '#166534', roughness: 0.75 })
   );
-  stem.position.y = 0.68;
+  stem.position.y = isTallPalm ? 0.82 : 0.68;
   group.add(stem);
 
-  const crown = new THREE.Mesh(new THREE.DodecahedronGeometry(0.34, 0), leafMatA);
-  crown.position.set(0, 1.04, 0);
-  const leafL = new THREE.Mesh(new THREE.DodecahedronGeometry(0.24, 0), leafMatB);
-  leafL.position.set(-0.22, 0.88, 0.12);
-  const leafR = new THREE.Mesh(new THREE.DodecahedronGeometry(0.22, 0), leafMatB);
-  leafR.position.set(0.22, 0.9, -0.1);
-  group.add(crown, leafL, leafR);
+  if (isTallPalm) {
+    for (let f = 0; f < 5; f += 1) {
+      const ang = (f / 5) * Math.PI * 2;
+      const frond = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.04, 0.58), leafMatB);
+      frond.position.set(Math.sin(ang) * 0.26, 1.24, Math.cos(ang) * 0.26);
+      frond.rotation.y = ang;
+      frond.rotation.x = 0.28;
+      group.add(frond);
+    }
+  } else {
+    const crown = new THREE.Mesh(new THREE.DodecahedronGeometry(0.34, 0), leafMatA);
+    crown.position.set(0, 1.04, 0);
+    const leafL = new THREE.Mesh(new THREE.DodecahedronGeometry(0.24, 0), leafMatB);
+    leafL.position.set(-0.22, 0.88, 0.12);
+    const leafR = new THREE.Mesh(new THREE.DodecahedronGeometry(0.22, 0), leafMatB);
+    leafR.position.set(0.22, 0.9, -0.1);
+    group.add(crown, leafL, leafR);
+  }
 
   group.add(createDraggableSelectionRing(0.62));
   enableShadows(group, true, true);

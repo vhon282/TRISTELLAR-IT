@@ -1,5 +1,6 @@
 import type {
   ActiveModule,
+  AgentChatAttachment,
   AgentChatId,
   AgentChatMessage,
   AgentChatResponse,
@@ -136,8 +137,8 @@ export const AGENT_MODEL_OPTIONS: Array<{
   label: string;
   hint: string;
 }> = [
-  { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', hint: 'Balanced' },
   { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash Lite', hint: 'Fast' },
+  { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', hint: 'Reasoning' },
   { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', hint: 'Standard' },
 ];
 
@@ -174,7 +175,9 @@ async function invokeAgentChatEdgeFunction(params: {
   compactHistory: { role: 'user' | 'model'; text: string }[];
   allowWriteActions: boolean;
   model?: AgentModelId;
+  attachments?: Array<{ name: string; mimeType: string; dataBase64: string }>;
 }): Promise<AgentChatResponse> {
+  const edgeStartedAt = performance.now();
   const supabase = getSupabaseClient();
   const { data, error } = await supabase.functions.invoke('agent-chat', {
     body: {
@@ -184,6 +187,9 @@ async function invokeAgentChatEdgeFunction(params: {
       history: params.compactHistory,
       allowWriteActions: params.allowWriteActions,
       model: params.model,
+      ...(params.attachments && params.attachments.length > 0
+        ? { attachments: params.attachments }
+        : {}),
     },
   });
 
@@ -204,6 +210,7 @@ async function invokeAgentChatEdgeFunction(params: {
     throw new Error('Agent chat Edge Function returned an empty reply.');
   }
 
+  const clientTotalMs = Math.max(1, Math.round(performance.now() - edgeStartedAt));
   return {
     ok: payload.ok ?? true,
     agentId: payload.agentId || params.agentId,
@@ -213,6 +220,12 @@ async function invokeAgentChatEdgeFunction(params: {
     actions: Array.isArray(payload.actions) ? payload.actions : [],
     authorized: payload.authorized ?? params.allowWriteActions,
     selfRepair: payload.selfRepair,
+    timing: {
+      ...(payload.timing || {}),
+      totalMs: clientTotalMs,
+      serverTotalMs: payload.timing?.totalMs,
+      transport: 'edge',
+    },
   };
 }
 
@@ -223,7 +236,9 @@ export async function sendAgentChatMessage(params: {
   allowWriteActions?: boolean;
   compactHistoryLimit?: number;
   model?: AgentModelId;
+  attachments?: AgentChatAttachment[];
 }): Promise<AgentChatResponse> {
+  const startedAt = performance.now();
   const supabase = getSupabaseClient();
   const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
   const accessToken = sessionData.session?.access_token;
@@ -233,9 +248,22 @@ export async function sendAgentChatMessage(params: {
 
   const historyLimit = Math.max(0, params.compactHistoryLimit ?? 12);
   const compactHistory = params.history
-    .filter((m) => !m.error && m.text.trim().length > 0)
+    .filter((m) => !m.error && (m.text.trim().length > 0 || (m.attachments?.length ?? 0) > 0))
     .slice(-historyLimit)
-    .map((m) => ({ role: m.role, text: m.text }));
+    .map((m) => ({
+      role: m.role,
+      text:
+        m.text.trim() ||
+        `[Attached ${m.attachments?.length || 1} photo(s)]`,
+    }));
+  const wireAttachments = (params.attachments ?? [])
+    .slice(0, 3)
+    .filter((att) => Boolean(att.dataBase64 && att.mimeType))
+    .map((att) => ({
+      name: att.name,
+      mimeType: att.mimeType,
+      dataBase64: att.dataBase64,
+    }));
   const allowWriteActions = params.allowWriteActions ?? true;
   const hasSavedServerOrigin = Boolean(getSavedApiBaseUrl());
 
@@ -248,6 +276,7 @@ export async function sendAgentChatMessage(params: {
         compactHistory,
         allowWriteActions,
         model: params.model,
+        attachments: wireAttachments,
       });
     } catch (edgeErr) {
       const edgeMsg =
@@ -277,6 +306,7 @@ export async function sendAgentChatMessage(params: {
           history: compactHistory,
           allowWriteActions,
           model: params.model,
+          ...(wireAttachments.length > 0 ? { attachments: wireAttachments } : {}),
         }),
       });
       const ct = attempt.headers.get('content-type') || '';
@@ -300,6 +330,7 @@ export async function sendAgentChatMessage(params: {
         compactHistory,
         allowWriteActions,
         model: params.model,
+        attachments: wireAttachments,
       });
     } catch (edgeErr) {
       if (res && res.status >= 500) {
@@ -319,7 +350,16 @@ export async function sendAgentChatMessage(params: {
   if (!res.ok) {
     throw new Error(payload.error || `Agent chat failed (${res.status}).`);
   }
-  return payload;
+  const clientTotalMs = Math.max(1, Math.round(performance.now() - startedAt));
+  return {
+    ...payload,
+    timing: {
+      ...(payload.timing || {}),
+      totalMs: clientTotalMs,
+      serverTotalMs: payload.timing?.totalMs,
+      transport: payload.timing?.transport || 'express',
+    },
+  };
 }
 
 export async function sendAgentChatMessageWithSelfRepair(params: {
@@ -328,8 +368,10 @@ export async function sendAgentChatMessageWithSelfRepair(params: {
   history: AgentChatMessage[];
   allowWriteActions?: boolean;
   model?: AgentModelId;
+  attachments?: AgentChatAttachment[];
   onRepairProgress?: (statusText: string) => void;
 }): Promise<{ response?: AgentChatResponse; repairResult?: SelfRepairResult }> {
+  const overallStartedAt = performance.now();
   try {
     const response = await sendAgentChatMessage(params);
     return { response };
@@ -346,7 +388,17 @@ export async function sendAgentChatMessageWithSelfRepair(params: {
         }),
     });
     if (repairResult.repaired && repairResult.response) {
-      return { response: repairResult.response, repairResult };
+      const totalWithRepairMs = Math.max(1, Math.round(performance.now() - overallStartedAt));
+      return {
+        response: {
+          ...repairResult.response,
+          timing: {
+            ...(repairResult.response.timing || {}),
+            totalMs: totalWithRepairMs,
+          },
+        },
+        repairResult,
+      };
     }
     return { repairResult };
   }

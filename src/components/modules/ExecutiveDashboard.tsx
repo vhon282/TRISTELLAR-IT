@@ -1,20 +1,18 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo } from 'react';
 import {
-  Server,
-  CheckCircle2,
-  Wrench,
-  AlertOctagon,
-  ShoppingCart,
-  Wifi,
-  Download,
-  ArrowUpRight,
-  FileSpreadsheet,
-  ExternalLink,
-  Plus,
-  Pencil,
-  Trash2,
-  RotateCcw,
+  AlertTriangle,
+  ArrowRight,
   BellRing,
+  Bot,
+  CheckCircle2,
+  ClipboardCheck,
+  Headset,
+  MapPin,
+  PackageSearch,
+  RefreshCw,
+  RotateCcw,
+  Server,
+  Wifi,
 } from 'lucide-react';
 import {
   ActiveModule,
@@ -23,18 +21,10 @@ import {
   GoogleSheetLink,
   GoogleSheetTargetModule,
   MonitorState,
-  Quarter,
 } from '../../types/cmms';
-import { DeltaStationBoard } from '../monitor/DeltaStationBoard';
-import {
-  BRANCHES,
-  CATEGORIES,
-  DEFAULT_GOOGLE_SHEET_LINKS,
-  QUARTERS,
-  TECHNICIANS,
-} from '../../data/seedData';
-import { exportToCsv } from '../../utils/csv';
-import { extractSheetMeta, MODULE_TARGET_LABELS } from '../../utils/googleSheets';
+import { BRANCHES, QUARTERS, TECHNICIANS } from '../../data/seedData';
+import { ModuleGoogleSheetsBar } from '../ui/ModuleGoogleSheetsBar';
+import { StatusBadge } from '../ui/StatusBadge';
 
 interface ExecutiveDashboardProps {
   db: CmmsDatabase;
@@ -56,13 +46,24 @@ interface ExecutiveDashboardProps {
   onDataMutated?: () => Promise<void> | void;
 }
 
+function formatShortDate(iso?: string | null): string {
+  if (!iso) return 'Not yet synced';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return iso;
+  return dt.toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
 export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
   db,
   onNavigate,
   onFilterAssetsByBranch,
   onAddSheetLink,
   onEditSheetLink,
-  onDeleteSheetLink,
   onRestoreDefaultSheets,
   unacknowledgedDeltaCount = 0,
   onOpenDeltaAlerts,
@@ -70,890 +71,702 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
   monitorState = null,
   deltaSyncing = false,
   onTriggerDeltaSync,
-  onOpenDeltaAlertsForStation,
   onOpenAgentChat,
-  operatorName,
-  onDataMutated,
 }) => {
-  const [selectedQuarter, setSelectedQuarter] = useState<'ALL' | Quarter>('ALL');
-  const [selectedYear, setSelectedYear] = useState<'ALL' | number>('ALL');
-  const [confirmDeleteSheetId, setConfirmDeleteSheetId] = useState<string | null>(null);
-  const [sheetStatusMsg, setSheetStatusMsg] = useState<string | null>(null);
+  const assetStats = useMemo(() => {
+    let operational = 0;
+    let attention = 0;
+    let retired = 0;
+    const byBranch = new Map<
+      string,
+      { total: number; operational: number; attention: number }
+    >();
+    for (const branch of BRANCHES) {
+      byBranch.set(branch, { total: 0, operational: 0, attention: 0 });
+    }
 
-  const sheetLinks = db.googleSheetLinks || [];
-  const defaultsDiffer = useMemo(() => {
-    return DEFAULT_GOOGLE_SHEET_LINKS.some((def) => {
-      const match = sheetLinks.find((l) => l.id === def.id);
-      return !match || match.url !== def.url || match.label !== def.label;
-    });
-  }, [sheetLinks]);
+    const byCategory: Record<string, number> = {};
+    const byCondition: Record<string, number> = {};
+    const attentionList = [];
 
-  const yearOptions = useMemo(() => {
-    const years = new Set<number>([2025, 2026, 2027]);
-    db.maintenanceTasks.forEach((t) => {
-      if (t.year) years.add(t.year);
-    });
-    return Array.from(years).sort((a, b) => b - a);
-  }, [db.maintenanceTasks]);
+    for (const asset of db.assets) {
+      const status = asset.operationalStatus || 'OPERATIONAL';
+      if (status === 'OPERATIONAL') operational += 1;
+      else if (status === 'RETIRED') retired += 1;
+      else {
+        attention += 1;
+        attentionList.push(asset);
+      }
 
-  const tasksInSelectedYear = useMemo(() => {
-    if (selectedYear === 'ALL') return db.maintenanceTasks;
-    return db.maintenanceTasks.filter((t) => t.year === selectedYear);
-  }, [db.maintenanceTasks, selectedYear]);
+      const branch = asset.branchLocation || 'Unassigned';
+      const entry = byBranch.get(branch) || { total: 0, operational: 0, attention: 0 };
+      entry.total += 1;
+      if (status === 'OPERATIONAL') entry.operational += 1;
+      else if (status !== 'RETIRED') entry.attention += 1;
+      byBranch.set(branch, entry);
 
-  const kpis = useMemo(() => {
-    const totalAssets = db.assets.length;
-    const operational = db.assets.filter((a) => a.operationalStatus === 'OPERATIONAL').length;
-    const inMaintenance = db.assets.filter(
-      (a) => a.operationalStatus === 'MAINTENANCE' || a.operationalStatus === 'DEGRADED'
-    ).length;
-    const downOrRetired = db.assets.filter(
-      (a) => a.operationalStatus === 'DOWN' || a.operationalStatus === 'RETIRED'
-    ).length;
-    const urgentParts = db.spareParts.filter((p) => p.isUrgent || p.stockLeft === 0).length;
-    const outOfStockParts = db.spareParts.filter((p) => p.stockLeft === 0).length;
-    const usedVouchers = db.wifiVouchers.filter((v) => v.status === 'Used').length;
-    const availableVouchers = db.wifiVouchers.filter((v) => v.status === 'Available').length;
+      byCategory[asset.category] = (byCategory[asset.category] || 0) + 1;
+      byCondition[asset.condition] = (byCondition[asset.condition] || 0) + 1;
+    }
 
     return {
-      totalAssets,
+      total: db.assets.length,
       operational,
-      operationalPct: totalAssets > 0 ? Math.round((operational / totalAssets) * 100) : 0,
-      inMaintenance,
-      downOrRetired,
-      urgentParts,
-      outOfStockParts,
-      usedVouchers,
-      availableVouchers,
-      totalVouchers: db.wifiVouchers.length,
+      attention,
+      retired,
+      branchRows: Array.from(byBranch.entries()).sort((a, b) => b[1].total - a[1].total),
+      byCategory,
+      byCondition,
+      attentionList: attentionList.slice(0, 6),
     };
-  }, [db]);
-
-  const quarterlyProgress = useMemo(() => {
-    return QUARTERS.map((q) => {
-      const tasks = tasksInSelectedYear.filter((t) => t.quarter === q);
-      const done = tasks.filter((t) => t.status === 'Done').length;
-      const pending = tasks.filter((t) => t.status === 'Pending').length;
-      const total = tasks.length;
-      const pct = total > 0 ? Math.round((done / total) * 100) : 0;
-      return { quarter: q, done, pending, total, pct };
-    });
-  }, [tasksInSelectedYear]);
-
-  const overallPmTotals = useMemo(() => {
-    const pool =
-      selectedQuarter === 'ALL'
-        ? tasksInSelectedYear
-        : tasksInSelectedYear.filter((t) => t.quarter === selectedQuarter);
-    const done = pool.filter((t) => t.status === 'Done').length;
-    const pending = pool.filter((t) => t.status === 'Pending').length;
-    const total = pool.length;
-    const pct = total > 0 ? Math.round((done / total) * 100) : 0;
-    return { done, pending, total, pct };
-  }, [tasksInSelectedYear, selectedQuarter]);
-
-  const technicianStats = useMemo(() => {
-    const pool =
-      selectedQuarter === 'ALL'
-        ? tasksInSelectedYear
-        : tasksInSelectedYear.filter((t) => t.quarter === selectedQuarter);
-
-    return TECHNICIANS.map((tech) => {
-      const tasks = pool.filter((t) => t.technician === tech);
-      const done = tasks.filter((t) => t.status === 'Done').length;
-      const pending = tasks.filter((t) => t.status === 'Pending').length;
-      const total = tasks.length;
-      const pct = total > 0 ? Math.round((done / total) * 100) : 0;
-      return { technician: tech, done, pending, total, pct };
-    });
-  }, [tasksInSelectedYear, selectedQuarter]);
-
-  const branchBreakdown = useMemo(() => {
-    const dynamicBranches = Array.from(
-      new Set([...BRANCHES, ...db.assets.map((a) => a.branchLocation).filter(Boolean)])
-    );
-    const maxCount = Math.max(
-      1,
-      ...dynamicBranches.map((b) => db.assets.filter((a) => a.branchLocation === b).length)
-    );
-
-    return dynamicBranches.map((branch) => {
-      const items = db.assets.filter((a) => a.branchLocation === branch);
-      const operational = items.filter((a) => a.operationalStatus === 'OPERATIONAL').length;
-      const attention = items.filter(
-        (a) => a.operationalStatus === 'MAINTENANCE' || a.operationalStatus === 'DEGRADED'
-      ).length;
-      const down = items.filter(
-        (a) => a.operationalStatus === 'DOWN' || a.operationalStatus === 'RETIRED'
-      ).length;
-      return {
-        branch,
-        total: items.length,
-        operational,
-        attention,
-        down,
-        widthPct: Math.round((items.length / maxCount) * 100),
-      };
-    });
   }, [db.assets]);
 
-  const categoryBreakdown = useMemo(() => {
-    const colors = ['#ea580c', '#d97706', '#57534e'];
-    const total = Math.max(1, db.assets.length);
-    return CATEGORIES.map((cat, idx) => {
-      const items = db.assets.filter((a) => a.category === cat);
-      const operational = items.filter((a) => a.operationalStatus === 'OPERATIONAL').length;
-      const pct = Math.round((items.length / total) * 100);
-      return {
-        category: cat,
-        count: items.length,
-        operational,
-        pct,
-        color: colors[idx % colors.length],
-      };
-    });
-  }, [db.assets]);
+  const pmStats = useMemo(() => {
+    let done = 0;
+    let pending = 0;
+    const byQuarter: Record<string, { done: number; pending: number }> = {};
+    for (const q of QUARTERS) {
+      byQuarter[q] = { done: 0, pending: 0 };
+    }
+    const byTech: Record<string, { done: number; pending: number }> = {};
+    for (const tech of TECHNICIANS) {
+      byTech[tech] = { done: 0, pending: 0 };
+    }
 
-  // SVG Donut stroke calculations
-  const donutSegments = useMemo(() => {
-    const radius = 52;
-    const circumference = 2 * Math.PI * radius;
-    const totalCount = Math.max(
-      1,
-      categoryBreakdown.reduce((acc, c) => acc + c.count, 0)
+    const pendingQueue = [];
+    for (const task of db.maintenanceTasks) {
+      const isDone = task.status === 'Done';
+      if (isDone) done += 1;
+      else {
+        pending += 1;
+        pendingQueue.push(task);
+      }
+
+      const qBucket = byQuarter[task.quarter] || { done: 0, pending: 0 };
+      if (isDone) qBucket.done += 1;
+      else qBucket.pending += 1;
+      byQuarter[task.quarter] = qBucket;
+
+      const tBucket = byTech[task.technician] || { done: 0, pending: 0 };
+      if (isDone) tBucket.done += 1;
+      else tBucket.pending += 1;
+      byTech[task.technician] = tBucket;
+    }
+
+    const total = done + pending;
+    const completionPct = total > 0 ? Math.round((done / total) * 100) : 0;
+
+    return {
+      total,
+      done,
+      pending,
+      completionPct,
+      byQuarter,
+      byTech,
+      pendingQueue: pendingQueue.slice(0, 5),
+    };
+  }, [db.maintenanceTasks]);
+
+  const helpdeskStats = useMemo(() => {
+    let openCount = 0;
+    let resolvedCount = 0;
+    for (const t of db.helpdeskTickets) {
+      const st = String(t.status || '').toLowerCase();
+      if (st === 'done' || st === 'resolved' || st === 'closed') resolvedCount += 1;
+      else openCount += 1;
+    }
+    return {
+      total: db.helpdeskTickets.length,
+      openCount,
+      resolvedCount,
+      recentTickets: db.helpdeskTickets.slice(0, 5),
+    };
+  }, [db.helpdeskTickets]);
+
+  const partsAndDisposalStats = useMemo(() => {
+    const urgentParts = db.spareParts.filter(
+      (p) => Boolean(p.isUrgent) || Number(p.stockLeft ?? 0) <= 2
     );
-    let offset = 0;
+    const forDisposalCount = db.disposalItems.filter(
+      (d) => d.status === 'For Disposal' || d.status === 'Defective'
+    ).length;
+    return {
+      totalParts: db.spareParts.length,
+      urgentCount: urgentParts.length,
+      urgentParts: urgentParts.slice(0, 5),
+      totalDisposal: db.disposalItems.length,
+      forDisposalCount,
+    };
+  }, [db.spareParts, db.disposalItems]);
 
-    return categoryBreakdown.map((item) => {
-      const segmentLen = (item.count / totalCount) * circumference;
-      const seg = {
-        ...item,
-        dashArray: `${segmentLen} ${circumference - segmentLen}`,
-        dashOffset: -offset,
-      };
-      offset += segmentLen;
-      return seg;
-    });
-  }, [categoryBreakdown]);
+  const commsAndWifiStats = useMemo(() => {
+    const availableVouchers = db.wifiVouchers.filter((v) => v.status === 'Available').length;
+    const usedVouchers = db.wifiVouchers.filter((v) => v.status === 'Used').length;
+    return {
+      availableVouchers,
+      usedVouchers,
+      totalVouchers: db.wifiVouchers.length,
+      anydeskCount: db.anydeskEntries.length,
+      cctvCount: db.cctvEntries.length,
+      radioCount: db.radioEntries.length,
+    };
+  }, [db.wifiVouchers, db.anydeskEntries, db.cctvEntries, db.radioEntries]);
 
-  const handleExportSummary = () => {
-    const rows = branchBreakdown.map((b) => ({
-      branch: b.branch,
-      totalAssets: b.total,
-      operational: b.operational,
-      maintenanceOrDegraded: b.attention,
-      downOrRetired: b.down,
-    }));
-    exportToCsv(
-      `tristellar-it-executive-summary-${new Date().toISOString().slice(0, 10)}.csv`,
-      [
-        { key: 'branch', label: 'Branch Location' },
-        { key: 'totalAssets', label: 'Total Assets' },
-        { key: 'operational', label: 'Operational' },
-        { key: 'maintenanceOrDegraded', label: 'Maintenance / Degraded' },
-        { key: 'downOrRetired', label: 'Down / Retired' },
-      ],
-      rows
-    );
-  };
+  const activeAlerts = useMemo(
+    () => deltas.filter((d) => d.status === 'unacknowledged').slice(0, 5),
+    [deltas]
+  );
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
+      {/* Executive Header & Quick Actions */}
+      <div className="flex flex-col xl:flex-row xl:items-center xl:justify-between gap-4 pb-4 border-b border-stone-200 dark:border-stone-800">
         <div>
           <h1 className="text-xl font-bold tracking-tight text-stone-900 dark:text-stone-100">
-            Executive Operations Dashboard
+            Operations Dashboard
           </h1>
-          <p className="text-sm text-stone-500 dark:text-stone-400 mt-0.5">
-            Fleet health, quarterly preventive maintenance, parts urgency, and Wi-Fi voucher capacity across all branches.
+          <p className="text-xs text-stone-500 dark:text-stone-400 mt-1">
+            TRISTELLAR IT DEPT. CMMS · Live hardware fleet, preventive maintenance, helpdesk, spares, and comms overview
           </p>
         </div>
+
         <div className="flex flex-wrap items-center gap-2">
+          <ModuleGoogleSheetsBar
+            links={db.googleSheetLinks || []}
+            moduleTarget="dashboard"
+            onAddLink={onAddSheetLink}
+            onEditLink={onEditSheetLink}
+          />
+
+          <button
+            type="button"
+            onClick={onRestoreDefaultSheets}
+            title="Restore default Google Sheet links"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-600 dark:text-stone-300 hover:bg-stone-50 dark:hover:bg-stone-800 transition-colors whitespace-nowrap"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>Sync Sheets</span>
+          </button>
+
           {onOpenDeltaAlerts && (
             <button
               type="button"
               onClick={onOpenDeltaAlerts}
-              className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
-                unacknowledgedDeltaCount > 0
-                  ? 'border-orange-300 dark:border-orange-800 bg-orange-50 dark:bg-orange-950/50 text-orange-800 dark:text-orange-200 hover:bg-orange-100 dark:hover:bg-orange-950'
-                  : 'border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200 hover:bg-stone-50 dark:hover:bg-stone-800'
-              }`}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200 hover:bg-stone-50 dark:hover:bg-stone-800 transition-colors whitespace-nowrap"
             >
-              <BellRing className="w-3.5 h-3.5" />
-              <span>Delta Alerts</span>
-              {unacknowledgedDeltaCount > 0 && (
-                <span className="font-mono tabular-nums text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-orange-600 text-white">
-                  {unacknowledgedDeltaCount > 99 ? '99+' : unacknowledgedDeltaCount}
-                </span>
-              )}
+              <BellRing className="w-3.5 h-3.5 text-orange-600 dark:text-orange-400" />
+              <span>Alerts</span>
+              <span className="font-mono tabular-nums font-semibold text-orange-600 dark:text-orange-400">
+                {unacknowledgedDeltaCount}
+              </span>
             </button>
           )}
 
           <button
             type="button"
-            onClick={handleExportSummary}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200 hover:bg-stone-50 dark:hover:bg-stone-800 transition-colors whitespace-nowrap shrink-0"
+            onClick={() => onNavigate('ai-office')}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-orange-600 text-white hover:bg-orange-700 transition-colors whitespace-nowrap"
           >
-            <Download className="w-3.5 h-3.5" />
-            <span>Export Branch Summary CSV</span>
+            <Bot className="w-3.5 h-3.5" />
+            <span>Open AI Agent Office</span>
+            <ArrowRight className="w-3.5 h-3.5" />
           </button>
         </div>
       </div>
 
-      {/* KPI Summary Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-4">
+      {/* Top KPI Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-3.5">
         <button
           type="button"
           onClick={() => onNavigate('assets')}
-          className="text-left p-4 rounded-xl bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 hover:border-orange-300 dark:hover:border-orange-700 transition-colors group"
+          className="text-left rounded-xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-stone-900 p-4 hover:border-orange-300 dark:hover:border-orange-700 transition-colors"
         >
-          <div className="flex items-center justify-between text-stone-500 dark:text-stone-400">
-            <span className="text-xs font-medium">Total Assets</span>
-            <Server className="w-4 h-4 text-stone-400 group-hover:text-orange-600 dark:group-hover:text-orange-400 transition-colors" />
+          <div className="flex items-center justify-between text-xs text-stone-500 dark:text-stone-400">
+            <span className="font-medium">Hardware Fleet</span>
+            <Server className="w-4 h-4 text-orange-600 dark:text-orange-400" />
           </div>
-          <p className="text-2xl font-bold font-mono tabular-nums text-stone-900 dark:text-stone-100 mt-2">
-            {kpis.totalAssets}
-          </p>
-          <p className="text-xs text-stone-500 dark:text-stone-400 mt-1">
-            5 active branches
-          </p>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => onNavigate('assets')}
-          className="text-left p-4 rounded-xl bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 hover:border-emerald-300 dark:hover:border-emerald-700 transition-colors group"
-        >
-          <div className="flex items-center justify-between text-stone-500 dark:text-stone-400">
-            <span className="text-xs font-medium">Operational</span>
-            <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+          <div className="mt-2 text-2xl font-bold font-mono tabular-nums text-stone-900 dark:text-stone-100">
+            {assetStats.total}
           </div>
-          <p className="text-2xl font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-400 mt-2">
-            {kpis.operational}
-          </p>
-          <p className="text-xs text-stone-500 dark:text-stone-400 mt-1 tabular-nums">
-            {kpis.operationalPct}% of total fleet
-          </p>
+          <div className="mt-1 text-[11px] font-mono tabular-nums text-stone-500 dark:text-stone-400">
+            <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
+              {assetStats.operational} ok
+            </span>{' '}
+            ·{' '}
+            <span
+              className={
+                assetStats.attention > 0
+                  ? 'text-amber-600 dark:text-amber-400 font-semibold'
+                  : ''
+              }
+            >
+              {assetStats.attention} attention
+            </span>
+          </div>
         </button>
 
         <button
           type="button"
           onClick={() => onNavigate('maintenance')}
-          className="text-left p-4 rounded-xl bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 hover:border-amber-300 dark:hover:border-amber-700 transition-colors group"
+          className="text-left rounded-xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-stone-900 p-4 hover:border-orange-300 dark:hover:border-orange-700 transition-colors"
         >
-          <div className="flex items-center justify-between text-stone-500 dark:text-stone-400">
-            <span className="text-xs font-medium">In Maintenance</span>
-            <Wrench className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+          <div className="flex items-center justify-between text-xs text-stone-500 dark:text-stone-400">
+            <span className="font-medium">Preventive Maint.</span>
+            <ClipboardCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
           </div>
-          <p className="text-2xl font-bold font-mono tabular-nums text-amber-700 dark:text-amber-400 mt-2">
-            {kpis.inMaintenance}
-          </p>
-          <p className="text-xs text-stone-500 dark:text-stone-400 mt-1">
-            Maintenance or degraded
-          </p>
+          <div className="mt-2 text-2xl font-bold font-mono tabular-nums text-stone-900 dark:text-stone-100">
+            {pmStats.completionPct}%
+          </div>
+          <div className="mt-1 text-[11px] font-mono tabular-nums text-stone-500 dark:text-stone-400">
+            {pmStats.done} done · {pmStats.pending} pending
+          </div>
         </button>
 
         <button
           type="button"
-          onClick={() => onNavigate('assets')}
-          className="text-left p-4 rounded-xl bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 hover:border-rose-300 dark:hover:border-rose-700 transition-colors group"
+          onClick={() => onNavigate('helpdesk')}
+          className="text-left rounded-xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-stone-900 p-4 hover:border-orange-300 dark:hover:border-orange-700 transition-colors"
         >
-          <div className="flex items-center justify-between text-stone-500 dark:text-stone-400">
-            <span className="text-xs font-medium">Down / Retired</span>
-            <AlertOctagon className="w-4 h-4 text-rose-600 dark:text-rose-400" />
+          <div className="flex items-center justify-between text-xs text-stone-500 dark:text-stone-400">
+            <span className="font-medium">Helpdesk Tickets</span>
+            <Headset className="w-4 h-4 text-sky-600 dark:text-sky-400" />
           </div>
-          <p className="text-2xl font-bold font-mono tabular-nums text-rose-700 dark:text-rose-400 mt-2">
-            {kpis.downOrRetired}
-          </p>
-          <p className="text-xs text-stone-500 dark:text-stone-400 mt-1">
-            Offline or turned over
-          </p>
+          <div className="mt-2 text-2xl font-bold font-mono tabular-nums text-stone-900 dark:text-stone-100">
+            {helpdeskStats.total}
+          </div>
+          <div className="mt-1 text-[11px] font-mono tabular-nums text-stone-500 dark:text-stone-400">
+            {helpdeskStats.openCount} open · {helpdeskStats.resolvedCount} resolved
+          </div>
         </button>
 
         <button
           type="button"
           onClick={() => onNavigate('parts')}
-          className="text-left p-4 rounded-xl bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 hover:border-rose-300 dark:hover:border-rose-700 transition-colors group"
+          className="text-left rounded-xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-stone-900 p-4 hover:border-orange-300 dark:hover:border-orange-700 transition-colors"
         >
-          <div className="flex items-center justify-between text-stone-500 dark:text-stone-400">
-            <span className="text-xs font-medium">Urgent Parts</span>
-            <ShoppingCart className="w-4 h-4 text-rose-600 dark:text-rose-400" />
+          <div className="flex items-center justify-between text-xs text-stone-500 dark:text-stone-400">
+            <span className="font-medium">Urgent Spares</span>
+            <PackageSearch className="w-4 h-4 text-rose-600 dark:text-rose-400" />
           </div>
-          <p className="text-2xl font-bold font-mono tabular-nums text-stone-900 dark:text-stone-100 mt-2">
-            {kpis.urgentParts}
-          </p>
-          <p className="text-xs text-stone-500 dark:text-stone-400 mt-1 tabular-nums">
-            {kpis.outOfStockParts} out of stock
-          </p>
+          <div className="mt-2 text-2xl font-bold font-mono tabular-nums text-stone-900 dark:text-stone-100">
+            {partsAndDisposalStats.urgentCount}
+          </div>
+          <div className="mt-1 text-[11px] font-mono tabular-nums text-stone-500 dark:text-stone-400">
+            {partsAndDisposalStats.totalParts} parts · {partsAndDisposalStats.forDisposalCount} disposal
+          </div>
         </button>
 
         <button
           type="button"
           onClick={() => onNavigate('comms', 'wifi')}
-          className="text-left p-4 rounded-xl bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 hover:border-orange-300 dark:hover:border-orange-700 transition-colors group"
+          className="text-left rounded-xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-stone-900 p-4 hover:border-orange-300 dark:hover:border-orange-700 transition-colors"
         >
-          <div className="flex items-center justify-between text-stone-500 dark:text-stone-400">
-            <span className="text-xs font-medium">Active Wi-Fi Vouchers</span>
-            <Wifi className="w-4 h-4 text-orange-600 dark:text-orange-400" />
+          <div className="flex items-center justify-between text-xs text-stone-500 dark:text-stone-400">
+            <span className="font-medium">Wi-Fi & Comms</span>
+            <Wifi className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
           </div>
-          <p className="text-2xl font-bold font-mono tabular-nums text-stone-900 dark:text-stone-100 mt-2">
-            {kpis.availableVouchers}
-          </p>
-          <p className="text-xs text-stone-500 dark:text-stone-400 mt-1 tabular-nums">
-            {kpis.usedVouchers} used · {kpis.totalVouchers} total
-          </p>
+          <div className="mt-2 text-2xl font-bold font-mono tabular-nums text-stone-900 dark:text-stone-100">
+            {commsAndWifiStats.availableVouchers}
+          </div>
+          <div className="mt-1 text-[11px] font-mono tabular-nums text-stone-500 dark:text-stone-400">
+            vouchers free · {commsAndWifiStats.anydeskCount} AnyDesk · {commsAndWifiStats.cctvCount} CCTV
+          </div>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onNavigate('ai-office')}
+          className="text-left rounded-xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-stone-900 p-4 hover:border-orange-300 dark:hover:border-orange-700 transition-colors"
+        >
+          <div className="flex items-center justify-between text-xs text-stone-500 dark:text-stone-400">
+            <span className="font-medium">AI Office Monitor</span>
+            <Bot className="w-4 h-4 text-orange-600 dark:text-orange-400" />
+          </div>
+          <div className="mt-2 text-2xl font-bold font-mono tabular-nums text-stone-900 dark:text-stone-100">
+            {unacknowledgedDeltaCount}
+          </div>
+          <div className="mt-1 text-[11px] text-stone-500 dark:text-stone-400 truncate">
+            {unacknowledgedDeltaCount > 0 ? 'pending delta alerts' : 'all stations idle'}
+          </div>
         </button>
       </div>
 
-      {/* Visual Agent Status & Delta Station Board */}
-      <section className="bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 rounded-xl p-5">
-        <div className="flex flex-wrap items-center justify-between gap-3 pb-3">
-          <div>
-            <h2 className="text-sm font-semibold text-stone-900 dark:text-stone-100">
-              Agent Status & Station Board
-            </h2>
-            <p className="text-xs text-stone-500 dark:text-stone-400 mt-0.5">
-              Live monitoring stations reading from cmms_deltas and monitor_state. Click any station to filter and triage alerts.
-            </p>
-          </div>
-        </div>
-
-        <DeltaStationBoard
-          deltas={deltas}
-          monitorState={monitorState}
-          syncing={deltaSyncing}
-          onTriggerSync={onTriggerDeltaSync}
-          onOpenAgentChat={onOpenAgentChat}
-          operatorName={operatorName}
-          onOpenModule={onNavigate}
-          onDataMutated={onDataMutated}
-          onOpenAllAlerts={
-            onOpenDeltaAlertsForStation
-              ? () => onOpenDeltaAlertsForStation(null)
-              : onOpenDeltaAlerts
-          }
-          onSelectStation={(stationId) => {
-            if (onOpenDeltaAlertsForStation) {
-              onOpenDeltaAlertsForStation(stationId);
-            } else if (onOpenDeltaAlerts) {
-              onOpenDeltaAlerts();
-            }
-          }}
-        />
-      </section>
-
-      {/* Google Sheets Source Files Quick Links Card */}
-      <section className="bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 rounded-xl p-5">
-        <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-stone-100 dark:border-stone-800">
-          <div>
-            <div className="flex items-center gap-2">
-              <FileSpreadsheet className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-              <h2 className="text-sm font-semibold text-stone-900 dark:text-stone-100">
-                Google Sheets Source Files
-              </h2>
-            </div>
-            <p className="text-xs text-stone-500 dark:text-stone-400 mt-0.5 tabular-nums">
-              {sheetLinks.length} linked workbook{sheetLinks.length === 1 ? '' : 's'} · Opens live spreadsheets in a new browser tab
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            {defaultsDiffer && (
-              <button
-                type="button"
-                onClick={() => {
-                  onRestoreDefaultSheets();
-                  setConfirmDeleteSheetId(null);
-                  setSheetStatusMsg('Restored the 4 default Google Sheets workbooks.');
-                  setTimeout(() => setSheetStatusMsg(null), 3500);
-                }}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200 hover:bg-stone-50 dark:hover:bg-stone-800 transition-colors whitespace-nowrap shrink-0"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                <span>Restore Defaults</span>
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => onAddSheetLink('dashboard')}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-orange-600 text-white hover:bg-orange-700 transition-colors whitespace-nowrap shrink-0"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>Add Sheet Link</span>
-            </button>
-          </div>
-        </div>
-
-        {sheetStatusMsg && (
-          <div className="mt-3 px-3 py-2 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-xs font-medium text-emerald-800 dark:text-emerald-200">
-            {sheetStatusMsg}
-          </div>
-        )}
-
-        {sheetLinks.length === 0 ? (
-          <div className="pt-6 pb-2 text-center space-y-3">
-            <p className="text-xs text-stone-500 dark:text-stone-400">
-              No Google Sheets source links configured yet. Add a custom sheet or restore the 4 default IT workbooks.
-            </p>
-            <div className="flex flex-wrap items-center justify-center gap-2">
-              <button
-                type="button"
-                onClick={() => onAddSheetLink('dashboard')}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-orange-600 text-white hover:bg-orange-700 transition-colors"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Add Sheet Link</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  onRestoreDefaultSheets();
-                  setSheetStatusMsg('Restored the 4 default Google Sheets workbooks.');
-                  setTimeout(() => setSheetStatusMsg(null), 3500);
-                }}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200 hover:bg-stone-50 dark:hover:bg-stone-800 transition-colors"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                <span>Restore 4 Default Sheets</span>
-              </button>
-            </div>
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-4">
-            {sheetLinks.map((link) => {
-              const meta = extractSheetMeta(link.url);
-              const moduleLabel = MODULE_TARGET_LABELS[link.moduleTarget] || 'Dashboard Only';
-              const isConfirming = confirmDeleteSheetId === link.id;
-              return (
-                <div
-                  key={link.id}
-                  className="p-3.5 rounded-lg border border-stone-200 dark:border-stone-800 bg-stone-50/70 dark:bg-stone-950/40 hover:border-emerald-300 dark:hover:border-emerald-800 transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <FileSpreadsheet className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                      <a
-                        href={link.url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="text-xs sm:text-sm font-semibold text-stone-900 dark:text-stone-100 hover:text-emerald-700 dark:hover:text-emerald-400 hover:underline truncate"
-                      >
-                        {link.label}
-                      </a>
-                    </div>
-                    <p className="text-[11px] text-stone-500 dark:text-stone-400 mt-1 font-mono tabular-nums truncate">
-                      {moduleLabel}
-                      {meta.gid ? ` · GID ${meta.gid}` : ' · External Sheet'}
-                      {link.description ? ` · ${link.description}` : ''}
-                    </p>
-                  </div>
-
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    {isConfirming ? (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onDeleteSheetLink(link.id);
-                            setConfirmDeleteSheetId(null);
-                            setSheetStatusMsg(`Removed "${link.label}".`);
-                            setTimeout(() => setSheetStatusMsg(null), 3000);
-                          }}
-                          className="px-2.5 py-1.5 text-[11px] font-semibold rounded-lg bg-rose-600 text-white hover:bg-rose-700 transition-colors whitespace-nowrap shrink-0"
-                        >
-                          Remove
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteSheetId(null)}
-                          className="px-2 py-1.5 text-[11px] font-medium rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-600 dark:text-stone-300 hover:bg-stone-50 dark:hover:bg-stone-800 transition-colors whitespace-nowrap shrink-0"
-                        >
-                          Cancel
-                        </button>
-                      </>
-                    ) : (
-                      <>
-                        <a
-                          href={link.url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-700 transition-colors whitespace-nowrap shrink-0 group"
-                        >
-                          <span>Open Sheet</span>
-                          <ExternalLink className="w-3 h-3 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-transform" />
-                        </a>
-                        <button
-                          type="button"
-                          onClick={() => onEditSheetLink(link)}
-                          aria-label={`Edit ${link.label}`}
-                          title="Edit sheet link"
-                          className="p-1.5 rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-600 dark:text-stone-300 hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors shrink-0"
-                        >
-                          <Pencil className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteSheetId(link.id)}
-                          aria-label={`Remove ${link.label}`}
-                          title="Remove sheet link"
-                          className="p-1.5 rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-500 dark:text-stone-400 hover:text-rose-600 dark:hover:text-rose-400 hover:border-rose-200 dark:hover:border-rose-800 transition-colors shrink-0"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </section>
-
-      {/* Quarterly Maintenance Progress & Technician Breakdown */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        <section className="lg:col-span-7 bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 rounded-xl p-5">
-          <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-stone-100 dark:border-stone-800">
+      {/* Primary Operational Grid: Branch Health + PM Schedule */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+        {/* Branch Fleet Health */}
+        <section className="rounded-xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-stone-900 p-5 space-y-4">
+          <div className="flex items-center justify-between gap-2">
             <div>
               <h2 className="text-sm font-semibold text-stone-900 dark:text-stone-100">
-                Quarterly Preventive Maintenance (Q1–Q4)
+                Branch Hardware Distribution
               </h2>
-              <p className="text-xs text-stone-500 dark:text-stone-400 mt-0.5 tabular-nums">
-                Overall {selectedQuarter === 'ALL' ? 'Annual' : selectedQuarter}: {overallPmTotals.done} Done · {overallPmTotals.pending} Pending ({overallPmTotals.pct}%)
+              <p className="text-xs text-stone-500 dark:text-stone-400">
+                Click any branch to filter Asset Registry
               </p>
             </div>
-            <div className="flex items-center gap-3">
-              <select
-                value={selectedYear}
-                onChange={(e) =>
-                  setSelectedYear(e.target.value === 'ALL' ? 'ALL' : Number(e.target.value))
-                }
-                aria-label="Filter Quarterly Maintenance by Year"
-                className="px-2.5 py-1.5 text-xs rounded-lg border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-950 text-stone-900 dark:text-stone-100 font-mono"
-              >
-                <option value="ALL">All Years</option>
-                {yearOptions.map((y) => (
-                  <option key={y} value={y}>
-                    {y}
-                  </option>
-                ))}
-              </select>
-              <button
-                type="button"
-                onClick={() => onNavigate('maintenance')}
-                className="inline-flex items-center gap-1 text-xs font-medium text-orange-600 dark:text-orange-400 hover:underline whitespace-nowrap shrink-0"
-              >
-                <span>Open Work Orders</span>
-                <ArrowUpRight className="w-3.5 h-3.5" />
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('assets')}
+              className="text-xs font-medium text-orange-600 dark:text-orange-400 hover:underline inline-flex items-center gap-1"
+            >
+              <span>View Registry</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-4">
-            {quarterlyProgress.map((q) => {
-              const hasPending = q.pending > 0;
-              const allDone = !hasPending && q.total > 0;
+          <div className="space-y-2.5">
+            {assetStats.branchRows.map(([branch, counts]) => {
+              const okPct =
+                counts.total > 0 ? Math.round((counts.operational / counts.total) * 100) : 0;
               return (
-                <div
-                  key={q.quarter}
-                  className={`p-3.5 rounded-lg border transition-colors ${
-                    hasPending
-                      ? 'bg-rose-50/90 dark:bg-rose-950/35 border-rose-300 dark:border-rose-800/80'
-                      : allDone
-                      ? 'bg-emerald-50/50 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-800/60'
-                      : 'bg-stone-50 dark:bg-stone-800/50 border-stone-200/80 dark:border-stone-800'
-                  }`}
+                <button
+                  key={branch}
+                  type="button"
+                  onClick={() => onFilterAssetsByBranch(branch)}
+                  className="w-full text-left p-3 rounded-lg border border-stone-200/80 dark:border-stone-800 hover:border-orange-300 dark:hover:border-orange-700 hover:bg-stone-50/70 dark:hover:bg-stone-800/40 transition-colors"
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <span
-                        className={`text-sm font-bold ${
-                          hasPending
-                            ? 'text-rose-700 dark:text-rose-300'
-                            : 'text-stone-900 dark:text-stone-100'
-                        }`}
-                      >
-                        {q.quarter} Schedule
-                      </span>
-                      {hasPending && (
-                        <span className="px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide rounded bg-rose-600 text-white">
-                          Pending
-                        </span>
-                      )}
-                    </div>
-                    <span
-                      className={`text-sm font-mono font-bold tabular-nums ${
-                        hasPending
-                          ? 'text-rose-700 dark:text-rose-300'
-                          : allDone
-                          ? 'text-emerald-700 dark:text-emerald-300'
-                          : 'text-orange-600 dark:text-orange-400'
-                      }`}
-                    >
-                      {q.pct}%
+                  <div className="flex items-center justify-between gap-2 text-xs mb-1.5">
+                    <span className="font-semibold text-stone-900 dark:text-stone-100 inline-flex items-center gap-1.5">
+                      <MapPin className="w-3.5 h-3.5 text-stone-400" />
+                      {branch}
+                    </span>
+                    <span className="font-mono tabular-nums text-stone-600 dark:text-stone-300">
+                      {counts.operational}/{counts.total} operational
+                      {counts.attention > 0 ? ` · ${counts.attention} attention` : ''}
                     </span>
                   </div>
-                  <div
-                    className={`w-full h-2.5 rounded-full overflow-hidden mt-2.5 ${
-                      hasPending
-                        ? 'bg-rose-200/80 dark:bg-rose-900/50'
-                        : 'bg-stone-200 dark:bg-stone-700'
-                    }`}
-                  >
+                  <div className="h-2 rounded-full bg-stone-100 dark:bg-stone-800 overflow-hidden">
                     <div
-                      className={`h-full rounded-full transition-all duration-300 ${
-                        hasPending
-                          ? 'bg-rose-600 dark:bg-rose-500'
-                          : allDone
-                          ? 'bg-emerald-600 dark:bg-emerald-500'
-                          : 'bg-orange-600 dark:bg-orange-500'
-                      }`}
-                      style={{ width: `${q.pct}%` }}
+                      className="h-full bg-emerald-500 rounded-full transition-all"
+                      style={{ width: `${okPct}%` }}
                     />
                   </div>
-                  <div className="flex items-center justify-between text-xs text-stone-600 dark:text-stone-400 mt-2 tabular-nums">
-                    <span>Done: {q.done}</span>
-                    <span
-                      className={
-                        hasPending
-                          ? 'font-bold text-rose-700 dark:text-rose-300'
-                          : undefined
-                      }
-                    >
-                      Pending: {q.pending}
-                    </span>
-                    <span>Total: {q.total}</span>
-                  </div>
-                </div>
+                </button>
               );
             })}
+          </div>
+
+          <div className="pt-3 border-t border-stone-100 dark:border-stone-800 flex flex-wrap items-center justify-between gap-2 text-xs text-stone-500 dark:text-stone-400">
+            <div className="flex flex-wrap items-center gap-3 font-mono tabular-nums">
+              <span>Computers: {assetStats.byCategory.Computer || 0}</span>
+              <span>Printers: {assetStats.byCategory.Printer || 0}</span>
+              <span>Peripherals: {assetStats.byCategory.Peripherals || 0}</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 font-mono tabular-nums">
+              <span>GOOD {assetStats.byCondition.GOOD || 0}</span>
+              <span>·</span>
+              <span>FAIR {assetStats.byCondition.FAIR || 0}</span>
+              <span>·</span>
+              <span>POOR/BAD {(assetStats.byCondition.POOR || 0) + (assetStats.byCondition.BAD || 0)}</span>
+            </div>
           </div>
         </section>
 
-        <section className="lg:col-span-5 bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 rounded-xl p-5 flex flex-col justify-between">
-          <div>
-            <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-stone-100 dark:border-stone-800">
-              <div>
-                <h2 className="text-sm font-semibold text-stone-900 dark:text-stone-100">
-                  Technician Completion Breakdown
-                </h2>
-                <p className="text-xs text-stone-500 dark:text-stone-400 mt-0.5">
-                  Done vs. Pending PM assignments
-                </p>
-              </div>
-              <div className="flex items-center gap-1 p-0.5 bg-stone-100 dark:bg-stone-800 rounded-lg">
-                {(['ALL', ...QUARTERS] as const).map((q) => {
-                  const qStats = quarterlyProgress.find((item) => item.quarter === q);
-                  const hasPending = Boolean(qStats && qStats.pending > 0);
-                  const isSelected = selectedQuarter === q;
-                  return (
-                    <button
-                      key={q}
-                      type="button"
-                      onClick={() => setSelectedQuarter(q)}
-                      className={`px-2 py-1 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                        hasPending
-                          ? isSelected
-                            ? 'bg-rose-600 text-white shadow-xs'
-                            : 'bg-rose-50 text-rose-700 border border-rose-300 hover:bg-rose-100 dark:bg-rose-950/60 dark:text-rose-300 dark:border-rose-800'
-                          : isSelected
-                          ? 'bg-white dark:bg-stone-900 text-stone-900 dark:text-stone-100 shadow-xs'
-                          : 'text-stone-600 dark:text-stone-400 hover:text-stone-900 dark:hover:text-stone-200'
-                      }`}
-                    >
-                      {q === 'ALL' ? 'All' : q}
-                    </button>
-                  );
-                })}
-              </div>
+        {/* Quarterly PM Progress & Technician Load */}
+        <section className="rounded-xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-stone-900 p-5 space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-stone-900 dark:text-stone-100">
+                Quarterly Preventive Maintenance
+              </h2>
+              <p className="text-xs text-stone-500 dark:text-stone-400">
+                Completion progress across Q1–Q4 and technicians
+              </p>
             </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('maintenance')}
+              className="text-xs font-medium text-orange-600 dark:text-orange-400 hover:underline inline-flex items-center gap-1"
+            >
+              <span>Open Schedule</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
 
-            <div className="space-y-4 pt-4">
-              {technicianStats.map((t) => (
-                <div key={t.technician} className="space-y-1.5">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+            {QUARTERS.map((q) => {
+              const row = pmStats.byQuarter[q] || { done: 0, pending: 0 };
+              const qTotal = row.done + row.pending;
+              const pct = qTotal > 0 ? Math.round((row.done / qTotal) * 100) : 0;
+              return (
+                <div
+                  key={q}
+                  className="p-3 rounded-lg border border-stone-200/80 dark:border-stone-800 bg-stone-50/50 dark:bg-stone-950/40"
+                >
                   <div className="flex items-center justify-between text-xs">
-                    <span className="font-semibold text-stone-900 dark:text-stone-100">
-                      {t.technician}
-                    </span>
-                    <span className="font-mono tabular-nums text-stone-600 dark:text-stone-300">
-                      {t.done} Done / {t.pending} Pending ({t.pct}%)
+                    <span className="font-semibold text-stone-800 dark:text-stone-200">{q}</span>
+                    <span className="font-mono tabular-nums text-stone-500 dark:text-stone-400">
+                      {pct}%
                     </span>
                   </div>
-                  <div className="w-full h-2.5 bg-stone-100 dark:bg-stone-800 rounded-full overflow-hidden flex">
-                    <div
-                      className="h-full bg-emerald-600 dark:bg-emerald-500 transition-all duration-300"
-                      style={{ width: `${t.total > 0 ? (t.done / t.total) * 100 : 0}%` }}
-                    />
-                    <div
-                      className="h-full bg-amber-400 dark:bg-amber-500/80 transition-all duration-300"
-                      style={{ width: `${t.total > 0 ? (t.pending / t.total) * 100 : 0}%` }}
-                    />
+                  <div className="mt-1.5 text-[11px] font-mono tabular-nums text-stone-600 dark:text-stone-300">
+                    {row.done} done / {row.pending} left
                   </div>
                 </div>
-              ))}
+              );
+            })}
+          </div>
+
+          <div className="space-y-2 pt-1">
+            <div className="text-xs font-semibold text-stone-700 dark:text-stone-300">
+              Technician Workload
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              {TECHNICIANS.map((tech) => {
+                const counts = pmStats.byTech[tech] || { done: 0, pending: 0 };
+                return (
+                  <div
+                    key={tech}
+                    className="px-3 py-2 rounded-lg border border-stone-200/80 dark:border-stone-800 flex items-center justify-between text-xs"
+                  >
+                    <span className="font-medium text-stone-800 dark:text-stone-200">
+                      {tech}
+                    </span>
+                    <span className="font-mono tabular-nums text-stone-500 dark:text-stone-400">
+                      {counts.done} done · {counts.pending} pend
+                    </span>
+                  </div>
+                );
+              })}
             </div>
           </div>
 
-          <div className="flex items-center gap-4 pt-4 mt-4 border-t border-stone-100 dark:border-stone-800 text-xs text-stone-500 dark:text-stone-400">
-            <span className="inline-flex items-center gap-1.5">
-              <span className="w-2.5 h-2.5 rounded-xs bg-emerald-600 dark:bg-emerald-500 inline-block" />
-              Done
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <span className="w-2.5 h-2.5 rounded-xs bg-amber-400 dark:bg-amber-500/80 inline-block" />
-              Pending
-            </span>
+          <div className="pt-2 border-t border-stone-100 dark:border-stone-800 space-y-1.5">
+            <div className="text-xs font-semibold text-stone-700 dark:text-stone-300">
+              Next Pending Work Orders
+            </div>
+            {pmStats.pendingQueue.length === 0 ? (
+              <div className="text-xs text-emerald-600 dark:text-emerald-400 flex items-center gap-1.5 py-1">
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span>All scheduled PM work orders are complete.</span>
+              </div>
+            ) : (
+              <div className="divide-y divide-stone-100 dark:divide-stone-800">
+                {pmStats.pendingQueue.map((task) => (
+                  <div
+                    key={task.id}
+                    className="py-1.5 flex items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="min-w-0 truncate">
+                      <span className="font-mono text-orange-600 dark:text-orange-400 font-medium mr-2">
+                        {task.seqNumber || task.assetCode}
+                      </span>
+                      <span className="text-stone-800 dark:text-stone-200">
+                        {task.equipmentName}
+                      </span>
+                    </div>
+                    <span className="font-mono tabular-nums text-[11px] text-stone-500 dark:text-stone-400 shrink-0">
+                      {task.quarter} · {task.technician}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </section>
       </div>
 
-      {/* Visual Charts: Branch Location & Asset Category */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        <section className="lg:col-span-7 bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 rounded-xl p-5">
-          <div className="flex items-center justify-between pb-4 border-b border-stone-100 dark:border-stone-800">
+      {/* Secondary Grid: Urgent Parts / Attention Assets + Helpdesk & Agent Alerts */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+        {/* Attention Assets & Urgent Spare Parts */}
+        <section className="rounded-xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-stone-900 p-5 space-y-4">
+          <div className="flex items-center justify-between gap-2">
             <div>
               <h2 className="text-sm font-semibold text-stone-900 dark:text-stone-100">
-                Assets by Branch Location
+                Assets & Spares Requiring Attention
               </h2>
-              <p className="text-xs text-stone-500 dark:text-stone-400 mt-0.5">
-                Click any branch bar to filter the Master Asset Registry
+              <p className="text-xs text-stone-500 dark:text-stone-400">
+                Degraded/down hardware and urgent or low-stock spare requests
               </p>
             </div>
-            <div className="flex items-center gap-3 text-xs text-stone-500 dark:text-stone-400">
-              <span className="inline-flex items-center gap-1.5">
-                <span className="w-2.5 h-2.5 rounded-xs bg-emerald-600 inline-block" />
-                Operational
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="w-2.5 h-2.5 rounded-xs bg-amber-500 inline-block" />
-                Maint/Deg
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="w-2.5 h-2.5 rounded-xs bg-rose-500 inline-block" />
-                Down/Ret
-              </span>
-            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('parts')}
+              className="text-xs font-medium text-orange-600 dark:text-orange-400 hover:underline inline-flex items-center gap-1"
+            >
+              <span>Parts & Disposal</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
           </div>
 
-          <div className="space-y-3 pt-4">
-            {branchBreakdown.map((b) => (
-              <button
-                key={b.branch}
-                type="button"
-                onClick={() => onFilterAssetsByBranch(b.branch)}
-                className="w-full text-left group p-2 -mx-2 rounded-lg hover:bg-stone-50 dark:hover:bg-stone-800/50 transition-colors"
-              >
-                <div className="flex items-center justify-between text-xs mb-1.5">
-                  <span className="font-semibold text-stone-800 dark:text-stone-200 group-hover:text-orange-600 dark:group-hover:text-orange-400 transition-colors">
-                    {b.branch}
-                  </span>
-                  <span className="font-mono tabular-nums text-stone-500 dark:text-stone-400">
-                    {b.total} total ({b.operational} ok · {b.attention} maint · {b.down} down)
-                  </span>
+          <div className="space-y-3">
+            {assetStats.attentionList.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-stone-500 dark:text-stone-400">
+                  Flagged Hardware ({assetStats.attention})
                 </div>
-                <div className="w-full h-3 bg-stone-100 dark:bg-stone-800 rounded-md overflow-hidden">
-                  <div
-                    className="h-full flex"
-                    style={{ width: `${b.widthPct}%` }}
-                  >
-                    {b.operational > 0 && (
-                      <div
-                        className="h-full bg-emerald-600 dark:bg-emerald-500"
-                        style={{ width: `${(b.operational / Math.max(1, b.total)) * 100}%` }}
-                      />
-                    )}
-                    {b.attention > 0 && (
-                      <div
-                        className="h-full bg-amber-500"
-                        style={{ width: `${(b.attention / Math.max(1, b.total)) * 100}%` }}
-                      />
-                    )}
-                    {b.down > 0 && (
-                      <div
-                        className="h-full bg-rose-500"
-                        style={{ width: `${(b.down / Math.max(1, b.total)) * 100}%` }}
-                      />
-                    )}
-                  </div>
+                <div className="divide-y divide-stone-100 dark:divide-stone-800">
+                  {assetStats.attentionList.map((asset) => (
+                    <div
+                      key={asset.id}
+                      className="py-2 flex items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0 truncate">
+                        <span className="font-mono text-stone-500 dark:text-stone-400 mr-2">
+                          {asset.assetCode}
+                        </span>
+                        <span className="font-medium text-stone-900 dark:text-stone-100">
+                          {asset.equipmentName}
+                        </span>
+                        <span className="text-stone-500 dark:text-stone-400 ml-2">
+                          ({asset.branchLocation})
+                        </span>
+                      </div>
+                      <StatusBadge value={asset.operationalStatus} />
+                    </div>
+                  ))}
                 </div>
-              </button>
-            ))}
+              </div>
+            )}
+
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-semibold uppercase tracking-wide text-stone-500 dark:text-stone-400">
+                Urgent / Low-Stock Spares ({partsAndDisposalStats.urgentCount})
+              </div>
+              {partsAndDisposalStats.urgentParts.length === 0 ? (
+                <div className="text-xs text-stone-500 dark:text-stone-400 py-1">
+                  No urgent spare parts flagged.
+                </div>
+              ) : (
+                <div className="divide-y divide-stone-100 dark:divide-stone-800">
+                  {partsAndDisposalStats.urgentParts.map((part) => (
+                    <div
+                      key={part.id}
+                      className="py-2 flex items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0 truncate">
+                        <span className="font-medium text-stone-900 dark:text-stone-100">
+                          {part.item}
+                        </span>
+                        <span className="text-stone-500 dark:text-stone-400 ml-2">
+                          {part.type}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="font-mono tabular-nums text-[11px] text-stone-600 dark:text-stone-300">
+                          Stock {part.stockLeft} · Req {part.requestQuantity}
+                        </span>
+                        {part.isUrgent && <StatusBadge value="Urgent" />}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
         </section>
 
-        <section className="lg:col-span-5 bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 rounded-xl p-5">
-          <div className="pb-4 border-b border-stone-100 dark:border-stone-800">
-            <h2 className="text-sm font-semibold text-stone-900 dark:text-stone-100">
-              Assets by Category
-            </h2>
-            <p className="text-xs text-stone-500 dark:text-stone-400 mt-0.5">
-              Hardware distribution across Computer, Printer, and Peripherals
-            </p>
+        {/* Recent Helpdesk Tickets & AI Office Sync Summary */}
+        <section className="rounded-xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-stone-900 p-5 space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-stone-900 dark:text-stone-100">
+                Recent Helpdesk & Monitor Alerts
+              </h2>
+              <p className="text-xs text-stone-500 dark:text-stone-400">
+                Last sync: {formatShortDate(monitorState?.lastCheckedAt)}
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              {onTriggerDeltaSync && (
+                <button
+                  type="button"
+                  onClick={onTriggerDeltaSync}
+                  disabled={deltaSyncing}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md border border-stone-200 dark:border-stone-700 text-stone-700 dark:text-stone-200 hover:bg-stone-50 dark:hover:bg-stone-800 disabled:opacity-50 transition-colors"
+                >
+                  <RefreshCw className={`w-3 h-3 ${deltaSyncing ? 'animate-spin' : ''}`} />
+                  <span>{deltaSyncing ? 'Syncing' : 'Sync'}</span>
+                </button>
+              )}
+              {onOpenAgentChat && (
+                <button
+                  type="button"
+                  onClick={() => onOpenAgentChat('all')}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md border border-orange-200 dark:border-orange-800 bg-orange-50 dark:bg-orange-950/40 text-orange-700 dark:text-orange-300 hover:bg-orange-100 dark:hover:bg-orange-950/70 transition-colors"
+                >
+                  <Bot className="w-3 h-3" />
+                  <span>Ask Ops Agent</span>
+                </button>
+              )}
+            </div>
           </div>
 
-          <div className="flex flex-col sm:flex-row items-center gap-6 pt-5">
-            <div className="relative w-36 h-36 shrink-0 flex items-center justify-center">
-              <svg viewBox="0 0 140 140" className="w-36 h-36 -rotate-90">
-                <circle
-                  cx="70"
-                  cy="70"
-                  r="52"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="18"
-                  className="text-stone-100 dark:text-stone-800"
-                />
-                {donutSegments.map((seg) => (
-                  <circle
-                    key={seg.category}
-                    cx="70"
-                    cy="70"
-                    r="52"
-                    fill="none"
-                    stroke={seg.color}
-                    strokeWidth="18"
-                    strokeDasharray={seg.dashArray}
-                    strokeDashoffset={seg.dashOffset}
-                  />
+          {activeAlerts.length > 0 && (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wide text-stone-500 dark:text-stone-400">
+                <span>Unacknowledged Delta Alerts</span>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('ai-office')}
+                  className="text-orange-600 dark:text-orange-400 hover:underline normal-case font-medium"
+                >
+                  Inspect in AI Office
+                </button>
+              </div>
+              <div className="space-y-1.5">
+                {activeAlerts.map((alert) => (
+                  <div
+                    key={alert.id}
+                    className="px-3 py-2 rounded-lg border border-amber-200/80 dark:border-amber-900/60 bg-amber-50/40 dark:bg-amber-950/20 flex items-start justify-between gap-2 text-xs"
+                  >
+                    <div className="flex items-start gap-2 min-w-0">
+                      <AlertTriangle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                      <div className="min-w-0">
+                        <div className="font-medium text-stone-900 dark:text-stone-100 truncate">
+                          {alert.title}
+                        </div>
+                        <div className="text-[11px] text-stone-600 dark:text-stone-400 line-clamp-1">
+                          {alert.summary}
+                        </div>
+                      </div>
+                    </div>
+                    <span className="font-mono text-[10px] uppercase text-amber-700 dark:text-amber-300 shrink-0">
+                      {alert.severity}
+                    </span>
+                  </div>
                 ))}
-              </svg>
-              <div className="absolute inset-0 flex flex-col items-center justify-center text-center">
-                <span className="text-2xl font-bold font-mono tabular-nums text-stone-900 dark:text-stone-100">
-                  {db.assets.length}
-                </span>
-                <span className="text-[11px] text-stone-500 dark:text-stone-400">Units</span>
               </div>
             </div>
+          )}
 
-            <div className="flex-1 w-full space-y-3">
-              {categoryBreakdown.map((cat) => (
-                <div
-                  key={cat.category}
-                  className="flex items-center justify-between gap-3 p-2.5 rounded-lg bg-stone-50 dark:bg-stone-800/40 border border-stone-200/70 dark:border-stone-800"
-                >
-                  <div className="flex items-center gap-2.5">
-                    <span
-                      className="w-3 h-3 rounded-xs shrink-0"
-                      style={{ backgroundColor: cat.color }}
-                    />
-                    <div>
-                      <p className="text-xs font-semibold text-stone-900 dark:text-stone-100">
-                        {cat.category}
-                      </p>
-                      <p className="text-[11px] text-stone-500 dark:text-stone-400 tabular-nums">
-                        {cat.operational} operational
-                      </p>
-                    </div>
-                  </div>
-                  <div className="text-right font-mono tabular-nums">
-                    <p className="text-sm font-bold text-stone-900 dark:text-stone-100">
-                      {cat.count}
-                    </p>
-                    <p className="text-[11px] text-stone-500 dark:text-stone-400">{cat.pct}%</p>
-                  </div>
-                </div>
-              ))}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wide text-stone-500 dark:text-stone-400">
+              <span>Latest Helpdesk Tickets</span>
+              <button
+                type="button"
+                onClick={() => onNavigate('helpdesk')}
+                className="text-orange-600 dark:text-orange-400 hover:underline normal-case font-medium"
+              >
+                Full Helpdesk Log
+              </button>
             </div>
+            {helpdeskStats.recentTickets.length === 0 ? (
+              <div className="text-xs text-stone-500 dark:text-stone-400 py-1">
+                No helpdesk tickets recorded yet.
+              </div>
+            ) : (
+              <div className="divide-y divide-stone-100 dark:divide-stone-800">
+                {helpdeskStats.recentTickets.map((ticket) => (
+                  <div
+                    key={ticket.id}
+                    className="py-2 flex items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="min-w-0 truncate">
+                      <span className="font-mono text-stone-500 dark:text-stone-400 mr-2">
+                        #{ticket.ticketNo}
+                      </span>
+                      <span className="font-medium text-stone-900 dark:text-stone-100">
+                        {ticket.description}
+                      </span>
+                    </div>
+                    <span className="font-mono tabular-nums text-[11px] text-stone-500 dark:text-stone-400 shrink-0">
+                      {ticket.branchLocation} · {ticket.status}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </section>
       </div>

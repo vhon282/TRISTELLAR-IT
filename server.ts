@@ -423,7 +423,10 @@ function isGeminiTransientError(err: unknown): boolean {
     msg.includes('overloaded') ||
     msg.includes('try again later') ||
     msg.includes('econnreset') ||
-    msg.includes('etimedout')
+    msg.includes('etimedout') ||
+    msg.includes('timed out') ||
+    msg.includes('timeout') ||
+    msg.includes('abort')
   );
 }
 
@@ -506,11 +509,12 @@ async function runGeminiWithRetryAndFallback<T>(
   throw lastErr;
 }
 
-async function generateGeminiContentWithGuardrails(
-  params: Parameters<GoogleGenAI['models']['generateContent']>[0]
-) {
-  const apiKey = getValidatedGeminiApiKey();
-  const ai = new GoogleGenAI({
+const cachedGeminiClients = new Map<string, GoogleGenAI>();
+
+function getSharedGeminiClient(apiKey: string): GoogleGenAI {
+  const existing = cachedGeminiClients.get(apiKey);
+  if (existing) return existing;
+  const created = new GoogleGenAI({
     apiKey,
     httpOptions: {
       headers: {
@@ -518,6 +522,15 @@ async function generateGeminiContentWithGuardrails(
       },
     },
   });
+  cachedGeminiClients.set(apiKey, created);
+  return created;
+}
+
+async function generateGeminiContentWithGuardrails(
+  params: Parameters<GoogleGenAI['models']['generateContent']>[0]
+) {
+  const apiKey = getValidatedGeminiApiKey();
+  const ai = getSharedGeminiClient(apiKey);
 
   const primaryModel = typeof params.model === 'string' ? params.model : 'gemini-4-hydrogen';
   return runGeminiWithRetryAndFallback(primaryModel, (model) =>
@@ -653,23 +666,45 @@ async function gatherAgentChatContext(
   client: SupabaseClient,
   agentId: AgentChatId
 ): Promise<Record<string, unknown>> {
-  const [stateRes, deltasRes, ticketsRes, vouchersRes] = await Promise.all([
+  const needTickets = agentId === 'all' || agentId === 'helpdesk-triage';
+  const needVouchers = agentId === 'all' || agentId === 'wifi-portal';
+  const needComms = agentId === 'all' || agentId === 'comms-handover';
+
+  const [stateRes, deltasRes, ticketsRes, vouchersRes, notesRes, chatRes] = await Promise.all([
     client.from('cmms_state').select('payload, updated_at').eq('id', 1).maybeSingle(),
     client
       .from('cmms_deltas')
       .select('source_table, category, severity, title, summary, status, detected_at')
       .order('detected_at', { ascending: false })
       .limit(20),
-    client
-      .from('helpdesk_tickets')
-      .select('ticket_no, date, branch_location, description, category, status, attended_by')
-      .order('updated_at', { ascending: false })
-      .limit(15),
-    client
-      .from('wifi_voucher_submissions')
-      .select('employee_name, device_type, branch_location, voucher_code, created_at')
-      .order('created_at', { ascending: false })
-      .limit(12),
+    needTickets
+      ? client
+          .from('helpdesk_tickets')
+          .select('ticket_no, date, branch_location, description, category, status, attended_by')
+          .order('updated_at', { ascending: false })
+          .limit(15)
+      : Promise.resolve({ data: [] as Record<string, unknown>[] }),
+    needVouchers
+      ? client
+          .from('wifi_voucher_submissions')
+          .select('employee_name, device_type, branch_location, voucher_code, created_at')
+          .order('created_at', { ascending: false })
+          .limit(12)
+      : Promise.resolve({ data: [] as Record<string, unknown>[] }),
+    needComms
+      ? client
+          .from('it_notes')
+          .select('title, category, branch_location, author, pinned, updated_at')
+          .order('updated_at', { ascending: false })
+          .limit(12)
+      : Promise.resolve({ data: [] as Record<string, unknown>[] }),
+    needComms
+      ? client
+          .from('team_chat_messages')
+          .select('channel, sender, content, branch_location, created_at')
+          .order('created_at', { ascending: false })
+          .limit(12)
+      : Promise.resolve({ data: [] as Record<string, unknown>[] }),
   ]);
 
   const payload =
@@ -854,19 +889,7 @@ async function gatherAgentChatContext(
       }));
   }
 
-  if (agentId === 'all' || agentId === 'comms-handover') {
-    const [notesRes, chatRes] = await Promise.all([
-      client
-        .from('it_notes')
-        .select('title, category, branch_location, author, pinned, updated_at')
-        .order('updated_at', { ascending: false })
-        .limit(12),
-      client
-        .from('team_chat_messages')
-        .select('channel, sender, content, branch_location, created_at')
-        .order('created_at', { ascending: false })
-        .limit(12),
-    ]);
+  if (needComms) {
     baseContext.teamHandoverNotes = Array.isArray(notesRes.data) ? notesRes.data : [];
     baseContext.recentTeamMessages = Array.isArray(chatRes.data) ? chatRes.data : [];
     baseContext.sampleAnydesk = anydeskEntries.slice(0, 10);
@@ -2380,7 +2403,14 @@ async function hydrateStoreFromSupabase(
 async function startServer(): Promise<void> {
   const store = await hydrateStoreFromSupabase(ensureStore());
   const app = express();
-  app.use(express.json({ limit: '1mb' }));
+  const defaultJsonParser = express.json({ limit: '1mb' });
+  const chatJsonParser = express.json({ limit: '10mb' });
+  app.use((req, res, next) => {
+    if (req.url === '/api/agent/chat' || req.url === '/TRISTELLAR-IT/api/agent/chat') {
+      return chatJsonParser(req, res, next);
+    }
+    return defaultJsonParser(req, res, next);
+  });
   app.use((req, _res, next) => {
     if (
       req.url === '/TRISTELLAR-IT/api' ||
@@ -2916,6 +2946,8 @@ async function startServer(): Promise<void> {
   app.post(
     ['/api/agent/chat', '/TRISTELLAR-IT/api/agent/chat'],
     async (req: Request, res: Response) => {
+      const reqStartedAt = Date.now();
+      let authMs = 0;
       try {
         if (!isValidSupabaseUrl || !SUPABASE_CLIENT_KEY) {
           return res.status(500).json({
@@ -2936,12 +2968,15 @@ async function startServer(): Promise<void> {
         let dbClient: SupabaseClient | null = null;
         let operatorUserId: string | null = null;
         let operatorName = 'IT Operator';
+        const authStartedAt = Date.now();
         if (isWorkerSecret) {
           dbClient = serviceRoleSupabase || serverSupabase;
+          authMs = Date.now() - authStartedAt;
         } else if (bearerToken && serverSupabase) {
           const { data: userData, error: authError } = await serverSupabase.auth.getUser(
             bearerToken
           );
+          authMs = Date.now() - authStartedAt;
           if (authError || !userData.user) {
             return res.status(401).json({
               error: 'Unauthorized: valid Supabase session token required.',
@@ -2972,6 +3007,7 @@ async function startServer(): Promise<void> {
           history?: unknown;
           allowWriteActions?: unknown;
           model?: unknown;
+          attachments?: unknown;
         };
         const allowWriteActions = bodyObj.allowWriteActions !== false;
 
@@ -2985,7 +3021,7 @@ async function startServer(): Promise<void> {
           requestedModelRaw as (typeof ALLOWED_CHAT_MODELS)[number]
         )
           ? requestedModelRaw
-          : 'gemini-4-hydrogen';
+          : 'gemini-3.1-flash-lite';
 
         const rawAgentId = String(bodyObj.agentId || 'all').trim() as AgentChatId;
         const agentId: AgentChatId = Object.prototype.hasOwnProperty.call(
@@ -2996,11 +3032,44 @@ async function startServer(): Promise<void> {
           : 'all';
         const persona = AGENT_PERSONAS[agentId];
 
-        const userMessage =
-          typeof bodyObj.message === 'string' ? bodyObj.message.trim().slice(0, 1500) : '';
-        if (!userMessage) {
-          return res.status(400).json({ error: 'Message cannot be empty.' });
+        const ALLOWED_IMAGE_MIMES = new Set([
+          'image/jpeg',
+          'image/png',
+          'image/webp',
+          'image/gif',
+        ]);
+        const rawAttachments = Array.isArray(bodyObj.attachments) ? bodyObj.attachments.slice(0, 3) : [];
+        const validatedAttachments: Array<{ mimeType: string; dataBase64: string }> = [];
+        for (const item of rawAttachments) {
+          if (!item || typeof item !== 'object') continue;
+          const rec = item as { mimeType?: unknown; dataBase64?: unknown };
+          const mime = typeof rec.mimeType === 'string' ? rec.mimeType.trim().toLowerCase() : '';
+          let b64 = typeof rec.dataBase64 === 'string' ? rec.dataBase64.trim() : '';
+          if (b64.startsWith('data:')) {
+            const commaIdx = b64.indexOf(',');
+            b64 = commaIdx >= 0 ? b64.slice(commaIdx + 1) : '';
+          }
+          if (
+            !ALLOWED_IMAGE_MIMES.has(mime) ||
+            !b64 ||
+            b64.length > 4_500_000 ||
+            !/^[A-Za-z0-9+/=]+$/.test(b64)
+          ) {
+            return res.status(400).json({
+              error: 'Invalid image attachment. Upload a valid JPEG, PNG, WEBP, or GIF photo under 3 MB.',
+            });
+          }
+          validatedAttachments.push({ mimeType: mime, dataBase64: b64 });
         }
+
+        const rawUserMessage =
+          typeof bodyObj.message === 'string' ? bodyObj.message.trim().slice(0, 1500) : '';
+        if (!rawUserMessage && validatedAttachments.length === 0) {
+          return res.status(400).json({ error: 'Message or photo attachment is required.' });
+        }
+        const userMessage =
+          rawUserMessage ||
+          'Analyze the attached photo(s) in the context of TRISTELLAR IT CMMS (hardware condition, asset tags, error screens, parts, or maintenance).';
 
         const rawHistory = Array.isArray(bodyObj.history) ? bodyObj.history : [];
         const formattedHistory: Content[] = rawHistory
@@ -3017,16 +3086,11 @@ async function startServer(): Promise<void> {
           .filter((item) => Boolean(item.parts?.[0]?.text));
 
         const apiKey = getValidatedGeminiApiKey();
+        const contextStartedAt = Date.now();
         const contextSnapshot = await gatherAgentChatContext(dbClient, agentId);
+        const contextMs = Date.now() - contextStartedAt;
 
-        const ai = new GoogleGenAI({
-          apiKey,
-          httpOptions: {
-            headers: {
-              'User-Agent': 'aistudio-build',
-            },
-          },
-        });
+        const ai = getSharedGeminiClient(apiKey);
 
         const authorizationInstruction = allowWriteActions
           ? [
@@ -3063,14 +3127,26 @@ async function startServer(): Promise<void> {
           },
         ];
 
+        const userParts: Content['parts'] = [
+          ...validatedAttachments.map((att) => ({
+            inlineData: {
+              mimeType: att.mimeType,
+              data: att.dataBase64,
+            },
+          })),
+          { text: userMessage },
+        ];
+
         const contents: Content[] = [
           ...formattedHistory,
-          { role: 'user', parts: [{ text: userMessage }] },
+          { role: 'user', parts: userParts },
         ];
 
         const executedActions: AgentExecutedAction[] = [];
         let replyText = '';
         let finalResponseText = '';
+        let modelUsed = selectedModel;
+        let stepsExecuted = 0;
         let serverSelfRepair: {
           repaired: boolean;
           errorCategory: string;
@@ -3080,23 +3156,30 @@ async function startServer(): Promise<void> {
           checksRun: string[];
         } | undefined;
 
+        const llmStartedAt = Date.now();
         for (let step = 0; step < 6; step++) {
+          stepsExecuted = step + 1;
           let stepResponse;
           try {
             stepResponse = await runGeminiWithRetryAndFallback(
               selectedModel,
-              (model) =>
-                ai.models.generateContent({
+              (model) => {
+                modelUsed = model;
+                return ai.models.generateContent({
                   model,
                   contents,
                   config: {
                     systemInstruction,
                     tools: activeTools,
+                    ...(model !== 'gemini-3.1-flash-lite'
+                      ? { abortSignal: AbortSignal.timeout(15000) }
+                      : {}),
                     ...(model === 'gemini-4-hydrogen'
                       ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
                       : {}),
                   },
-                })
+                });
+              }
             );
           } catch (stepErr) {
             if (isGeminiAuthFailure(stepErr) || isGeminiQuotaExceeded(stepErr)) {
@@ -3107,6 +3190,7 @@ async function startServer(): Promise<void> {
               (stepErr instanceof Error ? stepErr.message : 'Model step failed');
             // Self-repair: trim older history turns and retry on fallback model
             const trimmedContents = contents.slice(-2);
+            modelUsed = 'gemini-3.1-flash-lite';
             stepResponse = await ai.models.generateContent({
               model: 'gemini-3.1-flash-lite',
               contents: trimmedContents,
@@ -3131,9 +3215,10 @@ async function startServer(): Promise<void> {
           if (functionCalls.length === 0) {
             finalResponseText = (stepResponse.text || '').trim();
             if (!finalResponseText && step === 0) {
+              modelUsed = 'gemini-3.1-flash-lite';
               const fallbackRes = await ai.models.generateContent({
                 model: 'gemini-3.1-flash-lite',
-                contents: [{ role: 'user', parts: [{ text: userMessage }] }],
+                contents: [{ role: 'user', parts: userParts }],
                 config: { systemInstruction },
               });
               finalResponseText = (fallbackRes.text || '').trim();
@@ -3199,6 +3284,7 @@ async function startServer(): Promise<void> {
             parts: responseParts,
           });
         }
+        const llmMs = Date.now() - llmStartedAt;
 
         replyText = finalResponseText.trim();
         if (!replyText && executedActions.length > 0) {
@@ -3210,6 +3296,7 @@ async function startServer(): Promise<void> {
           });
         }
 
+        const totalMs = Math.max(1, Date.now() - reqStartedAt);
         return res.json({
           ok: true,
           agentId,
@@ -3218,6 +3305,15 @@ async function startServer(): Promise<void> {
           answeredAt: new Date().toISOString(),
           actions: executedActions,
           authorized: allowWriteActions,
+          timing: {
+            totalMs,
+            authMs,
+            contextMs,
+            llmMs,
+            steps: stepsExecuted,
+            modelUsed,
+            transport: 'express',
+          },
           ...(serverSelfRepair ? { selfRepair: serverSelfRepair } : {}),
         });
       } catch (err) {

@@ -3,9 +3,11 @@ import {
   AlertCircle,
   ArrowUpRight,
   Bot,
+  Camera,
   CheckCircle2,
   ClipboardCheck,
   Headset,
+  ImagePlus,
   MessageSquareText,
   PackageSearch,
   RefreshCw,
@@ -17,17 +19,27 @@ import {
   User,
   Wifi,
   Wrench,
+  X,
 } from 'lucide-react';
 import { Modal } from '../ui/Modal';
+import { CameraCaptureModal } from './CameraCaptureModal';
 import {
   AGENT_CHAT_PROFILES,
+  AGENT_MODEL_OPTIONS,
+  type AgentModelId,
   getAgentChatProfile,
   sendAgentChatMessageWithSelfRepair,
 } from '../../services/agentChat';
 import { getSavedApiBaseUrl, saveApiBaseUrl } from '../../services/apiOrigin';
 import { buildStationSnapshots } from '../../services/deltaMonitor';
+import {
+  MAX_CHAT_ATTACHMENTS,
+  fileToChatAttachment,
+  formatAttachmentSize,
+} from '../../utils/chatImages';
 import type {
   ActiveModule,
+  AgentChatAttachment,
   AgentChatId,
   AgentChatMessage,
   AgentSelfRepairReport,
@@ -64,6 +76,24 @@ function formatMessageTime(iso: string): string {
     hour: '2-digit',
     minute: '2-digit',
   });
+}
+
+function formatLatency(ms?: number): string {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return '';
+  return ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(2)}s`;
+}
+
+function formatTimingTooltip(timing?: AgentChatMessage['timing']): string | undefined {
+  if (!timing) return undefined;
+  const parts: string[] = [`End-to-end: ${timing.totalMs}ms`];
+  if (typeof timing.authMs === 'number') parts.push(`Auth: ${timing.authMs}ms`);
+  if (typeof timing.contextMs === 'number') parts.push(`Context: ${timing.contextMs}ms`);
+  if (typeof timing.llmMs === 'number') parts.push(`Model: ${timing.llmMs}ms`);
+  if (timing.modelUsed) {
+    const stepText = typeof timing.steps === 'number' ? `, ${timing.steps} step${timing.steps === 1 ? '' : 's'}` : '';
+    parts.push(`${timing.modelUsed}${stepText}`);
+  }
+  return parts.join(' · ');
 }
 
 function renderInlineMarkdown(line: string): React.ReactNode[] {
@@ -170,11 +200,15 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
   onDataMutated,
 }) => {
   const [selectedAgentId, setSelectedAgentId] = useState<AgentChatId>(initialAgentId);
+  const [selectedModel, setSelectedModel] = useState<AgentModelId>('gemini-3.1-flash-lite');
   const [threads, setThreads] = useState<Partial<Record<AgentChatId, AgentChatMessage[]>>>(
     {}
   );
   const [draft, setDraft] = useState('');
+  const [stagedAttachments, setStagedAttachments] = useState<AgentChatAttachment[]>([]);
+  const [cameraOpen, setCameraOpen] = useState(false);
   const [sending, setSending] = useState(false);
+  const [elapsedMs, setElapsedMs] = useState(0);
   const [allowWriteActions, setAllowWriteActions] = useState(true);
   const [chatError, setChatError] = useState<string | null>(null);
   const [repairStatusText, setRepairStatusText] = useState<string | null>(null);
@@ -183,14 +217,17 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
   const [lastFailedTurn, setLastFailedTurn] = useState<{
     agentId: AgentChatId;
     text: string;
+    attachments?: AgentChatAttachment[];
     priorHistory: AgentChatMessage[];
   } | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (isOpen) {
       setSelectedAgentId(initialAgentId);
+      setStagedAttachments([]);
       setChatError(null);
       setRepairStatusText(null);
       setRepairReport(null);
@@ -230,9 +267,75 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [activeMessages.length, sending, selectedAgentId]);
 
+  useEffect(() => {
+    if (!sending) {
+      setElapsedMs(0);
+      return undefined;
+    }
+    const startedAt = performance.now();
+    const timer = window.setInterval(() => {
+      setElapsedMs(Math.round(performance.now() - startedAt));
+    }, 100);
+    return () => window.clearInterval(timer);
+  }, [sending]);
+
+  const appendAttachment = (attachment: AgentChatAttachment) => {
+    setStagedAttachments((prev) => {
+      if (prev.length >= MAX_CHAT_ATTACHMENTS) {
+        setChatError(`You can attach up to ${MAX_CHAT_ATTACHMENTS} photos per message.`);
+        return prev;
+      }
+      return [...prev, attachment];
+    });
+  };
+
+  const handleFilesSelected = async (files: FileList | File[] | null) => {
+    if (!files || files.length === 0) return;
+    const list = Array.from(files);
+    const availableSlots = MAX_CHAT_ATTACHMENTS - stagedAttachments.length;
+    if (availableSlots <= 0) {
+      setChatError(`You can attach up to ${MAX_CHAT_ATTACHMENTS} photos per message.`);
+      return;
+    }
+
+    setChatError(null);
+    const prepared: AgentChatAttachment[] = [];
+    for (const file of list.slice(0, availableSlots)) {
+      try {
+        prepared.push(await fileToChatAttachment(file));
+      } catch (err) {
+        setChatError(err instanceof Error ? err.message : 'Unable to prepare selected image.');
+      }
+    }
+    if (prepared.length > 0) {
+      setStagedAttachments((prev) => [...prev, ...prepared].slice(0, MAX_CHAT_ATTACHMENTS));
+    }
+    if (list.length > availableSlots) {
+      setChatError(`Attached first ${availableSlots} photo(s) (max ${MAX_CHAT_ATTACHMENTS} per turn).`);
+    }
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.items;
+    if (!items || items.length === 0) return;
+    const imageFiles: File[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (item.type && item.type.startsWith('image/')) {
+        const file = item.getAsFile();
+        if (file) imageFiles.push(file);
+      }
+    }
+    if (imageFiles.length > 0) {
+      e.preventDefault();
+      void handleFilesSelected(imageFiles);
+    }
+  };
+
   const handleSend = async (overrideText?: string) => {
     const text = (overrideText ?? draft).trim();
-    if (!text || sending) return;
+    const attachmentsToSend = overrideText ? [] : stagedAttachments;
+    if ((!text && attachmentsToSend.length === 0) || sending) return;
 
     const targetAgent = selectedAgentId;
     const priorHistory = threads[targetAgent] ?? [];
@@ -242,10 +345,12 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
       text,
       timestamp: new Date().toISOString(),
       agentId: targetAgent,
+      attachments: attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
     };
 
     if (!overrideText) {
       setDraft('');
+      setStagedAttachments([]);
     }
     setChatError(null);
     setRepairStatusText(null);
@@ -261,8 +366,10 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
       const { response, repairResult } = await sendAgentChatMessageWithSelfRepair({
         agentId: targetAgent,
         message: text,
+        attachments: attachmentsToSend,
         history: priorHistory,
         allowWriteActions,
+        model: selectedModel,
         onRepairProgress: (statusText) => setRepairStatusText(statusText),
       });
 
@@ -275,6 +382,7 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
           agentId: targetAgent,
           actions: response.actions,
           selfRepair: response.selfRepair,
+          timing: response.timing,
         };
         setThreads((prev) => ({
           ...prev,
@@ -294,6 +402,7 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
         setLastFailedTurn({
           agentId: targetAgent,
           text,
+          attachments: attachmentsToSend,
           priorHistory,
         });
       }
@@ -304,6 +413,7 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
       setLastFailedTurn({
         agentId: targetAgent,
         text,
+        attachments: attachmentsToSend,
         priorHistory,
       });
     } finally {
@@ -314,7 +424,7 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
 
   const handleRetry = async () => {
     if (!lastFailedTurn || sending) return;
-    const { agentId: targetAgent, text, priorHistory } = lastFailedTurn;
+    const { agentId: targetAgent, text, attachments, priorHistory } = lastFailedTurn;
     setChatError(null);
     setRepairStatusText(null);
     setRepairReport(null);
@@ -324,8 +434,10 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
       const { response, repairResult } = await sendAgentChatMessageWithSelfRepair({
         agentId: targetAgent,
         message: text,
+        attachments,
         history: priorHistory,
         allowWriteActions,
+        model: selectedModel,
         onRepairProgress: (statusText) => setRepairStatusText(statusText),
       });
 
@@ -338,6 +450,7 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
           agentId: targetAgent,
           actions: response.actions,
           selfRepair: response.selfRepair,
+          timing: response.timing,
         };
         setThreads((prev) => ({
           ...prev,
@@ -378,6 +491,7 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
       ...prev,
       [selectedAgentId]: [],
     }));
+    setStagedAttachments([]);
     setChatError(null);
     setRepairStatusText(null);
     setRepairReport(null);
@@ -385,6 +499,7 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
   };
 
   return (
+    <>
     <Modal
       isOpen={isOpen}
       onClose={onClose}
@@ -406,6 +521,7 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
             value={selectedAgentId}
             onChange={(e) => {
               setSelectedAgentId(e.target.value as AgentChatId);
+              setStagedAttachments([]);
               setChatError(null);
               setRepairStatusText(null);
               setRepairReport(null);
@@ -440,6 +556,7 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
                 type="button"
                 onClick={() => {
                   setSelectedAgentId(profile.id);
+                  setStagedAttachments([]);
                   setChatError(null);
                   setRepairStatusText(null);
                   setRepairReport(null);
@@ -513,6 +630,20 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <select
+                aria-label="Gemini Model"
+                value={selectedModel}
+                disabled={sending}
+                onChange={(e) => setSelectedModel(e.target.value as AgentModelId)}
+                className="px-2 py-1.5 text-xs font-medium rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200 focus:outline-none focus:ring-2 focus:ring-orange-500/40"
+              >
+                {AGENT_MODEL_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label} ({opt.hint})
+                  </option>
+                ))}
+              </select>
+
               <button
                 type="button"
                 disabled={sending}
@@ -640,12 +771,43 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
                           <span className="font-semibold">
                             {isUser ? operatorName || 'Operator' : activeProfile.shortName}
                           </span>
-                          <span className="font-mono tabular-nums">
+                          <span
+                            className="font-mono tabular-nums"
+                            title={!isUser ? formatTimingTooltip(msg.timing) : undefined}
+                          >
                             {formatMessageTime(msg.timestamp)}
+                            {!isUser && msg.timing?.totalMs
+                              ? ` · ${formatLatency(msg.timing.totalMs)}`
+                              : ''}
+                            {!isUser && msg.timing?.modelUsed
+                              ? ` · ${msg.timing.modelUsed.replace('gemini-', '')}`
+                              : ''}
                           </span>
                         </div>
+                        {isUser && msg.attachments && msg.attachments.length > 0 && (
+                          <div className="mb-2 flex flex-wrap gap-2">
+                            {msg.attachments.map((att) => (
+                              <div
+                                key={att.id}
+                                className="rounded-lg overflow-hidden border border-stone-700 dark:border-stone-300 bg-stone-800/40"
+                              >
+                                {att.previewUrl ? (
+                                  <img
+                                    src={att.previewUrl}
+                                    alt={att.name}
+                                    className="max-h-40 max-w-[220px] object-cover block"
+                                  />
+                                ) : (
+                                  <div className="px-2 py-1 text-[11px]">{att.name}</div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
                         {isUser ? (
-                          <div className="whitespace-pre-wrap break-words">{msg.text}</div>
+                          msg.text ? (
+                            <div className="whitespace-pre-wrap break-words">{msg.text}</div>
+                          ) : null
                         ) : (
                           renderFormattedChatText(msg.text)
                         )}
@@ -709,6 +871,11 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
                         </>
                       ) : (
                         <span>Checking live CMMS snapshot and composing reply...</span>
+                      )}
+                      {elapsedMs > 0 && (
+                        <span className="font-mono tabular-nums text-[11px] text-stone-400 dark:text-stone-500">
+                          {(elapsedMs / 1000).toFixed(1)}s
+                        </span>
                       )}
                     </div>
                   </div>
@@ -811,29 +978,121 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
               e.preventDefault();
               void handleSend();
             }}
-            className="p-3 border-t border-stone-200 dark:border-stone-800 bg-white dark:bg-stone-900 flex items-end gap-2"
+            className="p-3 border-t border-stone-200 dark:border-stone-800 bg-white dark:bg-stone-900 space-y-2"
           >
-            <textarea
-              ref={inputRef}
-              rows={2}
-              value={draft}
-              onChange={(e) => setDraft(e.target.value)}
-              onKeyDown={handleKeyDown}
-              disabled={sending}
-              placeholder={`Message ${activeProfile.name}... (Enter to send, Shift+Enter for new line)`}
-              className="flex-1 resize-none px-3 py-2 text-xs rounded-lg border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-950 text-stone-900 dark:text-stone-100 placeholder:text-stone-400 focus:outline-none focus:ring-2 focus:ring-orange-500/40 disabled:opacity-60"
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*"
+              multiple
+              onChange={(e) => {
+                void handleFilesSelected(e.target.files);
+                e.target.value = '';
+              }}
+              className="hidden"
             />
-            <button
-              type="submit"
-              disabled={sending || !draft.trim()}
-              className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold rounded-lg bg-orange-600 text-white hover:bg-orange-700 disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
-            >
-              <Send className="w-3.5 h-3.5" />
-              <span>{sending ? 'Sending...' : 'Send'}</span>
-            </button>
+
+            {stagedAttachments.length > 0 && (
+              <div className="flex flex-wrap gap-2">
+                {stagedAttachments.map((att) => (
+                  <div
+                    key={att.id}
+                    className="relative rounded-lg border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-800 overflow-hidden flex items-center gap-2 pr-7"
+                  >
+                    {att.previewUrl && (
+                      <img
+                        src={att.previewUrl}
+                        alt={att.name}
+                        className="w-10 h-10 object-cover shrink-0"
+                      />
+                    )}
+                    <div className="min-w-0 py-1">
+                      <div className="text-[11px] font-medium text-stone-800 dark:text-stone-200 max-w-[120px] truncate">
+                        {att.name}
+                      </div>
+                      {att.sizeBytes ? (
+                        <div className="text-[10px] font-mono text-stone-500 dark:text-stone-400">
+                          {formatAttachmentSize(att.sizeBytes)}
+                        </div>
+                      ) : null}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setStagedAttachments((prev) => prev.filter((item) => item.id !== att.id))
+                      }
+                      title="Remove photo"
+                      aria-label={`Remove ${att.name}`}
+                      className="absolute top-1 right-1 p-0.5 rounded bg-stone-200/80 dark:bg-stone-700 text-stone-600 dark:text-stone-200 hover:bg-rose-600 hover:text-white transition-colors"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={sending || stagedAttachments.length >= MAX_CHAT_ATTACHMENTS}
+                  onClick={() => fileInputRef.current?.click()}
+                  title="Upload photo from device"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium rounded-md border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-800 text-stone-700 dark:text-stone-200 hover:border-orange-400 dark:hover:border-orange-600 hover:text-orange-700 dark:hover:text-orange-300 disabled:opacity-45 transition-colors"
+                >
+                  <ImagePlus className="w-3.5 h-3.5 text-orange-600 dark:text-orange-400" />
+                  <span>Upload Photo</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={sending || stagedAttachments.length >= MAX_CHAT_ATTACHMENTS}
+                  onClick={() => setCameraOpen(true)}
+                  title="Capture photo with camera"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium rounded-md border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-800 text-stone-700 dark:text-stone-200 hover:border-orange-400 dark:hover:border-orange-600 hover:text-orange-700 dark:hover:text-orange-300 disabled:opacity-45 transition-colors"
+                >
+                  <Camera className="w-3.5 h-3.5 text-orange-600 dark:text-orange-400" />
+                  <span>Capture Photo</span>
+                </button>
+              </div>
+              {stagedAttachments.length > 0 && (
+                <span className="text-[11px] font-mono text-stone-500 dark:text-stone-400">
+                  {stagedAttachments.length}/{MAX_CHAT_ATTACHMENTS} photos
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-end gap-2">
+              <textarea
+                ref={inputRef}
+                rows={2}
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+                onPaste={handlePaste}
+                onKeyDown={handleKeyDown}
+                disabled={sending}
+                placeholder={`Message ${activeProfile.name} or attach a photo... (Enter to send)`}
+                className="flex-1 resize-none px-3 py-2 text-xs rounded-lg border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-950 text-stone-900 dark:text-stone-100 placeholder:text-stone-400 focus:outline-none focus:ring-2 focus:ring-orange-500/40 disabled:opacity-60"
+              />
+              <button
+                type="submit"
+                disabled={sending || (!draft.trim() && stagedAttachments.length === 0)}
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold rounded-lg bg-orange-600 text-white hover:bg-orange-700 disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>{sending ? 'Sending...' : 'Send'}</span>
+              </button>
+            </div>
           </form>
         </section>
       </div>
     </Modal>
+
+    <CameraCaptureModal
+      isOpen={cameraOpen}
+      onClose={() => setCameraOpen(false)}
+      onCapture={appendAttachment}
+    />
+    </>
   );
 };

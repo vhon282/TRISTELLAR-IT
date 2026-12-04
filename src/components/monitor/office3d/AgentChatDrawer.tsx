@@ -4,10 +4,12 @@ import {
   ArrowUpRight,
   BellRing,
   Bot,
+  Camera,
   CheckCircle2,
   ClipboardCheck,
   Cpu,
   Headset,
+  ImagePlus,
   MessageSquareText,
   PackageSearch,
   RefreshCw,
@@ -26,8 +28,15 @@ import {
   getAgentChatProfile,
   sendAgentChatMessageWithSelfRepair,
 } from '../../../services/agentChat';
+import {
+  MAX_CHAT_ATTACHMENTS,
+  fileToChatAttachment,
+  formatAttachmentSize,
+} from '../../../utils/chatImages';
+import { CameraCaptureModal } from '../../modals/CameraCaptureModal';
 import type {
   ActiveModule,
+  AgentChatAttachment,
   AgentChatId,
   AgentChatMessage,
   AgentSelfRepairReport,
@@ -39,12 +48,14 @@ interface AgentChatDrawerProps {
   agentId: AgentChatId;
   station: MonitorStationSnapshot | null;
   operatorName: string;
+  autoSendRequest?: { id: number; agentId: AgentChatId; prompt: string } | null;
   onClose: () => void;
   onSelectAgent?: (agentId: AgentChatId) => void;
   onOpenTriageModal?: (stationId: string) => void;
   onOpenModule?: (module: ActiveModule, subTab?: string) => void;
   onDataMutated?: () => Promise<void> | void;
   onTypingStateChange?: (agentId: string, isTyping: boolean) => void;
+  onReplyCompleted?: (agentId: string) => void;
 }
 
 const AGENT_ICONS: Record<AgentChatId, React.ReactNode> = {
@@ -64,6 +75,24 @@ function formatMessageTime(iso: string): string {
     hour: '2-digit',
     minute: '2-digit',
   });
+}
+
+function formatLatency(ms?: number): string {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return '';
+  return ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(2)}s`;
+}
+
+function formatTimingTooltip(timing?: AgentChatMessage['timing']): string | undefined {
+  if (!timing) return undefined;
+  const parts: string[] = [`End-to-end: ${timing.totalMs}ms`];
+  if (typeof timing.authMs === 'number') parts.push(`Auth: ${timing.authMs}ms`);
+  if (typeof timing.contextMs === 'number') parts.push(`Context: ${timing.contextMs}ms`);
+  if (typeof timing.llmMs === 'number') parts.push(`Model: ${timing.llmMs}ms`);
+  if (timing.modelUsed) {
+    const stepText = typeof timing.steps === 'number' ? `, ${timing.steps} step${timing.steps === 1 ? '' : 's'}` : '';
+    parts.push(`${timing.modelUsed}${stepText}`);
+  }
+  return parts.join(' · ');
 }
 
 function renderInlineMarkdown(line: string): React.ReactNode[] {
@@ -164,26 +193,49 @@ export const AgentChatDrawer: React.FC<AgentChatDrawerProps> = ({
   agentId,
   station,
   operatorName,
+  autoSendRequest = null,
   onClose,
   onOpenTriageModal,
   onOpenModule,
   onDataMutated,
   onTypingStateChange,
+  onReplyCompleted,
 }) => {
-  const [selectedModel, setSelectedModel] = useState<AgentModelId>('gemini-4-hydrogen');
+  const [selectedModel, setSelectedModel] = useState<AgentModelId>('gemini-3.1-flash-lite');
   const [allowWriteActions, setAllowWriteActions] = useState(true);
   const [threads, setThreads] = useState<Partial<Record<AgentChatId, AgentChatMessage[]>>>({});
   const [draft, setDraft] = useState('');
+  const [stagedAttachments, setStagedAttachments] = useState<AgentChatAttachment[]>([]);
+  const [cameraOpen, setCameraOpen] = useState(false);
   const [sending, setSending] = useState(false);
+  const [elapsedMs, setElapsedMs] = useState(0);
   const [chatError, setChatError] = useState<string | null>(null);
   const [repairStatusText, setRepairStatusText] = useState<string | null>(null);
   const [repairReport, setRepairReport] = useState<AgentSelfRepairReport | null>(null);
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const lastHandledAutoIdRef = useRef<number>(0);
 
   const activeProfile = useMemo(() => getAgentChatProfile(agentId), [agentId]);
   const activeMessages = threads[agentId] ?? [];
+
+  useEffect(() => {
+    if (!sending) {
+      setElapsedMs(0);
+      return undefined;
+    }
+    const startedAt = performance.now();
+    const timer = window.setInterval(() => {
+      setElapsedMs(Math.round(performance.now() - startedAt));
+    }, 100);
+    return () => window.clearInterval(timer);
+  }, [sending]);
+
+  useEffect(() => {
+    setStagedAttachments([]);
+  }, [agentId]);
 
   useEffect(() => {
     if (isOpen) {
@@ -209,9 +261,63 @@ export const AgentChatDrawer: React.FC<AgentChatDrawerProps> = ({
       ? 'bg-orange-500'
       : 'bg-emerald-500';
 
+  const appendAttachment = (attachment: AgentChatAttachment) => {
+    setStagedAttachments((prev) => {
+      if (prev.length >= MAX_CHAT_ATTACHMENTS) {
+        setChatError(`You can attach up to ${MAX_CHAT_ATTACHMENTS} photos per message.`);
+        return prev;
+      }
+      return [...prev, attachment];
+    });
+  };
+
+  const handleFilesSelected = async (files: FileList | File[] | null) => {
+    if (!files || files.length === 0) return;
+    const list = Array.from(files);
+    const availableSlots = MAX_CHAT_ATTACHMENTS - stagedAttachments.length;
+    if (availableSlots <= 0) {
+      setChatError(`You can attach up to ${MAX_CHAT_ATTACHMENTS} photos per message.`);
+      return;
+    }
+
+    setChatError(null);
+    const prepared: AgentChatAttachment[] = [];
+    for (const file of list.slice(0, availableSlots)) {
+      try {
+        prepared.push(await fileToChatAttachment(file));
+      } catch (err) {
+        setChatError(err instanceof Error ? err.message : 'Unable to prepare selected image.');
+      }
+    }
+    if (prepared.length > 0) {
+      setStagedAttachments((prev) => [...prev, ...prepared].slice(0, MAX_CHAT_ATTACHMENTS));
+    }
+    if (list.length > availableSlots) {
+      setChatError(`Attached first ${availableSlots} photo(s) (max ${MAX_CHAT_ATTACHMENTS} per turn).`);
+    }
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.items;
+    if (!items || items.length === 0) return;
+    const imageFiles: File[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (item.type && item.type.startsWith('image/')) {
+        const file = item.getAsFile();
+        if (file) imageFiles.push(file);
+      }
+    }
+    if (imageFiles.length > 0) {
+      e.preventDefault();
+      void handleFilesSelected(imageFiles);
+    }
+  };
+
   const handleSend = async (overrideText?: string) => {
     const text = (overrideText ?? draft).trim();
-    if (!text || sending) return;
+    const attachmentsToSend = overrideText ? [] : stagedAttachments;
+    if ((!text && attachmentsToSend.length === 0) || sending) return;
 
     const targetAgent = agentId;
     const priorHistory = threads[targetAgent] ?? [];
@@ -221,10 +327,12 @@ export const AgentChatDrawer: React.FC<AgentChatDrawerProps> = ({
       text,
       timestamp: new Date().toISOString(),
       agentId: targetAgent,
+      attachments: attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
     };
 
     if (!overrideText) {
       setDraft('');
+      setStagedAttachments([]);
     }
     setChatError(null);
     setRepairStatusText(null);
@@ -240,6 +348,7 @@ export const AgentChatDrawer: React.FC<AgentChatDrawerProps> = ({
       const { response, repairResult } = await sendAgentChatMessageWithSelfRepair({
         agentId: targetAgent,
         message: text,
+        attachments: attachmentsToSend,
         history: priorHistory,
         allowWriteActions,
         model: selectedModel,
@@ -255,11 +364,13 @@ export const AgentChatDrawer: React.FC<AgentChatDrawerProps> = ({
           agentId: targetAgent,
           actions: response.actions,
           selfRepair: response.selfRepair,
+          timing: response.timing,
         };
         setThreads((prev) => ({
           ...prev,
           [targetAgent]: [...(prev[targetAgent] ?? []), replyMsg],
         }));
+        onReplyCompleted?.(targetAgent);
         if (response.actions && response.actions.length > 0) {
           void onDataMutated?.();
         }
@@ -283,8 +394,18 @@ export const AgentChatDrawer: React.FC<AgentChatDrawerProps> = ({
     }
   };
 
+  useEffect(() => {
+    if (!isOpen || !autoSendRequest) return;
+    if (autoSendRequest.id <= lastHandledAutoIdRef.current) return;
+    if (autoSendRequest.agentId !== agentId) return;
+    if (sending) return;
+    lastHandledAutoIdRef.current = autoSendRequest.id;
+    void handleSend(autoSendRequest.prompt);
+  }, [isOpen, autoSendRequest, agentId, sending]);
+
   return (
-    <aside
+    <>
+      <aside
       aria-label="Agent Chat Drawer"
       className={`absolute top-0 right-0 bottom-0 z-30 w-full sm:w-[400px] max-w-full bg-[#0c1322] border-l border-slate-700/90 shadow-2xl flex flex-col transition-transform duration-200 ease-out ${
         isOpen ? 'translate-x-0' : 'translate-x-full pointer-events-none'
@@ -461,12 +582,43 @@ export const AgentChatDrawer: React.FC<AgentChatDrawerProps> = ({
                       <span className="font-semibold">
                         {isUser ? operatorName || 'Operator' : activeProfile.shortName}
                       </span>
-                      <span className="font-mono tabular-nums">
+                      <span
+                        className="font-mono tabular-nums"
+                        title={!isUser ? formatTimingTooltip(msg.timing) : undefined}
+                      >
                         {formatMessageTime(msg.timestamp)}
+                        {!isUser && msg.timing?.totalMs ? ` · ${formatLatency(msg.timing.totalMs)}` : ''}
+                        {!isUser && msg.timing?.modelUsed
+                          ? ` · ${msg.timing.modelUsed.replace('gemini-', '')}`
+                          : ''}
                       </span>
                     </div>
+                    {isUser && msg.attachments && msg.attachments.length > 0 && (
+                      <div className="mb-1.5 flex flex-wrap gap-1.5">
+                        {msg.attachments.map((att) => (
+                          <div
+                            key={att.id}
+                            className="rounded-lg overflow-hidden border border-cyan-400/50 bg-slate-950/50"
+                          >
+                            {att.previewUrl ? (
+                              <img
+                                src={att.previewUrl}
+                                alt={att.name}
+                                className="max-h-36 max-w-[200px] object-cover block"
+                              />
+                            ) : (
+                              <div className="px-2 py-1 text-[10px] text-cyan-100">
+                                {att.name}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
                     {isUser ? (
-                      <div className="whitespace-pre-wrap break-words">{msg.text}</div>
+                      msg.text ? (
+                        <div className="whitespace-pre-wrap break-words">{msg.text}</div>
+                      ) : null
                     ) : (
                       renderFormattedChatText(msg.text)
                     )}
@@ -497,9 +649,18 @@ export const AgentChatDrawer: React.FC<AgentChatDrawerProps> = ({
             })}
 
             {sending && (
-              <div className="flex items-center gap-2 px-3 py-2 rounded-lg border border-slate-800 bg-slate-900 text-xs text-slate-300">
-                <RefreshCw className="w-3.5 h-3.5 text-cyan-400 animate-spin shrink-0" />
-                <span>{repairStatusText || `${activeProfile.shortName} is thinking...`}</span>
+              <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border border-slate-800 bg-slate-900 text-xs text-slate-300">
+                <div className="flex items-center gap-2 min-w-0">
+                  <RefreshCw className="w-3.5 h-3.5 text-cyan-400 animate-spin shrink-0" />
+                  <span className="truncate">
+                    {repairStatusText || `${activeProfile.shortName} is thinking...`}
+                  </span>
+                </div>
+                {elapsedMs > 0 && (
+                  <span className="font-mono tabular-nums text-[11px] text-slate-400 shrink-0">
+                    {(elapsedMs / 1000).toFixed(1)}s
+                  </span>
+                )}
               </div>
             )}
 
@@ -525,8 +686,90 @@ export const AgentChatDrawer: React.FC<AgentChatDrawerProps> = ({
           e.preventDefault();
           void handleSend();
         }}
-        className="p-3 border-t border-slate-800 bg-[#0f172a] shrink-0"
+        className="p-3 border-t border-slate-800 bg-[#0f172a] space-y-2 shrink-0"
       >
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/*"
+          multiple
+          onChange={(e) => {
+            void handleFilesSelected(e.target.files);
+            e.target.value = '';
+          }}
+          className="hidden"
+        />
+
+        {stagedAttachments.length > 0 && (
+          <div className="flex flex-wrap gap-2">
+            {stagedAttachments.map((att) => (
+              <div
+                key={att.id}
+                className="relative group rounded-lg border border-slate-700 bg-slate-900 overflow-hidden flex items-center gap-1.5 pr-6"
+              >
+                {att.previewUrl && (
+                  <img
+                    src={att.previewUrl}
+                    alt={att.name}
+                    className="w-10 h-10 object-cover shrink-0"
+                  />
+                )}
+                <div className="min-w-0 py-1">
+                  <div className="text-[10px] font-medium text-slate-200 max-w-[90px] truncate">
+                    {att.name}
+                  </div>
+                  {att.sizeBytes ? (
+                    <div className="text-[9px] font-mono text-slate-400">
+                      {formatAttachmentSize(att.sizeBytes)}
+                    </div>
+                  ) : null}
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setStagedAttachments((prev) => prev.filter((item) => item.id !== att.id))
+                  }
+                  title="Remove photo"
+                  aria-label={`Remove ${att.name}`}
+                  className="absolute top-1 right-1 p-0.5 rounded bg-slate-800/90 text-slate-300 hover:text-white hover:bg-rose-600 transition-colors"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={sending || stagedAttachments.length >= MAX_CHAT_ATTACHMENTS}
+              onClick={() => fileInputRef.current?.click()}
+              title="Upload photo from device"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-slate-700 bg-slate-900 text-slate-200 hover:border-cyan-500/60 hover:text-cyan-200 disabled:opacity-45 text-[11px] font-medium transition-colors"
+            >
+              <ImagePlus className="w-3.5 h-3.5 text-cyan-400" />
+              <span>Upload Photo</span>
+            </button>
+            <button
+              type="button"
+              disabled={sending || stagedAttachments.length >= MAX_CHAT_ATTACHMENTS}
+              onClick={() => setCameraOpen(true)}
+              title="Capture photo with camera"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-slate-700 bg-slate-900 text-slate-200 hover:border-cyan-500/60 hover:text-cyan-200 disabled:opacity-45 text-[11px] font-medium transition-colors"
+            >
+              <Camera className="w-3.5 h-3.5 text-cyan-400" />
+              <span>Capture</span>
+            </button>
+          </div>
+          {stagedAttachments.length > 0 && (
+            <span className="text-[10px] font-mono text-slate-400">
+              {stagedAttachments.length}/{MAX_CHAT_ATTACHMENTS} photos
+            </span>
+          )}
+        </div>
+
         <div className="flex items-end gap-2">
           <textarea
             ref={inputRef}
@@ -534,18 +777,19 @@ export const AgentChatDrawer: React.FC<AgentChatDrawerProps> = ({
             value={draft}
             disabled={sending}
             onChange={(e) => setDraft(e.target.value)}
+            onPaste={handlePaste}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
                 void handleSend();
               }
             }}
-            placeholder={`Ask ${activeProfile.shortName} or issue a CMMS command...`}
+            placeholder={`Ask ${activeProfile.shortName}, attach a photo, or issue a command...`}
             className="flex-1 resize-none rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500 disabled:opacity-60"
           />
           <button
             type="submit"
-            disabled={sending || !draft.trim()}
+            disabled={sending || (!draft.trim() && stagedAttachments.length === 0)}
             className="h-[52px] px-3.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 disabled:opacity-45 text-slate-950 font-semibold text-xs inline-flex items-center justify-center gap-1.5 transition-colors shrink-0"
           >
             <Send className="w-3.5 h-3.5" />
@@ -554,5 +798,12 @@ export const AgentChatDrawer: React.FC<AgentChatDrawerProps> = ({
         </div>
       </form>
     </aside>
+
+    <CameraCaptureModal
+      isOpen={cameraOpen}
+      onClose={() => setCameraOpen(false)}
+      onCapture={appendAttachment}
+    />
+    </>
   );
 };

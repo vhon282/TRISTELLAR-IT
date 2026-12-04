@@ -352,6 +352,7 @@ export interface CmmsDatabase {
 
 export type ActiveModule =
   | 'dashboard'
+  | 'ai-office'
   | 'assets'
   | 'maintenance'
   | 'parts'
@@ -471,6 +472,26 @@ export interface AgentSelfRepairReport {
   checksRun: string[];
 }
 
+export interface AgentChatTiming {
+  totalMs: number;
+  serverTotalMs?: number;
+  authMs?: number;
+  contextMs?: number;
+  llmMs?: number;
+  steps?: number;
+  modelUsed?: string;
+  transport?: 'express' | 'edge';
+}
+
+export interface AgentChatAttachment {
+  id: string;
+  name: string;
+  mimeType: 'image/jpeg' | 'image/png' | 'image/webp' | 'image/gif';
+  dataBase64: string;
+  previewUrl?: string;
+  sizeBytes?: number;
+}
+
 export interface AgentChatMessage {
   id: string;
   role: AgentChatRole;
@@ -480,6 +501,8 @@ export interface AgentChatMessage {
   error?: boolean;
   actions?: AgentExecutedAction[];
   selfRepair?: AgentSelfRepairReport;
+  timing?: AgentChatTiming;
+  attachments?: AgentChatAttachment[];
 }
 
 export interface AgentChatResponse {
@@ -491,4 +514,5 @@ export interface AgentChatResponse {
   actions?: AgentExecutedAction[];
   authorized?: boolean;
   selfRepair?: AgentSelfRepairReport;
+  timing?: AgentChatTiming;
 }

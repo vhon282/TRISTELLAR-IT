@@ -1083,6 +1083,7 @@ Deno.serve(async (req: Request) => {
     return new Response('ok', { headers: CORS_HEADERS });
   }
 
+  const reqStartedAt = Date.now();
   try {
     const supabaseUrl = Deno.env.get('SUPABASE_URL') || '';
     const supabaseAnonKey = Deno.env.get('SUPABASE_ANON_KEY') || '';
@@ -1105,7 +1106,9 @@ Deno.serve(async (req: Request) => {
       auth: { persistSession: false, autoRefreshToken: false },
     });
 
+    const authStartedAt = Date.now();
     const { data: userData, error: authErr } = await dbClient.auth.getUser();
+    const authMs = Date.now() - authStartedAt;
     if (authErr || !userData.user) {
       return jsonResponse({ error: 'Unauthorized: invalid or expired Supabase session.' }, 401);
     }
@@ -1124,6 +1127,7 @@ Deno.serve(async (req: Request) => {
       history?: unknown;
       allowWriteActions?: unknown;
       model?: unknown;
+      attachments?: unknown;
     };
 
     const ALLOWED_CHAT_MODELS = [
@@ -1136,7 +1140,7 @@ Deno.serve(async (req: Request) => {
       requestedModelRaw as (typeof ALLOWED_CHAT_MODELS)[number]
     )
       ? requestedModelRaw
-      : 'gemini-4-hydrogen';
+      : 'gemini-3.1-flash-lite';
 
     const rawAgent = String(body.agentId || body.agent || 'all').trim() as AgentChatId;
     const agentId: AgentChatId = Object.prototype.hasOwnProperty.call(AGENT_PERSONAS, rawAgent)
@@ -1145,10 +1149,39 @@ Deno.serve(async (req: Request) => {
     const persona = AGENT_PERSONAS[agentId];
     const allowWriteActions = body.allowWriteActions !== false;
 
-    const userMessage = typeof body.message === 'string' ? body.message.trim().slice(0, 1500) : '';
-    if (!userMessage) {
-      return jsonResponse({ error: 'Message cannot be empty.' }, 400);
+    const ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
+    const rawAttachments = Array.isArray(body.attachments) ? body.attachments.slice(0, 3) : [];
+    const validatedAttachments: Array<{ mimeType: string; dataBase64: string }> = [];
+    for (const item of rawAttachments) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as { mimeType?: unknown; dataBase64?: unknown };
+      const mime = typeof rec.mimeType === 'string' ? rec.mimeType.trim().toLowerCase() : '';
+      let b64 = typeof rec.dataBase64 === 'string' ? rec.dataBase64.trim() : '';
+      if (b64.startsWith('data:')) {
+        const commaIdx = b64.indexOf(',');
+        b64 = commaIdx >= 0 ? b64.slice(commaIdx + 1) : '';
+      }
+      if (
+        !ALLOWED_IMAGE_MIMES.has(mime) ||
+        !b64 ||
+        b64.length > 4_500_000 ||
+        !/^[A-Za-z0-9+/=]+$/.test(b64)
+      ) {
+        return jsonResponse(
+          { error: 'Invalid image attachment. Upload a valid JPEG, PNG, WEBP, or GIF photo under 3 MB.' },
+          400
+        );
+      }
+      validatedAttachments.push({ mimeType: mime, dataBase64: b64 });
     }
+
+    const rawUserMessage = typeof body.message === 'string' ? body.message.trim().slice(0, 1500) : '';
+    if (!rawUserMessage && validatedAttachments.length === 0) {
+      return jsonResponse({ error: 'Message or photo attachment is required.' }, 400);
+    }
+    const userMessage =
+      rawUserMessage ||
+      'Analyze the attached photo(s) in the context of TRISTELLAR IT CMMS (hardware condition, asset tags, error screens, parts, or maintenance).';
 
     const rawHistory = Array.isArray(body.history) ? body.history : [];
     const formattedHistory: Content[] = rawHistory
@@ -1161,6 +1194,7 @@ Deno.serve(async (req: Request) => {
       })
       .filter((item) => Boolean(item.parts?.[0]?.text));
 
+    const contextStartedAt = Date.now();
     const [stateRes, deltasRes] = await Promise.all([
       dbClient.from('cmms_state').select('payload, updated_at').eq('id', 1).maybeSingle(),
       dbClient
@@ -1169,6 +1203,7 @@ Deno.serve(async (req: Request) => {
         .order('detected_at', { ascending: false })
         .limit(15),
     ]);
+    const contextMs = Date.now() - contextStartedAt;
 
     const payload =
       stateRes.data?.payload && typeof stateRes.data.payload === 'object'
@@ -1269,13 +1304,25 @@ Deno.serve(async (req: Request) => {
       },
     ];
 
+    const userParts: Content['parts'] = [
+      ...validatedAttachments.map((att) => ({
+        inlineData: {
+          mimeType: att.mimeType,
+          data: att.dataBase64,
+        },
+      })),
+      { text: userMessage },
+    ];
+
     const contents: Content[] = [
       ...formattedHistory,
-      { role: 'user', parts: [{ text: userMessage }] },
+      { role: 'user', parts: userParts },
     ];
 
     const executedActions: AgentExecutedAction[] = [];
     let finalResponseText = '';
+    let modelUsed = selectedModel;
+    let stepsExecuted = 0;
     let serverSelfRepair: {
       repaired: boolean;
       errorCategory: 'transient_model';
@@ -1285,10 +1332,13 @@ Deno.serve(async (req: Request) => {
       checksRun: string[];
     } | undefined;
 
+    const llmStartedAt = Date.now();
     for (let step = 0; step < 6; step++) {
+      stepsExecuted = step + 1;
       const useFastFallbackDirectly =
         selectedModel === 'gemini-4-hydrogen' && Date.now() < primaryModelCooldownUntil;
       const targetModel = useFastFallbackDirectly ? 'gemini-3.1-flash-lite' : selectedModel;
+      modelUsed = targetModel;
       let stepResponse;
       if (targetModel !== 'gemini-4-hydrogen') {
         try {
@@ -1304,6 +1354,7 @@ Deno.serve(async (req: Request) => {
           if (lower.includes('429') || lower.includes('quota') || lower.includes('resource_exhausted') || lower.includes('api key')) {
             throw explicitErr;
           }
+          modelUsed = 'gemini-3.1-flash-lite';
           stepResponse = await ai.models.generateContent({
             model: 'gemini-3.1-flash-lite',
             contents: contents.slice(-4),
@@ -1318,6 +1369,7 @@ Deno.serve(async (req: Request) => {
             config: {
               systemInstruction,
               tools: activeTools,
+              abortSignal: AbortSignal.timeout(15000),
               thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
             },
           });
@@ -1329,6 +1381,7 @@ Deno.serve(async (req: Request) => {
           }
           primaryModelCooldownUntil = Date.now() + PRIMARY_MODEL_COOLDOWN_MS;
           const trimmedContents = contents.slice(-4);
+          modelUsed = 'gemini-3.1-flash-lite';
           stepResponse = await ai.models.generateContent({
             model: 'gemini-3.1-flash-lite',
             contents: trimmedContents,
@@ -1351,9 +1404,10 @@ Deno.serve(async (req: Request) => {
       if (functionCalls.length === 0) {
         finalResponseText = (stepResponse.text || '').trim();
         if (!finalResponseText && step === 0) {
+          modelUsed = 'gemini-3.1-flash-lite';
           const fallbackRes = await ai.models.generateContent({
             model: 'gemini-3.1-flash-lite',
-            contents: [{ role: 'user', parts: [{ text: userMessage }] }],
+            contents: [{ role: 'user', parts: userParts }],
             config: { systemInstruction },
           });
           finalResponseText = (fallbackRes.text || '').trim();
@@ -1407,6 +1461,7 @@ Deno.serve(async (req: Request) => {
 
       contents.push({ role: 'user', parts: responseParts });
     }
+    const llmMs = Date.now() - llmStartedAt;
 
     const reply =
       finalResponseText ||
@@ -1426,6 +1481,15 @@ Deno.serve(async (req: Request) => {
       answeredAt: new Date().toISOString(),
       actions: executedActions,
       authorized: allowWriteActions,
+      timing: {
+        totalMs: Math.max(1, Date.now() - reqStartedAt),
+        authMs,
+        contextMs,
+        llmMs,
+        steps: stepsExecuted,
+        modelUsed,
+        transport: 'edge',
+      },
       ...(serverSelfRepair ? { selfRepair: serverSelfRepair } : {}),
     });
   } catch (err) {

@@ -32,6 +32,7 @@ interface UnifiedCalendarViewProps {
 
 const MODULE_LABELS: Record<ActiveModule, string> = {
   dashboard: 'Dashboard',
+  'ai-office': 'AI Agent Office',
   assets: 'Asset Registry',
   maintenance: 'Preventive Maint.',
   parts: 'Parts & Disposal',
