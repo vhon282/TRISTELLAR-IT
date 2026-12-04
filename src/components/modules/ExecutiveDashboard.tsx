@@ -52,6 +52,8 @@ interface ExecutiveDashboardProps {
   onTriggerDeltaSync?: () => void;
   onOpenDeltaAlertsForStation?: (stationId: string | null) => void;
   onOpenAgentChat?: (agentId?: string) => void;
+  operatorName?: string;
+  onDataMutated?: () => Promise<void> | void;
 }
 
 export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
@@ -70,6 +72,8 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
   onTriggerDeltaSync,
   onOpenDeltaAlertsForStation,
   onOpenAgentChat,
+  operatorName,
+  onDataMutated,
 }) => {
   const [selectedQuarter, setSelectedQuarter] = useState<'ALL' | Quarter>('ALL');
   const [selectedYear, setSelectedYear] = useState<'ALL' | number>('ALL');
@@ -420,6 +424,9 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
           syncing={deltaSyncing}
           onTriggerSync={onTriggerDeltaSync}
           onOpenAgentChat={onOpenAgentChat}
+          operatorName={operatorName}
+          onOpenModule={onNavigate}
+          onDataMutated={onDataMutated}
           onOpenAllAlerts={
             onOpenDeltaAlertsForStation
               ? () => onOpenDeltaAlertsForStation(null)

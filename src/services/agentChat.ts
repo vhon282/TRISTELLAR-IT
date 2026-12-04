@@ -126,6 +126,21 @@ export const AGENT_CHAT_PROFILES: AgentChatProfile[] = [
   },
 ];
 
+export type AgentModelId =
+  | 'gemini-4-hydrogen'
+  | 'gemini-3.1-flash-lite'
+  | 'gemini-2.5-flash';
+
+export const AGENT_MODEL_OPTIONS: Array<{
+  id: AgentModelId;
+  label: string;
+  hint: string;
+}> = [
+  { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', hint: 'Balanced' },
+  { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash Lite', hint: 'Fast' },
+  { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', hint: 'Standard' },
+];
+
 export function getAgentChatProfile(agentId: AgentChatId): AgentChatProfile {
   return (
     AGENT_CHAT_PROFILES.find((profile) => profile.id === agentId) ||
@@ -158,6 +173,7 @@ async function invokeAgentChatEdgeFunction(params: {
   message: string;
   compactHistory: { role: 'user' | 'model'; text: string }[];
   allowWriteActions: boolean;
+  model?: AgentModelId;
 }): Promise<AgentChatResponse> {
   const supabase = getSupabaseClient();
   const { data, error } = await supabase.functions.invoke('agent-chat', {
@@ -167,6 +183,7 @@ async function invokeAgentChatEdgeFunction(params: {
       message: params.message,
       history: params.compactHistory,
       allowWriteActions: params.allowWriteActions,
+      model: params.model,
     },
   });
 
@@ -205,6 +222,7 @@ export async function sendAgentChatMessage(params: {
   history: AgentChatMessage[];
   allowWriteActions?: boolean;
   compactHistoryLimit?: number;
+  model?: AgentModelId;
 }): Promise<AgentChatResponse> {
   const supabase = getSupabaseClient();
   const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
@@ -229,6 +247,7 @@ export async function sendAgentChatMessage(params: {
         message: params.message,
         compactHistory,
         allowWriteActions,
+        model: params.model,
       });
     } catch (edgeErr) {
       const edgeMsg =
@@ -257,6 +276,7 @@ export async function sendAgentChatMessage(params: {
           message: params.message,
           history: compactHistory,
           allowWriteActions,
+          model: params.model,
         }),
       });
       const ct = attempt.headers.get('content-type') || '';
@@ -279,6 +299,7 @@ export async function sendAgentChatMessage(params: {
         message: params.message,
         compactHistory,
         allowWriteActions,
+        model: params.model,
       });
     } catch (edgeErr) {
       if (res && res.status >= 500) {
@@ -306,6 +327,7 @@ export async function sendAgentChatMessageWithSelfRepair(params: {
   message: string;
   history: AgentChatMessage[];
   allowWriteActions?: boolean;
+  model?: AgentModelId;
   onRepairProgress?: (statusText: string) => void;
 }): Promise<{ response?: AgentChatResponse; repairResult?: SelfRepairResult }> {
   try {

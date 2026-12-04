@@ -14,6 +14,7 @@ import {
   Wifi,
 } from 'lucide-react';
 import type {
+  ActiveModule,
   CmmsDelta,
   MonitorState,
   MonitorStationSnapshot,
@@ -36,10 +37,13 @@ interface DeltaStationBoardProps {
   syncing?: boolean;
   defaultViewMode?: StationBoardViewMode;
   hideViewToggle?: boolean;
+  operatorName?: string;
   onSelectStation: (stationId: string) => void;
   onTriggerSync?: () => void;
   onOpenAllAlerts?: () => void;
   onOpenAgentChat?: (agentId?: string) => void;
+  onOpenModule?: (module: ActiveModule, subTab?: string) => void;
+  onDataMutated?: () => Promise<void> | void;
 }
 
 const STATION_ICONS: Record<string, React.ReactNode> = {
@@ -114,10 +118,13 @@ export const DeltaStationBoard: React.FC<DeltaStationBoardProps> = ({
   syncing = false,
   defaultViewMode = '3d',
   hideViewToggle = false,
+  operatorName,
   onSelectStation,
   onTriggerSync,
   onOpenAllAlerts,
   onOpenAgentChat,
+  onOpenModule,
+  onDataMutated,
 }) => {
   const [viewMode, setViewMode] = useState<StationBoardViewMode>(defaultViewMode);
 
@@ -195,7 +202,7 @@ export const DeltaStationBoard: React.FC<DeltaStationBoardProps> = ({
                 }`}
               >
                 <Box className="w-3.5 h-3.5" />
-                <span>2D RPG Office</span>
+                <span>3D Isometric HQ</span>
               </button>
               <button
                 type="button"
@@ -277,8 +284,8 @@ export const DeltaStationBoard: React.FC<DeltaStationBoardProps> = ({
       ) : viewMode === '3d' ? (
         <Suspense
           fallback={
-            <div className="h-[380px] rounded-xl border border-stone-800 bg-[#0f1623] flex items-center justify-center text-xs text-stone-400">
-              Loading 2D RPG IT Operations Office...
+            <div className="h-[470px] rounded-xl border border-slate-800 bg-[#0b1220] flex items-center justify-center text-xs text-slate-400">
+              Loading 3D Isometric Agent HQ...
             </div>
           }
         >
@@ -288,8 +295,11 @@ export const DeltaStationBoard: React.FC<DeltaStationBoardProps> = ({
             selectedStationId={selectedStationId}
             deltaSyncing={syncing}
             compact={compact}
+            operatorName={operatorName}
             onSelectStation={onSelectStation}
             onTriggerSync={onTriggerSync}
+            onOpenModule={onOpenModule}
+            onDataMutated={onDataMutated}
           />
         </Suspense>
       ) : (

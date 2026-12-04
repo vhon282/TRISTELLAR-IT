@@ -1,25 +1,62 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import {
-  ArrowRight,
   ChevronDown,
   ChevronUp,
   Compass,
+  Crosshair,
   Maximize2,
   Minimize2,
+  MessageSquare,
+  Move,
   RefreshCw,
   RotateCcw,
+  Sparkles,
   Users,
+  Wrench,
 } from 'lucide-react';
 import type {
+  ActiveModule,
+  AgentChatId,
   CmmsDelta,
   MonitorState,
   MonitorStationSnapshot,
-  StationLiveStatus,
 } from '../../types/cmms';
+import { buildStationSnapshots } from '../../services/deltaMonitor';
+import { AgentChatDrawer } from './office3d/AgentChatDrawer';
 import {
-  MONITOR_STATIONS,
-  buildStationSnapshots,
-} from '../../services/deltaMonitor';
+  type AgentRig,
+  type ServerRackRig,
+  type SyncCoreRig,
+  createAgentMesh,
+  createConferenceTableGroup,
+  createEspressoCounterGroup,
+  createLoungeCoffeeTableGroup,
+  createPlantGroup,
+  createServerRackGroup,
+  createSofaGroup,
+  createSyncCoreGroup,
+  createWorkstationGroup,
+} from './office3d/officeBuilders';
+import {
+  AGENT_CONFIGS,
+  type AgentActivityStatus,
+  type AgentOfficeConfig,
+  CAMERA_PRESETS,
+  type CameraPresetId,
+  type OfficeLayoutPositions,
+  buildWorldWaypoints,
+  clampOfficePos,
+  createServerTileTexture,
+  createWhiteboardTexture,
+  createWoodFloorTexture,
+  createWovenRugTexture,
+  getDefaultLayoutPositions,
+  loadSavedOfficeLayout,
+  saveOfficeLayout,
+} from './office3d/officeConfig';
 
 interface DeltaOffice3DProps {
   deltas: CmmsDelta[];
@@ -27,912 +64,53 @@ interface DeltaOffice3DProps {
   selectedStationId?: string | null;
   deltaSyncing?: boolean;
   compact?: boolean;
+  operatorName?: string;
   onSelectStation: (stationId: string) => void;
   onTriggerSync?: () => void;
+  onOpenModule?: (module: ActiveModule, subTab?: string) => void;
+  onDataMutated?: () => Promise<void> | void;
 }
 
-type CameraPresetId = 'isometric' | 'standup' | 'server' | 'lounge' | 'synccore';
-
-interface CameraPreset {
-  id: CameraPresetId;
-  label: string;
-  /** Normalized center X (0..SCENE_W) */
-  centerX: number;
-  /** Normalized center Y (0..SCENE_H) */
-  centerY: number;
-  /** Zoom multiplier relative to fit-to-viewport scale */
-  zoom: number;
-}
-
-type AgentActivityKind =
-  | 'typing'
-  | 'checking_core'
-  | 'running_tests'
-  | 'thinking'
-  | 'writing_board'
-  | 'coffee_break'
-  | 'visit_standup';
-
-interface StationPixelLayout {
-  stationId: string;
-  agentName: string;
-  nameplate: string;
-  deskX: number;
-  deskY: number;
-  seatX: number;
-  seatY: number;
-  standupX: number;
-  standupY: number;
-  syncX: number;
-  syncY: number;
-  shirtMain: string;
-  shirtShade: string;
-  hairColor: string;
-  skinColor: string;
-  accentHex: string;
-  propType: 'dual_monitor' | 'qa_bench' | 'headset' | 'parts_tray' | 'wifi_ap' | 'comms_desk';
-  hasGlasses?: boolean;
-  hasCap?: boolean;
-  hasHeadset?: boolean;
-}
-
-interface AgentSimState {
-  layout: StationPixelLayout;
+interface AgentSimRuntime {
+  config: AgentOfficeConfig;
+  rig: AgentRig;
   x: number;
-  y: number;
+  z: number;
+  rotY: number;
   waypoints: Array<[number, number]>;
   waypointIdx: number;
-  facing: 'down' | 'up' | 'left' | 'right';
-  activity: AgentActivityKind;
+  destinationKind: 'desk' | 'standup' | 'synccore';
+  activity: AgentActivityStatus;
   bubbleText: string;
-  bubbleKind: 'speech' | 'thought' | 'none';
-  activityDetail: string;
-  nextSwitchAt: number;
-  lastForcedMode: string;
-  collabPartnerId: string | null;
-  phaseSeed: number;
+  nextRoutineAt: number;
 }
 
-interface HitBox {
-  id: string;
-  kind: 'agent' | 'synccore' | 'standup' | 'lounge';
-  label: string;
-  detail: string;
-  statusText: string;
-  statusColor: string;
-  /** Screen CSS pixel rect relative to canvas */
-  sx: number;
-  sy: number;
-  sw: number;
-  sh: number;
-}
-
-const SCENE_W = 480;
-const SCENE_H = 280;
-
-const SYNC_CORE_POS = { x: 84, y: 214, w: 48, h: 36 };
-const STANDUP_TABLE_POS = { x: 84, y: 80 };
-const LOUNGE_CENTER_POS = { x: 416, y: 204 };
-
-const CAMERA_PRESETS: CameraPreset[] = [
-  { id: 'isometric', label: 'HQ Isometric', centerX: 240, centerY: 140, zoom: 1.0 },
-  { id: 'standup', label: 'Stand-Up', centerX: 112, centerY: 88, zoom: 1.85 },
-  { id: 'server', label: 'Server Room', centerX: 98, centerY: 206, zoom: 1.85 },
-  { id: 'lounge', label: 'Ops Lounge', centerX: 404, centerY: 186, zoom: 1.85 },
-  { id: 'synccore', label: 'Sync Core', centerX: 84, centerY: 214, zoom: 2.35 },
-];
-
-const STATION_PIXEL_LAYOUTS: StationPixelLayout[] = [
-  {
-    stationId: 'assets-fleet',
-    agentName: 'Asset & Fleet',
-    nameplate: 'ASSETS',
-    deskX: 196,
-    deskY: 72,
-    seatX: 196,
-    seatY: 94,
-    standupX: 60,
-    standupY: 72,
-    syncX: 114,
-    syncY: 204,
-    shirtMain: '#ea580c',
-    shirtShade: '#9a3412',
-    hairColor: '#1e1b18',
-    skinColor: '#f1c29b',
-    accentHex: '#38bdf8',
-    propType: 'dual_monitor',
-  },
-  {
-    stationId: 'preventive-maint',
-    agentName: 'QA_AGENT',
-    nameplate: 'QA_AGENT',
-    deskX: 274,
-    deskY: 72,
-    seatX: 274,
-    seatY: 94,
-    standupX: 84,
-    standupY: 56,
-    syncX: 114,
-    syncY: 224,
-    shirtMain: '#d97706',
-    shirtShade: '#92400e',
-    hairColor: '#451a03',
-    skinColor: '#e6b087',
-    accentHex: '#4ade80',
-    propType: 'qa_bench',
-    hasGlasses: true,
-  },
-  {
-    stationId: 'helpdesk-triage',
-    agentName: 'Helpdesk',
-    nameplate: 'HELPDESK',
-    deskX: 352,
-    deskY: 72,
-    seatX: 352,
-    seatY: 94,
-    standupX: 110,
-    standupY: 72,
-    syncX: 132,
-    syncY: 198,
-    shirtMain: '#0284c7',
-    shirtShade: '#075985',
-    hairColor: '#1c1917',
-    skinColor: '#f5cba7',
-    accentHex: '#38bdf8',
-    propType: 'headset',
-    hasHeadset: true,
-  },
-  {
-    stationId: 'parts-disposal',
-    agentName: 'Parts',
-    nameplate: 'PARTS',
-    deskX: 196,
-    deskY: 168,
-    seatX: 196,
-    seatY: 190,
-    standupX: 110,
-    standupY: 96,
-    syncX: 132,
-    syncY: 222,
-    shirtMain: '#059669',
-    shirtShade: '#065f46',
-    hairColor: '#78350f',
-    skinColor: '#edc09a',
-    accentHex: '#4ade80',
-    propType: 'parts_tray',
-    hasCap: true,
-  },
-  {
-    stationId: 'wifi-portal',
-    agentName: 'Wi-Fi',
-    nameplate: 'WI-FI',
-    deskX: 274,
-    deskY: 168,
-    seatX: 274,
-    seatY: 190,
-    standupX: 84,
-    standupY: 106,
-    syncX: 148,
-    syncY: 210,
-    shirtMain: '#7c3aed',
-    shirtShade: '#5b21b6',
-    hairColor: '#0f172a',
-    skinColor: '#f1c29b',
-    accentHex: '#38bdf8',
-    propType: 'wifi_ap',
-  },
-  {
-    stationId: 'comms-handover',
-    agentName: 'Comms',
-    nameplate: 'COMMS',
-    deskX: 352,
-    deskY: 168,
-    seatX: 352,
-    seatY: 190,
-    standupX: 60,
-    standupY: 96,
-    syncX: 64,
-    syncY: 238,
-    shirtMain: '#0d9488',
-    shirtShade: '#115e59',
-    hairColor: '#3f2e21',
-    skinColor: '#e5b189',
-    accentHex: '#4ade80',
-    propType: 'comms_desk',
-  },
-];
-
-function statusCssColor(status: StationLiveStatus): string {
-  if (status === 'Needs Triage') return '#fb7185';
-  if (status === 'New Deltas') return '#fbbf24';
-  return '#4ade80';
-}
-
-function formatCompactTime(iso?: string | null): string {
-  if (!iso) return 'Awaiting sync';
-  const dt = new Date(iso);
-  if (Number.isNaN(dt.getTime())) return iso;
-  return dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-}
-
-function buildPixelPath(fromX: number, fromY: number, toX: number, toY: number): Array<[number, number]> {
-  const path: Array<[number, number]> = [];
-  const serverDoorX = 160;
-  const serverDoorY = 176;
-  const fromInServer = fromX < 156 && fromY > 148;
-  const toInServer = toX < 156 && toY > 148;
-
-  if (fromInServer && !toInServer) {
-    path.push([serverDoorX - 10, serverDoorY], [serverDoorX + 12, serverDoorY]);
-  } else if (!fromInServer && toInServer) {
-    path.push([serverDoorX + 12, serverDoorY], [serverDoorX - 10, serverDoorY]);
-  } else if (Math.abs(fromY - toY) > 18 && Math.abs(fromX - toX) > 18) {
-    // Walk via central horizontal corridor at y = 132
-    path.push([fromX, 132], [toX, 132]);
-  }
-  path.push([toX, toY]);
-  return path;
-}
-
-// ============================================================================
-// PROGRAMMATIC 16-BIT RPG PIXEL ART RENDERING HELPERS
-// ============================================================================
-
-function pxRect(
-  ctx: CanvasRenderingContext2D,
-  x: number,
-  y: number,
-  w: number,
-  h: number,
-  color: string
-) {
-  ctx.fillStyle = color;
-  ctx.fillRect(Math.round(x), Math.round(y), Math.round(w), Math.round(h));
-}
-
-function drawStaticOfficeMap(ctx: CanvasRenderingContext2D) {
-  // 1. Deep night outer void
-  pxRect(ctx, 0, 0, SCENE_W, SCENE_H, '#0f1623');
-
-  // 2. Warm wooden plank floor across main office interior
-  const floorX = 12;
-  const floorY = 34;
-  const floorW = SCENE_W - 24;
-  const floorH = SCENE_H - 46;
-  pxRect(ctx, floorX, floorY, floorW, floorH, '#b87641');
-
-  const plankH = 8;
-  const plankColors = ['#be7c46', '#b1703c', '#c4834c', '#a76835'];
-  for (let row = 0; row * plankH < floorH; row++) {
-    const py = floorY + row * plankH;
-    const h = Math.min(plankH, floorY + floorH - py);
-    const stagger = (row % 2) * 18;
-    const plankW = 36;
-    for (let col = -1; col * plankW < floorW + plankW; col++) {
-      const rawX = floorX + col * plankW + stagger;
-      const clampedX = Math.max(floorX, rawX);
-      const clampedEnd = Math.min(floorX + floorW, rawX + plankW);
-      if (clampedEnd <= clampedX) continue;
-      const color = plankColors[(row * 3 + Math.abs(col)) % plankColors.length];
-      pxRect(ctx, clampedX, py, clampedEnd - clampedX, h, color);
-      // Plank grain highlight
-      pxRect(ctx, clampedX + 2, py + 2, Math.max(0, clampedEnd - clampedX - 5), 1, '#cf915a');
-      // Plank vertical joint
-      if (rawX >= floorX && rawX < floorX + floorW) {
-        pxRect(ctx, rawX, py, 1, h, '#8a5024');
-      }
+function detectSoftwareWebGL(): boolean {
+  try {
+    const probeCanvas = document.createElement('canvas');
+    const gl =
+      (probeCanvas.getContext('webgl2') as WebGL2RenderingContext | null) ||
+      (probeCanvas.getContext('webgl') as WebGLRenderingContext | null);
+    if (!gl) return true;
+    const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+    let rendererStr = '';
+    if (dbg) {
+      rendererStr = String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || '');
     }
-    // Horizontal plank seam
-    pxRect(ctx, floorX, py + h - 1, floorW, 1, '#854c21');
-  }
-
-  // 3. Server Room tiled slate floor (bottom-left enclosed bay)
-  const srvX = 14;
-  const srvY = 148;
-  const srvW = 144;
-  const srvH = 118;
-  for (let ty = 0; ty < srvH; ty += 12) {
-    for (let tx = 0; tx < srvW; tx += 12) {
-      const isEven = ((tx / 12 + ty / 12) & 1) === 0;
-      pxRect(
-        ctx,
-        srvX + tx,
-        srvY + ty,
-        Math.min(12, srvW - tx),
-        Math.min(12, srvH - ty),
-        isEven ? '#273449' : '#212c3e'
-      );
-      pxRect(
-        ctx,
-        srvX + tx,
-        srvY + ty + Math.min(12, srvH - ty) - 1,
-        Math.min(12, srvW - tx),
-        1,
-        '#182130'
-      );
-      pxRect(
-        ctx,
-        srvX + tx + Math.min(12, srvW - tx) - 1,
-        srvY + ty,
-        1,
-        Math.min(12, srvH - ty),
-        '#182130'
-      );
-    }
-  }
-
-  // 4. Stand-Up area soft woven rug (top-left)
-  pxRect(ctx, 26, 48, 114, 72, '#24344d');
-  pxRect(ctx, 28, 50, 110, 68, '#2d415f');
-  pxRect(ctx, 30, 52, 106, 64, '#344c6e');
-  pxRect(ctx, 32, 54, 102, 1, '#476591');
-
-  // 5. Ops Lounge cozy carpet (bottom-right)
-  pxRect(ctx, 384, 134, 76, 122, '#1f3644');
-  pxRect(ctx, 386, 136, 72, 118, '#274456');
-  pxRect(ctx, 388, 138, 68, 114, '#2d4f63');
-
-  // 6. Dark Blue / Slate Top Perimeter Walls & Baseboard
-  pxRect(ctx, 8, 6, SCENE_W - 16, 6, '#182235'); // Wall top cap
-  pxRect(ctx, 8, 12, SCENE_W - 16, 20, '#273652'); // Wall face
-  pxRect(ctx, 8, 12, SCENE_W - 16, 2, '#3b4f75'); // Top highlight
-  // Vertical slate wall panels
-  for (let wx = 20; wx < SCENE_W - 20; wx += 28) {
-    pxRect(ctx, wx, 14, 1, 16, '#1f2b42');
-  }
-  pxRect(ctx, 8, 32, SCENE_W - 16, 3, '#131b2b'); // Dark baseboard
-  // Side & Bottom perimeter borders
-  pxRect(ctx, 8, 6, 5, SCENE_H - 12, '#1b263b');
-  pxRect(ctx, SCENE_W - 13, 6, 5, SCENE_H - 12, '#1b263b');
-  pxRect(ctx, 8, SCENE_H - 12, SCENE_W - 16, 6, '#182235');
-  pxRect(ctx, 13, SCENE_H - 13, SCENE_W - 26, 1, '#334155');
-
-  // Server Room Partition Wall (with doorway opening at y=164..192)
-  pxRect(ctx, 14, 144, 144, 5, '#1b263b');
-  pxRect(ctx, 14, 145, 144, 2, '#334155');
-  // Right wall of server room (top & bottom of doorway)
-  pxRect(ctx, 155, 144, 5, 22, '#1b263b');
-  pxRect(ctx, 156, 145, 2, 20, '#334155');
-  pxRect(ctx, 155, 194, 5, 74, '#1b263b');
-  pxRect(ctx, 156, 194, 2, 72, '#334155');
-  // Threshold strip
-  pxRect(ctx, 155, 166, 4, 28, '#475569');
-
-  // 7. Wall Decor: Framed Wall Art, AC Unit, Operations Whiteboard, Clock
-  // Framed landscape painting 1 (above Stand-Up)
-  pxRect(ctx, 32, 14, 24, 15, '#111827');
-  pxRect(ctx, 33, 15, 22, 13, '#854d0e'); // Wood frame
-  pxRect(ctx, 35, 17, 18, 9, '#38bdf8'); // Sky
-  pxRect(ctx, 35, 22, 18, 4, '#15803d'); // Hills
-  pxRect(ctx, 46, 18, 3, 3, '#fde047'); // Sun
-
-  // Operations Whiteboard (above desks)
-  pxRect(ctx, 172, 13, 72, 18, '#0f172a');
-  pxRect(ctx, 173, 14, 70, 16, '#94a3b8');
-  pxRect(ctx, 174, 15, 68, 14, '#f1f5f9');
-  // Sticky notes & chart strokes on whiteboard
-  pxRect(ctx, 178, 17, 7, 6, '#fb923c');
-  pxRect(ctx, 187, 17, 7, 6, '#fde047');
-  pxRect(ctx, 196, 17, 7, 6, '#38bdf8');
-  pxRect(ctx, 208, 18, 28, 1, '#334155');
-  pxRect(ctx, 208, 21, 20, 1, '#0284c7');
-  pxRect(ctx, 208, 24, 24, 1, '#16a34a');
-
-  // Framed pixel painting 2 (right of whiteboard)
-  pxRect(ctx, 266, 14, 22, 15, '#111827');
-  pxRect(ctx, 267, 15, 20, 13, '#78350f');
-  pxRect(ctx, 269, 17, 16, 9, '#1e293b');
-  pxRect(ctx, 271, 21, 4, 4, '#22d3ee');
-  pxRect(ctx, 277, 19, 5, 6, '#4ade80');
-
-  // Wall-Mounted AC Unit (top-right wall)
-  pxRect(ctx, 344, 13, 46, 14, '#0f172a');
-  pxRect(ctx, 345, 14, 44, 12, '#e2e8f0');
-  pxRect(ctx, 346, 15, 42, 4, '#f8fafc');
-  pxRect(ctx, 347, 22, 38, 2, '#64748b'); // Vent louver
-  pxRect(ctx, 347, 24, 38, 1, '#94a3b8');
-  pxRect(ctx, 384, 17, 2, 2, '#22c55e'); // Power LED
-
-  // Framed poster above Lounge
-  pxRect(ctx, 416, 14, 22, 15, '#111827');
-  pxRect(ctx, 417, 15, 20, 13, '#9a3412');
-  pxRect(ctx, 419, 17, 16, 9, '#fef3c7');
-  pxRect(ctx, 422, 19, 10, 5, '#ea580c');
-
-  // 8. Stand-Up Table & Chairs (top-left)
-  drawStandupTable(ctx, STANDUP_TABLE_POS.x, STANDUP_TABLE_POS.y);
-
-  // 9. Ops Lounge Furniture (sofas, coffee table, kitchenette bar, water cooler)
-  drawOpsLounge(ctx);
-
-  // 10. Potted Plants & Trash Bins
-  drawPottedPlant(ctx, 18, 38);
-  drawPottedPlant(ctx, 144, 38);
-  drawPottedPlant(ctx, 396, 38);
-  drawPottedPlant(ctx, 444, 244);
-  drawPottedPlant(ctx, 142, 246);
-  drawTrashBin(ctx, 160, 102);
-  drawTrashBin(ctx, 384, 74);
-  drawTrashBin(ctx, 384, 172);
-
-  // 11. Wooden Desks for all 6 agents
-  for (const layout of STATION_PIXEL_LAYOUTS) {
-    drawAgentDesk(ctx, layout);
+    const lose = gl.getExtension('WEBGL_lose_context');
+    if (lose) lose.loseContext();
+    return /swiftshader|llvmpipe|softpipe|mesa/i.test(rendererStr);
+  } catch {
+    return false;
   }
 }
 
-function drawStandupTable(ctx: CanvasRenderingContext2D, cx: number, cy: number) {
-  // Drop shadow
-  pxRect(ctx, cx - 22, cy - 11, 46, 26, 'rgba(15, 23, 42, 0.28)');
-  // Pixel chairs around table
-  const chairs = [
-    [cx - 26, cy - 4],
-    [cx + 21, cy - 4],
-    [cx - 4, cy - 17],
-    [cx - 4, cy + 13],
-  ];
-  for (const [chx, chy] of chairs) {
-    pxRect(ctx, chx, chy, 7, 7, '#0f172a');
-    pxRect(ctx, chx + 1, chy + 1, 5, 5, '#334155');
-    pxRect(ctx, chx + 1, chy + 1, 5, 2, '#475569');
-  }
-  // Wooden table top
-  pxRect(ctx, cx - 20, cy - 12, 40, 24, '#18120d');
-  pxRect(ctx, cx - 19, cy - 11, 38, 22, '#9e6231');
-  pxRect(ctx, cx - 19, cy - 11, 38, 17, '#c2834b');
-  pxRect(ctx, cx - 17, cy - 9, 34, 1, '#d99e68');
-  // Notepad & mug on stand-up table
-  pxRect(ctx, cx - 12, cy - 5, 8, 10, '#f8fafc');
-  pxRect(ctx, cx - 10, cy - 3, 4, 1, '#64748b');
-  pxRect(ctx, cx - 10, cy - 1, 5, 1, '#64748b');
-  pxRect(ctx, cx + 6, cy - 4, 4, 4, '#e2e8f0');
-  pxRect(ctx, cx + 7, cy - 3, 2, 2, '#78350f');
+function getStationStatusDotClass(snapshot?: MonitorStationSnapshot): string {
+  if (!snapshot) return 'bg-emerald-400';
+  if (snapshot.status === 'Needs Triage') return 'bg-rose-500';
+  if (snapshot.status === 'New Deltas') return 'bg-orange-400';
+  return 'bg-emerald-400';
 }
-
-function drawOpsLounge(ctx: CanvasRenderingContext2D) {
-  // Kitchenette / Coffee Counter along top-right wall
-  pxRect(ctx, 404, 37, 56, 20, '#111827');
-  pxRect(ctx, 405, 38, 54, 18, '#334155');
-  pxRect(ctx, 405, 38, 54, 13, '#cbd5e1');
-  pxRect(ctx, 405, 38, 54, 2, '#f1f5f9');
-  // Espresso machine & water dispenser
-  pxRect(ctx, 412, 34, 11, 10, '#1e293b');
-  pxRect(ctx, 414, 36, 7, 4, '#0f172a');
-  pxRect(ctx, 415, 37, 2, 2, '#4ade80');
-  pxRect(ctx, 434, 32, 10, 12, '#e2e8f0');
-  pxRect(ctx, 436, 30, 6, 4, '#38bdf8'); // Water jug
-
-  // Lounge Sofa facing left
-  pxRect(ctx, 434, 152, 20, 44, '#0f172a');
-  pxRect(ctx, 435, 153, 18, 42, '#1e40af');
-  pxRect(ctx, 446, 154, 6, 40, '#1e3a8a'); // Backrest
-  pxRect(ctx, 436, 156, 10, 17, '#3b82f6'); // Cushion 1
-  pxRect(ctx, 436, 175, 10, 17, '#3b82f6'); // Cushion 2
-  // Armrests
-  pxRect(ctx, 435, 152, 17, 4, '#2563eb');
-  pxRect(ctx, 435, 191, 17, 4, '#2563eb');
-
-  // Lounge Sofa facing up (bottom)
-  pxRect(ctx, 394, 224, 38, 18, '#0f172a');
-  pxRect(ctx, 395, 225, 36, 16, '#1e40af');
-  pxRect(ctx, 396, 226, 16, 10, '#3b82f6');
-  pxRect(ctx, 414, 226, 16, 10, '#3b82f6');
-  pxRect(ctx, 395, 236, 36, 5, '#1e3a8a');
-
-  // Coffee table
-  pxRect(ctx, 400, 166, 24, 28, '#18120d');
-  pxRect(ctx, 401, 167, 22, 26, '#9a5e31');
-  pxRect(ctx, 401, 167, 22, 21, '#c2834b');
-  // Mugs & magazine
-  pxRect(ctx, 405, 172, 4, 4, '#f8fafc');
-  pxRect(ctx, 406, 173, 2, 2, '#78350f');
-  pxRect(ctx, 412, 179, 7, 9, '#f1f5f9');
-  pxRect(ctx, 413, 181, 5, 2, '#38bdf8');
-}
-
-function drawPottedPlant(ctx: CanvasRenderingContext2D, x: number, y: number) {
-  pxRect(ctx, x - 1, y + 7, 12, 5, 'rgba(15, 23, 42, 0.28)');
-  // Terracotta pot
-  pxRect(ctx, x + 2, y + 6, 8, 6, '#111827');
-  pxRect(ctx, x + 3, y + 7, 6, 4, '#c2410c');
-  pxRect(ctx, x + 2, y + 6, 8, 2, '#ea580c');
-  // Leaf clusters
-  pxRect(ctx, x, y + 1, 12, 6, '#14532d');
-  pxRect(ctx, x + 1, y + 1, 10, 5, '#16a34a');
-  pxRect(ctx, x + 3, y - 1, 6, 4, '#22c55e');
-  pxRect(ctx, x + 2, y, 2, 2, '#4ade80');
-}
-
-function drawTrashBin(ctx: CanvasRenderingContext2D, x: number, y: number) {
-  pxRect(ctx, x, y, 8, 9, '#0f172a');
-  pxRect(ctx, x + 1, y + 1, 6, 7, '#475569');
-  pxRect(ctx, x + 1, y + 1, 6, 2, '#64748b');
-  pxRect(ctx, x + 2, y + 4, 1, 3, '#334155');
-  pxRect(ctx, x + 5, y + 4, 1, 3, '#334155');
-}
-
-function drawAgentDesk(ctx: CanvasRenderingContext2D, layout: StationPixelLayout) {
-  const x = layout.deskX - 24;
-  const y = layout.deskY - 12;
-  const w = 48;
-  const h = 24;
-
-  // Chair behind/below desk
-  pxRect(ctx, layout.deskX - 7, layout.deskY + 12, 14, 12, '#0f172a');
-  pxRect(ctx, layout.deskX - 6, layout.deskY + 13, 12, 10, '#334155');
-  pxRect(ctx, layout.deskX - 5, layout.deskY + 19, 10, 3, '#1e293b');
-
-  // Desk drop shadow
-  pxRect(ctx, x + 1, y + 3, w, h, 'rgba(15, 23, 42, 0.30)');
-  // Desk outer outline & wooden plank surface
-  pxRect(ctx, x, y, w, h, '#18120d');
-  pxRect(ctx, x + 1, y + 1, w - 2, h - 2, '#8d5326'); // Front bevel edge
-  pxRect(ctx, x + 1, y + 1, w - 2, h - 6, '#c28249'); // Desktop surface
-  pxRect(ctx, x + 2, y + 2, w - 4, 1, '#d89b63'); // Highlight rim
-
-  // Dual / primary monitor at top of desk
-  pxRect(ctx, layout.deskX - 11, y + 2, 18, 10, '#0f172a');
-  pxRect(ctx, layout.deskX - 10, y + 3, 16, 7, '#1e293b');
-  pxRect(ctx, layout.deskX - 9, y + 4, 14, 5, '#0c4a6e');
-  pxRect(ctx, layout.deskX - 8, y + 5, 8, 1, layout.accentHex);
-  pxRect(ctx, layout.deskX - 8, y + 7, 11, 1, '#94a3b8');
-  // Keyboard & mouse
-  pxRect(ctx, layout.deskX - 8, y + 13, 12, 4, '#1e293b');
-  pxRect(ctx, layout.deskX - 7, y + 14, 10, 2, '#94a3b8');
-  pxRect(ctx, layout.deskX + 6, y + 14, 3, 3, '#cbd5e1');
-
-  // Coffee mug on right corner of desk
-  pxRect(ctx, x + w - 8, y + 12, 5, 5, '#0f172a');
-  pxRect(ctx, x + w - 7, y + 13, 3, 3, '#f8fafc');
-  pxRect(ctx, x + w - 6, y + 13, 1, 1, '#78350f');
-
-  // Station-specific prop on left/right desk edge
-  if (layout.propType === 'dual_monitor') {
-    pxRect(ctx, x + 3, y + 3, 10, 8, '#0f172a');
-    pxRect(ctx, x + 4, y + 4, 8, 5, '#065f46');
-    pxRect(ctx, x + 5, y + 5, 5, 1, '#4ade80');
-  } else if (layout.propType === 'qa_bench') {
-    pxRect(ctx, x + 3, y + 4, 7, 9, '#0f172a');
-    pxRect(ctx, x + 4, y + 5, 5, 7, '#fef08a');
-    pxRect(ctx, x + 5, y + 7, 3, 1, '#16a34a');
-  } else if (layout.propType === 'parts_tray') {
-    pxRect(ctx, x + 3, y + 4, 9, 8, '#0f172a');
-    pxRect(ctx, x + 4, y + 5, 7, 6, '#34d399');
-  } else if (layout.propType === 'wifi_ap') {
-    pxRect(ctx, x + 3, y + 5, 8, 6, '#0f172a');
-    pxRect(ctx, x + 4, y + 6, 6, 4, '#334155');
-    pxRect(ctx, x + 5, y + 2, 1, 3, '#cbd5e1');
-    pxRect(ctx, x + 8, y + 2, 1, 3, '#cbd5e1');
-  } else if (layout.propType === 'comms_desk') {
-    pxRect(ctx, x + 3, y + 4, 6, 9, '#0f172a');
-    pxRect(ctx, x + 4, y + 5, 4, 7, '#2dd4bf');
-  }
-}
-
-function drawServerRoomAndSyncCore(
-  ctx: CanvasRenderingContext2D,
-  elapsed: number,
-  deltaSyncing: boolean,
-  isSyncSelected: boolean
-) {
-  // Twin server racks on left wall of Server Room
-  const racks = [
-    { x: 22, y: 158 },
-    { x: 22, y: 204 },
-  ];
-  for (let r = 0; r < racks.length; r++) {
-    const rk = racks[r];
-    pxRect(ctx, rk.x + 1, rk.y + 3, 24, 38, 'rgba(0,0,0,0.35)');
-    pxRect(ctx, rk.x, rk.y, 24, 38, '#090d16');
-    pxRect(ctx, rk.x + 1, rk.y + 1, 22, 36, '#1e293b');
-    pxRect(ctx, rk.x + 2, rk.y + 2, 20, 3, '#334155');
-    for (let slot = 0; slot < 5; slot++) {
-      const sy = rk.y + 7 + slot * 6;
-      pxRect(ctx, rk.x + 3, sy, 18, 4, '#0f172a');
-      const blink = Math.sin(elapsed * (deltaSyncing ? 12 : 3.5) + r * 2 + slot) > 0;
-      pxRect(
-        ctx,
-        rk.x + 5,
-        sy + 1,
-        2,
-        2,
-        deltaSyncing ? (blink ? '#fb923c' : '#38bdf8') : blink ? '#4ade80' : '#0ea5e9'
-      );
-      pxRect(ctx, rk.x + 9, sy + 1, 8, 1, '#475569');
-    }
-  }
-
-  // Central SYNC CORE / Memory Terminal Unit
-  const { x, y, w, h } = SYNC_CORE_POS;
-  const cx = x - w / 2;
-  const cy = y - h / 2;
-  const pulse = 0.5 + 0.5 * Math.sin(elapsed * (deltaSyncing ? 8 : 3));
-
-  // Active Cyan/Green glow halo around Sync Core
-  ctx.fillStyle = deltaSyncing
-    ? `rgba(251, 146, 60, ${0.22 + pulse * 0.2})`
-    : `rgba(56, 189, 248, ${isSyncSelected ? 0.34 : 0.14 + pulse * 0.12})`;
-  ctx.fillRect(cx - 5, cy - 5, w + 10, h + 10);
-
-  // Terminal console cabinet
-  pxRect(ctx, cx, cy, w, h, '#090d16');
-  pxRect(ctx, cx + 1, cy + 1, w - 2, h - 2, '#334155');
-  pxRect(ctx, cx + 2, cy + 2, w - 4, h - 8, '#1e293b');
-  // Central memory screen
-  pxRect(ctx, cx + 6, cy + 4, w - 12, 16, '#090d16');
-  pxRect(ctx, cx + 7, cy + 5, w - 14, 14, '#082f49');
-
-  // Animated memory core bars / crystal icon inside terminal screen
-  const barColor = deltaSyncing ? '#fb923c' : '#22d3ee';
-  const secColor = '#4ade80';
-  pxRect(ctx, cx + 10, cy + 8, 6, 8, barColor);
-  pxRect(ctx, cx + 18, cy + 7, 10, 2, secColor);
-  pxRect(ctx, cx + 18, cy + 11, 14, 2, barColor);
-  pxRect(ctx, cx + 18, cy + 15, 9, 2, '#94a3b8');
-
-  // Bottom LED strip & keyboard deck
-  pxRect(ctx, cx + 8, cy + 23, w - 16, 4, '#0f172a');
-  pxRect(ctx, cx + 10, cy + 24, 12, 2, '#cbd5e1');
-  pxRect(ctx, cx + 26, cy + 24, 4, 2, pulse > 0.5 ? '#4ade80' : '#22d3ee');
-}
-
-function drawPixelCharacter(
-  ctx: CanvasRenderingContext2D,
-  agent: AgentSimState,
-  status: StationLiveStatus,
-  isSelected: boolean,
-  elapsed: number,
-  moving: boolean
-) {
-  const px = Math.round(agent.x);
-  const py = Math.round(agent.y);
-  const { layout } = agent;
-  const bob = moving ? (Math.sin(elapsed * 14 + agent.phaseSeed) > 0 ? -1 : 0) : 0;
-  const footSwing = moving ? Math.round(Math.sin(elapsed * 14 + agent.phaseSeed)) : 0;
-  const typingShift =
-    !moving && (agent.activity === 'typing' || agent.activity === 'running_tests')
-      ? Math.sin(elapsed * 16 + agent.phaseSeed) > 0
-        ? -1
-        : 0
-      : 0;
-
-  // Cyan/green active status glow beneath active/selected character
-  const isBusy =
-    status !== 'Idle' ||
-    agent.activity === 'checking_core' ||
-    agent.activity === 'running_tests' ||
-    agent.activity === 'typing';
-
-  if (isSelected || isBusy) {
-    const pulse = 0.5 + 0.5 * Math.sin(elapsed * 4 + agent.phaseSeed);
-    const glowColor =
-      status === 'Needs Triage'
-        ? `rgba(251, 113, 133, ${0.34 + pulse * 0.22})`
-        : isSelected
-          ? `rgba(56, 189, 248, ${0.36 + pulse * 0.2})`
-          : `rgba(74, 222, 128, ${0.22 + pulse * 0.14})`;
-    ctx.fillStyle = glowColor;
-    ctx.fillRect(px - 8, py + 1, 16, 7);
-    ctx.fillStyle = status === 'Needs Triage' ? '#fb7185' : isSelected ? '#38bdf8' : '#4ade80';
-    ctx.fillRect(px - 6, py + 5, 12, 1);
-  }
-
-  // Ground drop shadow
-  pxRect(ctx, px - 5, py + 2, 10, 4, 'rgba(10, 14, 22, 0.45)');
-
-  const topY = py - 18 + bob;
-
-  // Outline silhouette (1px dark pixel outline around 16-bit sprite)
-  pxRect(ctx, px - 5, topY, 10, 10, '#0f172a'); // Head outline
-  pxRect(ctx, px - 6, topY + 9, 12, 8, '#0f172a'); // Torso & arms outline
-  pxRect(ctx, px - 4, topY + 17, 3, 4, '#0f172a'); // Left leg outline
-  pxRect(ctx, px + 1, topY + 17, 3, 4, '#0f172a'); // Right leg outline
-
-  // Hair & Head
-  pxRect(ctx, px - 4, topY + 1, 8, 8, layout.skinColor);
-  pxRect(ctx, px - 4, topY + 1, 8, 3, layout.hairColor);
-  pxRect(ctx, px - 4, topY + 3, 1, 3, layout.hairColor);
-  pxRect(ctx, px + 3, topY + 3, 1, 3, layout.hairColor);
-
-  if (layout.hasCap) {
-    pxRect(ctx, px - 4, topY, 8, 3, '#047857');
-    pxRect(ctx, px - 5, topY + 2, 10, 1, '#34d399');
-  }
-
-  // Face eyes (unless facing up)
-  if (agent.facing !== 'up') {
-    const eyeShift = agent.facing === 'left' ? -1 : agent.facing === 'right' ? 1 : 0;
-    pxRect(ctx, px - 2 + eyeShift, topY + 5, 1, 2, '#0f172a');
-    pxRect(ctx, px + 1 + eyeShift, topY + 5, 1, 2, '#0f172a');
-    if (layout.hasGlasses) {
-      pxRect(ctx, px - 3 + eyeShift, topY + 5, 3, 2, '#38bdf8');
-      pxRect(ctx, px + 1 + eyeShift, topY + 5, 3, 2, '#38bdf8');
-      pxRect(ctx, px - 2 + eyeShift, topY + 5, 1, 1, '#0f172a');
-      pxRect(ctx, px + 2 + eyeShift, topY + 5, 1, 1, '#0f172a');
-    }
-  }
-
-  if (layout.hasHeadset) {
-    pxRect(ctx, px - 5, topY + 4, 1, 3, '#38bdf8');
-    pxRect(ctx, px + 4, topY + 4, 1, 3, '#38bdf8');
-    pxRect(ctx, px - 4, topY + 7, 3, 1, '#94a3b8');
-  }
-
-  // Torso & Shirt shading
-  pxRect(ctx, px - 4, topY + 10, 8, 6, layout.shirtMain);
-  pxRect(ctx, px - 4, topY + 14, 8, 2, layout.shirtShade);
-  // Collar highlight
-  pxRect(ctx, px - 1, topY + 10, 2, 1, '#f8fafc');
-
-  // Arms
-  pxRect(ctx, px - 5, topY + 10 + typingShift, 1, 5, layout.skinColor);
-  pxRect(ctx, px - 5, topY + 10 + typingShift, 1, 3, layout.shirtShade);
-  pxRect(ctx, px + 4, topY + 10 - typingShift, 1, 5, layout.skinColor);
-  pxRect(ctx, px + 4, topY + 10 - typingShift, 1, 3, layout.shirtShade);
-
-  // Pants & animated walk boots
-  pxRect(ctx, px - 3, topY + 16, 2, 3 + Math.max(0, footSwing), '#1e293b');
-  pxRect(ctx, px + 1, topY + 16, 2, 3 + Math.max(0, -footSwing), '#1e293b');
-  pxRect(ctx, px - 3, topY + 19 + Math.max(0, footSwing), 2, 1, '#0f172a');
-  pxRect(ctx, px + 1, topY + 19 + Math.max(0, -footSwing), 2, 1, '#0f172a');
-}
-
-function drawAnimatedPixelArrow(
-  ctx: CanvasRenderingContext2D,
-  x1: number,
-  y1: number,
-  x2: number,
-  y2: number,
-  color: string,
-  elapsed: number,
-  toScreenX: (wx: number) => number,
-  toScreenY: (wy: number) => number,
-  scale: number
-) {
-  const sx1 = toScreenX(x1);
-  const sy1 = toScreenY(y1);
-  const sx2 = toScreenX(x2);
-  const sy2 = toScreenY(y2);
-  const midX = Math.round((sx1 + sx2) * 0.5);
-
-  const pxSize = Math.max(2, Math.round(scale * 1.1));
-  const stepSpacing = pxSize * 3;
-  const marchOffset = Math.floor((elapsed * 26) % stepSpacing);
-
-  // Helper to stamp marching pixel segments along an orthogonal segment
-  const stampSegment = (ax: number, ay: number, bx: number, by: number) => {
-    const dx = bx - ax;
-    const dy = by - ay;
-    const len = Math.hypot(dx, dy);
-    if (len < 4) return;
-    const ux = dx / len;
-    const uy = dy / len;
-    for (let d = marchOffset; d < len - pxSize * 2; d += stepSpacing) {
-      const px = Math.round(ax + ux * d - pxSize / 2);
-      const py = Math.round(ay + uy * d - pxSize / 2);
-      ctx.fillStyle = '#090d16';
-      ctx.fillRect(px - 1, py - 1, pxSize + 2, pxSize + 2);
-      ctx.fillStyle = color;
-      ctx.fillRect(px, py, pxSize, pxSize);
-    }
-  };
-
-  // Orthogonal stepped route: (sx1,sy1) -> (midX,sy1) -> (midX,sy2) -> (sx2,sy2)
-  stampSegment(sx1, sy1, midX, sy1);
-  stampSegment(midX, sy1, midX, sy2);
-  stampSegment(midX, sy2, sx2, sy2);
-
-  // Pixel arrowhead pointing horizontally into (sx2, sy2)
-  const dir = sx2 >= midX ? 1 : -1;
-  const tipX = Math.round(sx2);
-  const tipY = Math.round(sy2);
-  const s = pxSize;
-  ctx.fillStyle = '#090d16';
-  ctx.fillRect(tipX - dir * s * 2 - 1, tipY - s * 2 - 1, s * 2 + 2, s * 4 + 2);
-  ctx.fillStyle = color;
-  ctx.fillRect(tipX - dir * s, tipY - Math.round(s / 2), s, s);
-  ctx.fillRect(tipX - dir * s * 2, tipY - s, s, s * 2);
-  ctx.fillRect(tipX - dir * s * 2.5, tipY - s * 1.5, s, s * 3);
-}
-
-function drawPixelNameplate(
-  ctx: CanvasRenderingContext2D,
-  screenX: number,
-  screenY: number,
-  label: string,
-  dotColor: string,
-  isSelected: boolean,
-  badgeCount = 0
-) {
-  ctx.save();
-  ctx.font = '700 10px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
-  const textW = ctx.measureText(label).width;
-  const countText = badgeCount > 0 ? `${badgeCount}` : '';
-  const countW = badgeCount > 0 ? ctx.measureText(countText).width + 6 : 0;
-  const boxW = Math.round(textW + 18 + countW);
-  const boxH = 16;
-  const bx = Math.round(screenX - boxW / 2);
-  const by = Math.round(screenY);
-
-  // Outer pixel drop shadow & dark frame
-  ctx.fillStyle = 'rgba(2, 6, 23, 0.72)';
-  ctx.fillRect(bx + 1, by + 2, boxW, boxH);
-
-  ctx.fillStyle = isSelected ? '#38bdf8' : '#334155';
-  ctx.fillRect(bx - 1, by - 1, boxW + 2, boxH + 2);
-
-  ctx.fillStyle = '#0b1120';
-  ctx.fillRect(bx, by, boxW, boxH);
-
-  // Status pixel indicator
-  ctx.fillStyle = dotColor;
-  ctx.fillRect(bx + 4, by + 5, 5, 5);
-
-  // Crisp nameplate text
-  ctx.fillStyle = '#f8fafc';
-  ctx.textBaseline = 'middle';
-  ctx.textAlign = 'left';
-  ctx.fillText(label, bx + 12, by + 8.5);
-
-  if (badgeCount > 0) {
-    ctx.fillStyle = '#fb923c';
-    ctx.fillText(countText, bx + 14 + textW, by + 8.5);
-  }
-  ctx.restore();
-}
-
-function drawPixelSpeechBubble(
-  ctx: CanvasRenderingContext2D,
-  screenX: number,
-  screenY: number,
-  text: string,
-  kind: 'speech' | 'thought' | 'none',
-  accentColor: string
-) {
-  if (!text || kind === 'none') return;
-  ctx.save();
-  ctx.font = '700 9px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
-  const tw = ctx.measureText(text).width;
-  const boxW = Math.round(tw + 12);
-  const boxH = 15;
-  const bx = Math.round(screenX - boxW / 2);
-  const by = Math.round(screenY);
-
-  // Pixel border
-  ctx.fillStyle = '#090d16';
-  ctx.fillRect(bx - 1, by - 1, boxW + 2, boxH + 2);
-
-  // Bubble fill (dark terminal style or classic crisp cream RPG bubble)
-  ctx.fillStyle = kind === 'thought' ? '#1e293b' : '#f8fafc';
-  ctx.fillRect(bx, by, boxW, boxH);
-
-  // Subtle top accent pixel bar
-  ctx.fillStyle = accentColor;
-  ctx.fillRect(bx, by, boxW, 2);
-
-  // Pixel tail
-  if (kind === 'thought') {
-    ctx.fillStyle = '#090d16';
-    ctx.fillRect(Math.round(screenX - 2), by + boxH + 2, 4, 3);
-    ctx.fillStyle = '#1e293b';
-    ctx.fillRect(Math.round(screenX - 1), by + boxH + 2, 2, 2);
-  } else {
-    ctx.fillStyle = '#090d16';
-    ctx.fillRect(Math.round(screenX - 2), by + boxH + 1, 5, 3);
-    ctx.fillStyle = '#f8fafc';
-    ctx.fillRect(Math.round(screenX - 1), by + boxH, 3, 3);
-  }
-
-  ctx.fillStyle = kind === 'thought' ? '#e2e8f0' : '#0f172a';
-  ctx.textBaseline = 'middle';
-  ctx.textAlign = 'center';
-  ctx.fillText(text, Math.round(screenX), by + 8.5);
-  ctx.restore();
-}
-
-// ============================================================================
-// MAIN 2D PIXEL-ART VIRTUAL OFFICE COMPONENT
-// ============================================================================
 
 export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
   deltas,
@@ -940,1006 +118,1404 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
   selectedStationId = null,
   deltaSyncing = false,
   compact = false,
+  operatorName = 'IT Operator',
   onSelectStation,
   onTriggerSync,
+  onOpenModule,
+  onDataMutated,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-
-  const [standupMode, setStandupMode] = useState(false);
-  const [hudCollapsed, setHudCollapsed] = useState(false);
-  const [isFullscreen, setIsFullscreen] = useState(false);
-  const [activePreset, setActivePreset] = useState<CameraPresetId>('isometric');
-  const [focusedId, setFocusedId] = useState<string | null>(selectedStationId);
-  const [agentActivities, setAgentActivities] = useState<Record<string, string>>({});
-  const [hoveredTarget, setHoveredTarget] = useState<{
-    id: string;
-    label: string;
-    detail: string;
-    statusText: string;
-    statusColor: string;
-  } | null>(null);
-
-  useEffect(() => {
-    setFocusedId(selectedStationId);
-  }, [selectedStationId]);
+  const canvasHostRef = useRef<HTMLDivElement | null>(null);
+  const labelRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const bubbleRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
   const snapshots = useMemo(
     () => buildStationSnapshots(deltas, monitorState),
     [deltas, monitorState]
   );
 
-  const snapshotMap = useMemo(() => {
+  const snapshotById = useMemo(() => {
     const map = new Map<string, MonitorStationSnapshot>();
-    for (const s of snapshots) map.set(s.id, s);
+    for (const s of snapshots) {
+      map.set(s.id, s);
+    }
     return map;
   }, [snapshots]);
 
-  const activeFeedBanner = useMemo(() => {
-    if (hoveredTarget) return hoveredTarget;
-    if (standupMode) {
-      const alertStations = snapshots.filter((s) => s.unacknowledgedCount > 0);
-      const topAlert = alertStations[0];
-      return {
-        id: topAlert?.id || 'standup',
-        label: 'IT Stand-Up Huddle',
-        detail: topAlert?.latestDelta
-          ? `${topAlert.name}: ${topAlert.latestDelta.title} (${topAlert.unacknowledgedCount} pending)`
-          : `${snapshots.length} IT agents reporting stations operational · Watermark ${formatCompactTime(monitorState?.lastCheckedAt)}`,
-        statusText:
-          alertStations.length > 0
-            ? `${alertStations.length} Station(s) Flagged`
-            : 'All Clear',
-        statusColor: alertStations.length > 0 ? '#fb923c' : '#4ade80',
-      };
-    }
-    if (focusedId === 'synccore') {
-      return {
-        id: 'synccore',
-        label: 'Sync Core · Memory Terminal',
-        detail: deltaSyncing
-          ? 'Scanning live Supabase tables for CMMS deltas...'
-          : `Last checked ${formatCompactTime(monitorState?.lastCheckedAt)} · Click Sync Core to poll`,
-        statusText: deltaSyncing ? 'Syncing' : 'Ready',
-        statusColor: deltaSyncing ? '#fb923c' : '#38bdf8',
-      };
-    }
-    const sel = focusedId ? snapshotMap.get(focusedId) : null;
-    if (sel) {
-      const liveActivity = agentActivities[sel.id];
-      return {
-        id: sel.id,
-        label: sel.name,
-        detail: sel.latestDelta
-          ? sel.latestDelta.summary
-          : liveActivity || `${sel.role} · Monitoring ${sel.sourceTables.join(', ')}`,
-        statusText:
-          sel.unacknowledgedCount > 0
-            ? `${sel.status} (${sel.unacknowledgedCount})`
-            : sel.status,
-        statusColor: statusCssColor(sel.status),
-      };
-    }
-    const firstStation = snapshots[0];
-    if (firstStation) {
-      return {
-        id: firstStation.id,
-        label: firstStation.name,
-        detail: firstStation.latestDelta
-          ? firstStation.latestDelta.title
-          : agentActivities[firstStation.id] ||
-            `${firstStation.role} · Monitoring ${firstStation.sourceTables.join(', ')}`,
-        statusText:
-          firstStation.unacknowledgedCount > 0
-            ? `${firstStation.status} (${firstStation.unacknowledgedCount})`
-            : firstStation.status,
-        statusColor: statusCssColor(firstStation.status),
-      };
-    }
-    return null;
-  }, [hoveredTarget, standupMode, snapshots, focusedId, snapshotMap, monitorState, agentActivities, deltaSyncing]);
-
-  const liveRef = useRef({
-    snapshotMap,
-    selectedStationId: focusedId,
-    deltaSyncing,
-    standupMode,
-    monitorState,
-    onSelectStation,
-    onTriggerSync,
-  });
-  liveRef.current = {
-    snapshotMap,
-    selectedStationId: focusedId,
-    deltaSyncing,
-    standupMode,
-    monitorState,
-    onSelectStation,
-    onTriggerSync,
-  };
-
-  const cameraRef = useRef({
-    centerX: CAMERA_PRESETS[0].centerX,
-    centerY: CAMERA_PRESETS[0].centerY,
-    zoom: CAMERA_PRESETS[0].zoom,
-    goalCenterX: CAMERA_PRESETS[0].centerX,
-    goalCenterY: CAMERA_PRESETS[0].centerY,
-    goalZoom: CAMERA_PRESETS[0].zoom,
+  const [focusedId, setFocusedId] = useState<string>(
+    selectedStationId && AGENT_CONFIGS.some((a) => a.stationId === selectedStationId)
+      ? selectedStationId
+      : AGENT_CONFIGS[0].stationId
+  );
+  const [hoveredId, setHoveredId] = useState<string | null>(null);
+  const [cameraMode, setCameraMode] = useState<CameraPresetId>('isometric');
+  const [standUpMode, setStandUpMode] = useState(false);
+  const [editLayoutMode, setEditLayoutMode] = useState(false);
+  const [controlsCollapsed, setControlsCollapsed] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [typingAgentId, setTypingAgentId] = useState<string | null>(null);
+  const [webglLost, setWebglLost] = useState(false);
+  const [agentLiveStatuses, setAgentLiveStatuses] = useState<
+    Record<string, AgentActivityStatus>
+  >(() => {
+    const init: Record<string, AgentActivityStatus> = {};
+    for (const cfg of AGENT_CONFIGS) init[cfg.stationId] = 'Working';
+    return init;
   });
 
-  const handleSelectPreset = (preset: CameraPreset) => {
-    setActivePreset(preset.id);
-    cameraRef.current.goalCenterX = preset.centerX;
-    cameraRef.current.goalCenterY = preset.centerY;
-    cameraRef.current.goalZoom = preset.zoom;
-    if (preset.id === 'synccore' || preset.id === 'server') {
-      setFocusedId('synccore');
-    } else if (preset.id === 'isometric' && focusedId === 'synccore') {
-      setFocusedId(null);
+  const [layoutPositions, setLayoutPositions] = useState<OfficeLayoutPositions>(() =>
+    loadSavedOfficeLayout()
+  );
+
+  // Sync external selectedStationId if passed
+  useEffect(() => {
+    if (
+      selectedStationId &&
+      AGENT_CONFIGS.some((a) => a.stationId === selectedStationId)
+    ) {
+      setFocusedId(selectedStationId);
+    }
+  }, [selectedStationId]);
+
+  // Mutable refs for the single-mount Three.js animation loop
+  const focusedIdRef = useRef(focusedId);
+  const hoveredIdRef = useRef(hoveredId);
+  const cameraModeRef = useRef<CameraPresetId>(cameraMode);
+  const standUpModeRef = useRef(standUpMode);
+  const editLayoutModeRef = useRef(editLayoutMode);
+  const deltaSyncingRef = useRef(deltaSyncing);
+  const typingAgentIdRef = useRef(typingAgentId);
+  const snapshotsRef = useRef(snapshots);
+  const layoutPositionsRef = useRef(layoutPositions);
+
+  focusedIdRef.current = focusedId;
+  hoveredIdRef.current = hoveredId;
+  cameraModeRef.current = cameraMode;
+  standUpModeRef.current = standUpMode;
+  editLayoutModeRef.current = editLayoutMode;
+  deltaSyncingRef.current = deltaSyncing;
+  typingAgentIdRef.current = typingAgentId;
+  snapshotsRef.current = snapshots;
+  layoutPositionsRef.current = layoutPositions;
+
+  // Imperative bridge into the Three.js scene
+  const applyPresetCameraRef = useRef<(preset: CameraPresetId) => void>(() => undefined);
+  const applyLayoutPositionsToSceneRef = useRef<(pos: OfficeLayoutPositions) => void>(
+    () => undefined
+  );
+  const triggerSyncPulseRef = useRef<() => void>(() => undefined);
+
+  const handleFocusAgent = (stationId: string, engageFollow = true) => {
+    setFocusedId(stationId);
+    if (engageFollow) {
+      setCameraMode('follow');
+      applyPresetCameraRef.current('follow');
     }
   };
 
-  const handleToggleStandup = () => {
-    setStandupMode((prev) => {
-      const next = !prev;
-      handleSelectPreset(next ? CAMERA_PRESETS[1] : CAMERA_PRESETS[0]);
-      return next;
-    });
+  const handleOpenChatForFocused = (stationId?: string) => {
+    const target = stationId || focusedId;
+    setFocusedId(target);
+    setCameraMode('follow');
+    applyPresetCameraRef.current('follow');
+    setDrawerOpen(true);
+  };
+
+  const handleResetLayout = () => {
+    const defaults = getDefaultLayoutPositions();
+    setLayoutPositions(defaults);
+    saveOfficeLayout(defaults);
+    applyLayoutPositionsToSceneRef.current(defaults);
+  };
+
+  const handleToggleFullscreen = async () => {
+    const el = containerRef.current;
+    if (!el) return;
+    try {
+      if (!document.fullscreenElement) {
+        await el.requestFullscreen();
+      } else {
+        await document.exitFullscreen();
+      }
+    } catch {
+      // Ignore fullscreen denial in restricted iframes
+    }
   };
 
   useEffect(() => {
-    const container = containerRef.current;
-    const canvas = canvasRef.current;
-    if (!container || !canvas) return;
+    const onFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
 
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    // Pre-render static 16-bit RPG office map once onto an offscreen canvas
-    const offscreen = document.createElement('canvas');
-    offscreen.width = SCENE_W;
-    offscreen.height = SCENE_H;
-    const offCtx = offscreen.getContext('2d');
-    if (offCtx) {
-      offCtx.imageSmoothingEnabled = false;
-      drawStaticOfficeMap(offCtx);
+  // Re-route agents immediately when Stand-Up Mode or Delta Syncing changes
+  useEffect(() => {
+    if (standUpMode) {
+      setCameraMode('standup');
+      applyPresetCameraRef.current('standup');
     }
+  }, [standUpMode]);
 
-    const reducedMotion =
-      typeof window !== 'undefined' &&
-      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  useEffect(() => {
+    if (deltaSyncing) {
+      triggerSyncPulseRef.current();
+    }
+  }, [deltaSyncing]);
 
-    const initialBubbles: Array<{
-      activity: AgentActivityKind;
-      short: string;
-      kind: 'speech' | 'thought';
-      detail: string;
-    }> = [
-      {
-        activity: 'typing',
-        short: 'TYPING...',
-        kind: 'speech',
-        detail: 'Updating live asset registry telemetry',
-      },
-      {
-        activity: 'running_tests',
-        short: 'RUNNING TESTS',
-        kind: 'speech',
-        detail: 'Running quarterly PM checklist verification',
-      },
-      {
-        activity: 'checking_core',
-        short: 'CHECKING CORE',
-        kind: 'speech',
-        detail: 'Inspecting Sync Core memory terminal',
-      },
-      {
-        activity: 'thinking',
-        short: '?',
-        kind: 'thought',
-        detail: 'Auditing spare parts stock thresholds',
-      },
-      {
-        activity: 'typing',
-        short: 'TYPING...',
-        kind: 'speech',
-        detail: 'Verifying Ruijie Wi-Fi voucher pool',
-      },
-      {
-        activity: 'writing_board',
-        short: 'HANDOVER LOG',
-        kind: 'speech',
-        detail: 'Posting shift notes & team alerts',
-      },
-    ];
+  // Single-mount Three.js 3D HQ Scene
+  useEffect(() => {
+    const host = canvasHostRef.current;
+    if (!host) return undefined;
 
-    const agents: AgentSimState[] = STATION_PIXEL_LAYOUTS.map((layout, idx) => {
-      const seed = initialBubbles[idx % initialBubbles.length];
-      const startAtSync = seed.activity === 'checking_core';
+    const isSoftwareGl = detectSoftwareWebGL();
+    const width = Math.max(320, host.clientWidth || 900);
+    const height = Math.max(280, host.clientHeight || 540);
+
+    const renderer = new THREE.WebGLRenderer({
+      antialias: !isSoftwareGl,
+      powerPreference: 'high-performance',
+    });
+    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(width, height, false);
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.04;
+    renderer.shadowMap.enabled = !isSoftwareGl;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.domElement.style.width = '100%';
+    renderer.domElement.style.height = '100%';
+    renderer.domElement.style.display = 'block';
+
+    host.innerHTML = '';
+    host.appendChild(renderer.domElement);
+
+    const handleContextLost = (e: Event) => {
+      e.preventDefault();
+      setWebglLost(true);
+    };
+    const handleContextRestored = () => {
+      setWebglLost(false);
+    };
+    renderer.domElement.addEventListener('webglcontextlost', handleContextLost);
+    renderer.domElement.addEventListener('webglcontextrestored', handleContextRestored);
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x0b1220);
+    scene.fog = new THREE.FogExp2(0x0b1220, 0.013);
+
+    const pmremGenerator = new THREE.PMREMGenerator(renderer);
+    const envRT = pmremGenerator.fromScene(new RoomEnvironment(), 0.04);
+    scene.environment = envRT.texture;
+
+    const camera = new THREE.PerspectiveCamera(39, width / height, 0.1, 120);
+    const isoPreset = CAMERA_PRESETS.isometric;
+    camera.position.set(...isoPreset.position);
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = !isSoftwareGl;
+    controls.dampingFactor = 0.075;
+    controls.minDistance = 5.5;
+    controls.maxDistance = 28;
+    controls.maxPolarAngle = Math.PI / 2 - 0.08;
+    controls.target.set(...isoPreset.target);
+    controls.update();
+
+    // Lighting
+    const hemiLight = new THREE.HemisphereLight(0xc7d2fe, 0x3f2e21, 0.72);
+    scene.add(hemiLight);
+
+    const keyLight = new THREE.DirectionalLight(0xfff1dc, 1.85);
+    keyLight.position.set(11, 16, 10);
+    if (!isSoftwareGl) {
+      keyLight.castShadow = true;
+      keyLight.shadow.mapSize.set(2048, 2048);
+      keyLight.shadow.camera.near = 2;
+      keyLight.shadow.camera.far = 42;
+      keyLight.shadow.camera.left = -13;
+      keyLight.shadow.camera.right = 13;
+      keyLight.shadow.camera.top = 11;
+      keyLight.shadow.camera.bottom = -11;
+      keyLight.shadow.bias = -0.0006;
+    }
+    scene.add(keyLight);
+
+    const rimLight = new THREE.DirectionalLight(0x38bdf8, 0.55);
+    rimLight.position.set(-12, 8, -10);
+    scene.add(rimLight);
+
+    // Procedural Textures
+    const maxAniso = renderer.capabilities.getMaxAnisotropy();
+    const woodTex = createWoodFloorTexture(maxAniso);
+    const serverTex = createServerTileTexture(maxAniso);
+    const standupRugTex = createWovenRugTexture('#334155', '#475569', '#ea580c');
+    const loungeRugTex = createWovenRugTexture('#1e293b', '#0f766e', '#38bdf8');
+    const whiteboardTex = createWhiteboardTexture();
+
+    // Cutaway Architectural Shell
+    const roomGroup = new THREE.Group();
+    scene.add(roomGroup);
+
+    const mainFloor = new THREE.Mesh(
+      new THREE.BoxGeometry(20, 0.24, 14),
+      new THREE.MeshStandardMaterial({ map: woodTex, roughness: 0.74, metalness: 0.04 })
+    );
+    mainFloor.position.set(0, -0.12, 0);
+    mainFloor.receiveShadow = true;
+    roomGroup.add(mainFloor);
+
+    // Server room slate floor overlay ([+3.8..+10, -7..0.2])
+    const serverFloor = new THREE.Mesh(
+      new THREE.PlaneGeometry(6.15, 7.15),
+      new THREE.MeshStandardMaterial({ map: serverTex, roughness: 0.45, metalness: 0.2 })
+    );
+    serverFloor.rotation.x = -Math.PI / 2;
+    serverFloor.position.set(6.9, 0.006, -3.4);
+    serverFloor.receiveShadow = true;
+    roomGroup.add(serverFloor);
+
+    // Zone rugs
+    const standupRug = new THREE.Mesh(
+      new THREE.PlaneGeometry(4.8, 3.3),
+      new THREE.MeshStandardMaterial({ map: standupRugTex, roughness: 0.9 })
+    );
+    standupRug.rotation.x = -Math.PI / 2;
+    standupRug.position.set(-4.1, 0.006, 4.0);
+    standupRug.receiveShadow = true;
+    roomGroup.add(standupRug);
+
+    const loungeRug = new THREE.Mesh(
+      new THREE.PlaneGeometry(5.6, 3.8),
+      new THREE.MeshStandardMaterial({ map: loungeRugTex, roughness: 0.9 })
+    );
+    loungeRug.rotation.x = -Math.PI / 2;
+    loungeRug.position.set(6.5, 0.006, 4.0);
+    loungeRug.receiveShadow = true;
+    roomGroup.add(loungeRug);
+
+    // North & West Architectural Walls + Cutaway Front/East Ledges
+    const wallMat = new THREE.MeshStandardMaterial({ color: '#1e293b', roughness: 0.85 });
+    const trimMat = new THREE.MeshStandardMaterial({ color: '#0f172a', roughness: 0.65 });
+
+    const northWall = new THREE.Mesh(new THREE.BoxGeometry(20.3, 3.7, 0.28), wallMat);
+    northWall.position.set(0, 1.85, -7.12);
+    northWall.receiveShadow = true;
+    roomGroup.add(northWall);
+
+    const westWall = new THREE.Mesh(new THREE.BoxGeometry(0.28, 3.7, 14.3), wallMat);
+    westWall.position.set(-10.12, 1.85, 0);
+    westWall.receiveShadow = true;
+    roomGroup.add(westWall);
+
+    const southLedge = new THREE.Mesh(new THREE.BoxGeometry(20.3, 0.28, 0.22), trimMat);
+    southLedge.position.set(0, 0.14, 7.08);
+    roomGroup.add(southLedge);
+
+    const eastLedge = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.28, 14.3), trimMat);
+    eastLedge.position.set(10.08, 0.14, 0);
+    roomGroup.add(eastLedge);
+
+    // North Wall Telemetry Whiteboard + Framed Art + AC Unit
+    const boardFrame = new THREE.Mesh(new THREE.BoxGeometry(4.2, 2.0, 0.08), trimMat);
+    boardFrame.position.set(-2.8, 2.0, -6.94);
+    const boardFace = new THREE.Mesh(
+      new THREE.PlaneGeometry(3.96, 1.78),
+      new THREE.MeshStandardMaterial({ map: whiteboardTex, roughness: 0.35 })
+    );
+    boardFace.position.set(-2.8, 2.0, -6.89);
+    roomGroup.add(boardFrame, boardFace);
+
+    const acUnit = new THREE.Mesh(
+      new THREE.BoxGeometry(1.75, 0.52, 0.36),
+      new THREE.MeshStandardMaterial({ color: '#e2e8f0', roughness: 0.4 })
+    );
+    acUnit.position.set(1.5, 3.05, -6.8);
+    roomGroup.add(acUnit);
+
+    const artFrame = new THREE.Mesh(new THREE.BoxGeometry(1.4, 1.1, 0.06), trimMat);
+    artFrame.position.set(-7.6, 2.05, -6.94);
+    const artCanvas = new THREE.Mesh(
+      new THREE.PlaneGeometry(1.22, 0.92),
+      new THREE.MeshStandardMaterial({ color: '#ea580c', roughness: 0.7 })
+    );
+    artCanvas.position.set(-7.6, 2.05, -6.9);
+    roomGroup.add(artFrame, artCanvas);
+
+    // Server Room Glass Divider at x = 3.8 with open doorway z ∈ [-3.2, -1.2]
+    const glassMat = new THREE.MeshPhysicalMaterial({
+      color: '#38bdf8',
+      transparent: true,
+      opacity: 0.22,
+      roughness: 0.12,
+      metalness: 0.1,
+    });
+    const mullionMat = new THREE.MeshStandardMaterial({ color: '#0f172a', metalness: 0.65, roughness: 0.35 });
+
+    const glassNorth = new THREE.Mesh(new THREE.BoxGeometry(0.08, 2.8, 3.8), glassMat);
+    glassNorth.position.set(3.8, 1.4, -5.1);
+    const frameNorth = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.12, 3.84), mullionMat);
+    frameNorth.position.set(3.8, 2.82, -5.1);
+
+    const glassSouth = new THREE.Mesh(new THREE.BoxGeometry(0.08, 2.8, 1.4), glassMat);
+    glassSouth.position.set(3.8, 1.4, -0.5);
+    const frameSouth = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.12, 1.44), mullionMat);
+    frameSouth.position.set(3.8, 2.82, -0.5);
+
+    const doorHeader = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.45, 2.05), mullionMat);
+    doorHeader.position.set(3.8, 2.6, -2.2);
+
+    const serverSouthCurb = new THREE.Mesh(new THREE.BoxGeometry(6.2, 0.16, 0.14), mullionMat);
+    serverSouthCurb.position.set(6.9, 0.08, 0.2);
+
+    roomGroup.add(glassNorth, frameNorth, glassSouth, frameSouth, doorHeader, serverSouthCurb);
+
+    // Server Racks & Fixed Sofas
+    const rackRigs: ServerRackRig[] = [];
+    const rackA = createServerRackGroup(5.8, -6.0);
+    const rackB = createServerRackGroup(8.2, -6.0);
+    rackRigs.push(rackA.rig, rackB.rig);
+    scene.add(rackA.group, rackB.group);
+
+    scene.add(createSofaGroup(6.6, 5.7, 0));
+    scene.add(createSofaGroup(8.9, 4.1, -Math.PI / 2));
+
+    // Draggable Furniture Registry
+    const initialPositions = layoutPositionsRef.current;
+    const draggableGroups = new Map<string, THREE.Group>();
+    const syncCoreRig = createSyncCoreGroup();
+
+    const registerDraggable = (id: string, group: THREE.Group) => {
+      const pos = initialPositions[id] || { x: 0, z: 0 };
+      group.position.set(pos.x, 0, pos.z);
+      draggableGroups.set(id, group);
+      scene.add(group);
+    };
+
+    for (const cfg of AGENT_CONFIGS) {
+      registerDraggable(cfg.deskId, createWorkstationGroup(cfg));
+    }
+    registerDraggable('prop-conference', createConferenceTableGroup());
+    registerDraggable('prop-synccore', syncCoreRig.root);
+    registerDraggable('prop-lounge-table', createLoungeCoffeeTableGroup());
+    registerDraggable('prop-coffee-bar', createEspressoCounterGroup());
+    registerDraggable('plant-nw', createPlantGroup('plant-nw'));
+    registerDraggable('plant-mid', createPlantGroup('plant-mid'));
+    registerDraggable('plant-sw', createPlantGroup('plant-sw'));
+    registerDraggable('plant-se', createPlantGroup('plant-se'));
+
+    // Agents Runtime Simulation
+    const agentSims: AgentSimRuntime[] = AGENT_CONFIGS.map((cfg, idx) => {
+      const deskGroup = draggableGroups.get(cfg.deskId);
+      const startX = (deskGroup?.position.x ?? 0);
+      const startZ = (deskGroup?.position.z ?? 0) + 0.92;
+      const rig = createAgentMesh(cfg);
+      rig.root.position.set(startX, 0, startZ);
+      rig.root.rotation.y = Math.PI;
+      scene.add(rig.root);
+
       return {
-        layout,
-        x: startAtSync ? layout.syncX : layout.seatX,
-        y: startAtSync ? layout.syncY : layout.seatY,
+        config: cfg,
+        rig,
+        x: startX,
+        z: startZ,
+        rotY: Math.PI,
         waypoints: [],
         waypointIdx: 0,
-        facing: 'down',
-        activity: seed.activity,
-        bubbleText: seed.short,
-        bubbleKind: seed.kind,
-        activityDetail: seed.detail,
-        nextSwitchAt: 6 + idx * 2.4,
-        lastForcedMode: '',
-        collabPartnerId:
-          idx === 1 ? 'assets-fleet' : idx === 2 ? 'comms-handover' : null,
-        phaseSeed: idx * 1.4,
+        destinationKind: 'desk',
+        activity: 'Working',
+        bubbleText: 'ONLINE',
+        nextRoutineAt: performance.now() + 5500 + idx * 3200,
       };
     });
 
-    const ACTIVITY_POOL: AgentActivityKind[] = [
-      'typing',
-      'running_tests',
-      'checking_core',
-      'thinking',
-      'writing_board',
-      'coffee_break',
-      'visit_standup',
-    ];
+    const getDestinationCoords = (
+      sim: AgentSimRuntime,
+      kind: 'desk' | 'standup' | 'synccore'
+    ): [number, number] => {
+      if (kind === 'standup') {
+        const tablePos = draggableGroups.get('prop-conference')?.position;
+        return [
+          (tablePos?.x ?? -4.1) + sim.config.standupOffset[0],
+          (tablePos?.z ?? 4.0) + sim.config.standupOffset[1],
+        ];
+      }
+      if (kind === 'synccore') {
+        const corePos = draggableGroups.get('prop-synccore')?.position;
+        return [
+          (corePos?.x ?? 6.9) + sim.config.syncOffset[0],
+          (corePos?.z ?? -2.7) + sim.config.syncOffset[1],
+        ];
+      }
+      const deskPos = draggableGroups.get(sim.config.deskId)?.position;
+      return [deskPos?.x ?? 0, (deskPos?.z ?? 0) + 0.92];
+    };
 
-    const assignActivity = (
-      ag: AgentSimState,
-      act: AgentActivityKind,
-      elapsed: number,
-      idx: number
+    const routeAgentTo = (
+      sim: AgentSimRuntime,
+      kind: 'desk' | 'standup' | 'synccore',
+      status: AgentActivityStatus,
+      bubble: string
     ) => {
-      ag.activity = act;
-      ag.nextSwitchAt = elapsed + 9 + ((idx * 2.7 + Math.floor(elapsed)) % 6);
-      let gx = ag.layout.seatX;
-      let gy = ag.layout.seatY;
-      ag.collabPartnerId = null;
-
-      if (act === 'typing') {
-        ag.bubbleText = 'TYPING...';
-        ag.bubbleKind = 'speech';
-        ag.activityDetail = `Typing updates at ${ag.layout.agentName} terminal`;
-        ag.collabPartnerId = idx === 0 ? 'preventive-maint' : null;
-      } else if (act === 'running_tests') {
-        ag.bubbleText = 'RUNNING TESTS';
-        ag.bubbleKind = 'speech';
-        ag.activityDetail = `Validating ${ag.layout.agentName} audit checks`;
-        ag.collabPartnerId = 'assets-fleet';
-      } else if (act === 'checking_core') {
-        gx = ag.layout.syncX;
-        gy = ag.layout.syncY;
-        ag.bubbleText = 'CHECKING CORE';
-        ag.bubbleKind = 'speech';
-        ag.activityDetail = 'Inspecting Sync Core memory terminal';
-      } else if (act === 'thinking') {
-        ag.bubbleText = '?';
-        ag.bubbleKind = 'thought';
-        ag.activityDetail = `Reviewing ${ag.layout.agentName} delta queue`;
-      } else if (act === 'writing_board') {
-        gx = 194 + (idx % 3) * 18;
-        gy = 48;
-        ag.bubbleText = 'UPDATING BOARD';
-        ag.bubbleKind = 'speech';
-        ag.activityDetail = 'Updating HQ Operations Whiteboard';
-      } else if (act === 'coffee_break') {
-        gx = idx % 2 === 0 ? 416 : 422;
-        gy = idx % 2 === 0 ? 64 : 186;
-        ag.bubbleText = 'COFFEE BREAK';
-        ag.bubbleKind = 'thought';
-        ag.activityDetail = 'Quick break in Ops Lounge';
-      } else {
-        gx = ag.layout.standupX;
-        gy = ag.layout.standupY;
-        ag.bubbleText = 'HUDDLE';
-        ag.bubbleKind = 'speech';
-        ag.activityDetail = 'Syncing at Stand-Up table';
-      }
-
-      ag.waypoints = buildPixelPath(ag.x, ag.y, gx, gy);
-      ag.waypointIdx = 0;
+      const [tx, tz] = getDestinationCoords(sim, kind);
+      sim.destinationKind = kind;
+      sim.waypoints = buildWorldWaypoints(sim.x, sim.z, tx, tz);
+      sim.waypointIdx = 0;
+      sim.activity = status;
+      sim.bubbleText = bubble;
     };
 
-    const hitBoxes: HitBox[] = [];
-    let currentHoveredId: string | null = null;
-    let isDragging = false;
-    let dragMoved = false;
-    let dragLastX = 0;
-    let dragLastY = 0;
-    let currentViewScale = 1;
+    // Camera transition target
+    const targetCamPos = new THREE.Vector3(...isoPreset.position);
+    const targetLookAt = new THREE.Vector3(...isoPreset.target);
+    let cameraAnimating = false;
+    let userOrbitInterrupted = false;
+    const followOffset = new THREE.Vector3(5.2, 5.4, 5.8);
 
-    const resizeCanvas = () => {
-      const rect = container.getBoundingClientRect();
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const w = Math.max(Math.floor(rect.width), 320);
-      const h = Math.max(Math.floor(rect.height), 260);
-      if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
-        canvas.width = Math.floor(w * dpr);
-        canvas.height = Math.floor(h * dpr);
+    const onControlStart = () => {
+      cameraAnimating = false;
+      userOrbitInterrupted = true;
+    };
+    controls.addEventListener('start', onControlStart);
+
+    applyPresetCameraRef.current = (preset: CameraPresetId) => {
+      userOrbitInterrupted = false;
+      cameraAnimating = true;
+      if (preset === 'follow') {
+        const targetAgent = agentSims.find((s) => s.config.stationId === focusedIdRef.current);
+        if (targetAgent) {
+          targetLookAt.set(targetAgent.x, 0.9, targetAgent.z);
+          targetCamPos.set(
+            targetAgent.x + followOffset.x,
+            followOffset.y,
+            targetAgent.z + followOffset.z
+          );
+        }
+        return;
       }
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      const cfg = CAMERA_PRESETS[preset];
+      targetCamPos.set(...cfg.position);
+      targetLookAt.set(...cfg.target);
     };
 
-    resizeCanvas();
-    const ro = new ResizeObserver(resizeCanvas);
-    ro.observe(container);
+    applyLayoutPositionsToSceneRef.current = (positions: OfficeLayoutPositions) => {
+      for (const [id, group] of draggableGroups.entries()) {
+        const next = positions[id];
+        if (next) {
+          group.position.set(next.x, 0, next.z);
+        }
+      }
+      for (const sim of agentSims) {
+        if (sim.destinationKind === 'desk' && sim.waypoints.length === 0) {
+          const [dx, dz] = getDestinationCoords(sim, 'desk');
+          sim.x = dx;
+          sim.z = dz;
+          sim.rig.root.position.set(dx, 0, dz);
+        }
+      }
+    };
+
+    let syncBurstUntil = 0;
+    triggerSyncPulseRef.current = () => {
+      syncBurstUntil = performance.now() + 9500;
+      agentSims.forEach((sim, idx) => {
+        if (idx % 2 === 0 && !standUpModeRef.current) {
+          routeAgentTo(sim, 'synccore', 'Checking Core', 'CHECKING CORE');
+        }
+      });
+    };
+
+    // Pointer Raycasting & Dragging in Edit Layout Mode
+    const raycaster = new THREE.Raycaster();
+    const pointerNdc = new THREE.Vector2();
+    const groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+    const dragIntersect = new THREE.Vector3();
+    const dragOffset = new THREE.Vector3();
+    let draggingId: string | null = null;
+    let pointerDownScreen = { x: 0, y: 0 };
+
+    const agentPickRoots = agentSims.map((s) => s.rig.root);
+    const draggableRoots = Array.from(draggableGroups.values());
+
+    const setSelectionRingsVisible = (activeId: string | null) => {
+      for (const [id, group] of draggableGroups.entries()) {
+        const ring = group.getObjectByName('selection-ring');
+        if (ring instanceof THREE.Mesh && ring.material instanceof THREE.MeshBasicMaterial) {
+          ring.material.visible = editLayoutModeRef.current && (activeId === null || id === activeId);
+          ring.material.color.setHex(id === activeId ? 0xf59e0b : 0x38bdf8);
+          ring.material.opacity = id === activeId ? 0.92 : 0.42;
+        }
+      }
+    };
+
+    const updateNdc = (clientX: number, clientY: number) => {
+      const rect = renderer.domElement.getBoundingClientRect();
+      pointerNdc.x = ((clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1;
+      pointerNdc.y = -((clientY - rect.top) / Math.max(1, rect.height)) * 2 + 1;
+    };
+
+    const findStationIdUpward = (obj: THREE.Object3D | null): string | null => {
+      let cur: THREE.Object3D | null = obj;
+      while (cur) {
+        if (typeof cur.userData?.stationId === 'string') return cur.userData.stationId;
+        cur = cur.parent;
+      }
+      return null;
+    };
+
+    const findDraggableIdUpward = (obj: THREE.Object3D | null): string | null => {
+      let cur: THREE.Object3D | null = obj;
+      while (cur) {
+        if (typeof cur.userData?.draggableId === 'string') return cur.userData.draggableId;
+        cur = cur.parent;
+      }
+      return null;
+    };
 
     const handlePointerDown = (e: PointerEvent) => {
-      isDragging = true;
-      dragMoved = false;
-      dragLastX = e.clientX;
-      dragLastY = e.clientY;
+      pointerDownScreen = { x: e.clientX, y: e.clientY };
+      updateNdc(e.clientX, e.clientY);
+      raycaster.setFromCamera(pointerNdc, camera);
+
+      if (editLayoutModeRef.current) {
+        const hits = raycaster.intersectObjects(draggableRoots, true);
+        if (hits.length > 0) {
+          const hitId = findDraggableIdUpward(hits[0].object);
+          if (hitId) {
+            const targetGroup = draggableGroups.get(hitId);
+            if (targetGroup && raycaster.ray.intersectPlane(groundPlane, dragIntersect)) {
+              draggingId = hitId;
+              dragOffset.copy(targetGroup.position).sub(dragIntersect);
+              controls.enabled = false;
+              renderer.domElement.style.cursor = 'grabbing';
+              setSelectionRingsVisible(hitId);
+              e.stopPropagation();
+            }
+          }
+        }
+      }
     };
 
     const handlePointerMove = (e: PointerEvent) => {
-      const rect = canvas.getBoundingClientRect();
-      const px = e.clientX - rect.left;
-      const py = e.clientY - rect.top;
+      updateNdc(e.clientX, e.clientY);
+      raycaster.setFromCamera(pointerNdc, camera);
 
-      if (isDragging) {
-        const dx = e.clientX - dragLastX;
-        const dy = e.clientY - dragLastY;
-        if (Math.abs(dx) > 3 || Math.abs(dy) > 3) dragMoved = true;
-        dragLastX = e.clientX;
-        dragLastY = e.clientY;
-        if (dragMoved && currentViewScale > 0) {
-          cameraRef.current.goalCenterX = Math.max(
-            60,
-            Math.min(SCENE_W - 60, cameraRef.current.goalCenterX - dx / currentViewScale)
-          );
-          cameraRef.current.goalCenterY = Math.max(
-            40,
-            Math.min(SCENE_H - 40, cameraRef.current.goalCenterY - dy / currentViewScale)
-          );
-          cameraRef.current.centerX = cameraRef.current.goalCenterX;
-          cameraRef.current.centerY = cameraRef.current.goalCenterY;
+      if (draggingId && editLayoutModeRef.current) {
+        const targetGroup = draggableGroups.get(draggingId);
+        if (targetGroup && raycaster.ray.intersectPlane(groundPlane, dragIntersect)) {
+          const rawX = dragIntersect.x + dragOffset.x;
+          const rawZ = dragIntersect.z + dragOffset.z;
+          const clamped = clampOfficePos(rawX, rawZ);
+          targetGroup.position.set(clamped.x, 0, clamped.z);
+
+          // If dragging a desk, gently keep seated agent synced with desk
+          const matchingSim = agentSims.find((s) => s.config.deskId === draggingId);
+          if (matchingSim && matchingSim.destinationKind === 'desk' && matchingSim.waypoints.length === 0) {
+            matchingSim.x = clamped.x;
+            matchingSim.z = clamped.z + 0.92;
+            matchingSim.rig.root.position.set(matchingSim.x, 0, matchingSim.z);
+          }
         }
         return;
       }
 
-      let found: HitBox | null = null;
-      for (let i = hitBoxes.length - 1; i >= 0; i--) {
-        const hb = hitBoxes[i];
-        if (px >= hb.sx && px <= hb.sx + hb.sw && py >= hb.sy && py <= hb.sy + hb.sh) {
-          found = hb;
-          break;
-        }
+      if (editLayoutModeRef.current) {
+        const hits = raycaster.intersectObjects(draggableRoots, true);
+        const hitId = hits.length > 0 ? findDraggableIdUpward(hits[0].object) : null;
+        renderer.domElement.style.cursor = hitId ? 'grab' : 'default';
+        setSelectionRingsVisible(hitId);
+        return;
       }
-      canvas.style.cursor = found ? 'pointer' : 'grab';
-      if (found?.id !== currentHoveredId) {
-        currentHoveredId = found?.id || null;
-        setHoveredTarget(
-          found
-            ? {
-                id: found.id,
-                label: found.label,
-                detail: found.detail,
-                statusText: found.statusText,
-                statusColor: found.statusColor,
-              }
-            : null
-        );
+
+      // Hover detection on agents & desks
+      const agentHits = raycaster.intersectObjects([...agentPickRoots, ...draggableRoots], true);
+      const hoveredStation =
+        agentHits.length > 0 ? findStationIdUpward(agentHits[0].object) : null;
+      if (hoveredStation !== hoveredIdRef.current) {
+        setHoveredId(hoveredStation);
       }
+      renderer.domElement.style.cursor = hoveredStation ? 'pointer' : 'grab';
     };
 
     const handlePointerUp = (e: PointerEvent) => {
-      if (!isDragging) return;
-      isDragging = false;
-      if (dragMoved) return;
+      if (draggingId) {
+        const targetGroup = draggableGroups.get(draggingId);
+        if (targetGroup) {
+          const clamped = clampOfficePos(targetGroup.position.x, targetGroup.position.z);
+          targetGroup.position.set(clamped.x, 0, clamped.z);
+          const nextPositions: OfficeLayoutPositions = {
+            ...layoutPositionsRef.current,
+            [draggingId]: clamped,
+          };
+          layoutPositionsRef.current = nextPositions;
+          setLayoutPositions(nextPositions);
+          saveOfficeLayout(nextPositions);
+        }
+        draggingId = null;
+        controls.enabled = true;
+        renderer.domElement.style.cursor = editLayoutModeRef.current ? 'grab' : 'default';
+        setSelectionRingsVisible(null);
+        return;
+      }
 
-      const rect = canvas.getBoundingClientRect();
-      const px = e.clientX - rect.left;
-      const py = e.clientY - rect.top;
-      for (let i = hitBoxes.length - 1; i >= 0; i--) {
-        const hb = hitBoxes[i];
-        if (px >= hb.sx && px <= hb.sx + hb.sw && py >= hb.sy && py <= hb.sy + hb.sh) {
-          if (hb.kind === 'agent') {
-            setFocusedId(hb.id);
-            liveRef.current.onSelectStation(hb.id);
-          } else if (hb.kind === 'synccore') {
-            handleSelectPreset(CAMERA_PRESETS[4]);
-            liveRef.current.onTriggerSync?.();
-          } else if (hb.kind === 'standup') {
-            handleToggleStandup();
-          } else if (hb.kind === 'lounge') {
-            handleSelectPreset(CAMERA_PRESETS[3]);
+      if (editLayoutModeRef.current) return;
+
+      const movedPx = Math.hypot(
+        e.clientX - pointerDownScreen.x,
+        e.clientY - pointerDownScreen.y
+      );
+      if (movedPx < 6) {
+        updateNdc(e.clientX, e.clientY);
+        raycaster.setFromCamera(pointerNdc, camera);
+        const hits = raycaster.intersectObjects([...agentPickRoots, ...draggableRoots], true);
+        if (hits.length > 0) {
+          const stId = findStationIdUpward(hits[0].object);
+          if (stId) {
+            setFocusedId(stId);
+            setCameraMode('follow');
+            applyPresetCameraRef.current('follow');
           }
-          break;
         }
       }
     };
 
-    const handleWheel = (e: WheelEvent) => {
-      e.preventDefault();
-      const factor = e.deltaY < 0 ? 1.12 : 0.9;
-      const nextZoom = Math.max(0.85, Math.min(2.8, cameraRef.current.goalZoom * factor));
-      cameraRef.current.goalZoom = nextZoom;
-    };
-
-    canvas.addEventListener('pointerdown', handlePointerDown);
+    renderer.domElement.addEventListener('pointerdown', handlePointerDown);
     window.addEventListener('pointermove', handlePointerMove);
     window.addEventListener('pointerup', handlePointerUp);
-    canvas.addEventListener('wheel', handleWheel, { passive: false });
 
-    let disposed = false;
+    // ResizeObserver for crisp responsive viewport
+    const resizeObserver = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const w = Math.max(300, Math.floor(entry.contentRect.width));
+        const h = Math.max(260, Math.floor(entry.contentRect.height));
+        camera.aspect = w / h;
+        camera.updateProjectionMatrix();
+        renderer.setSize(w, h, false);
+      }
+    });
+    resizeObserver.observe(host);
+
+    // Pre-allocated scratch vectors (zero allocations inside rAF)
+    const projVec = new THREE.Vector3();
+    let prevTime = performance.now();
+    let lastStatusPushAt = 0;
     let rafId = 0;
-    let prevNow = performance.now();
-    let lastUiSync = 0;
+    let swTimerId = 0;
+    let disposed = false;
 
-    // Scratch pixel-world canvas that holds dynamic pixel entities before blitting
-    const worldBuf = document.createElement('canvas');
-    worldBuf.width = SCENE_W;
-    worldBuf.height = SCENE_H;
-    const wCtx = worldBuf.getContext('2d');
-
-    const renderFrame = (now: number) => {
-      if (disposed) return;
-      const dt = Math.min((now - prevNow) / 1000, 0.1);
-      prevNow = now;
-      const elapsed = reducedMotion ? 0 : now * 0.001;
-      const live = liveRef.current;
-
-      // Smooth camera interpolation
-      const cam = cameraRef.current;
-      const lerp = reducedMotion ? 1 : Math.min(1, dt * 8);
-      cam.centerX += (cam.goalCenterX - cam.centerX) * lerp;
-      cam.centerY += (cam.goalCenterY - cam.centerY) * lerp;
-      cam.zoom += (cam.goalZoom - cam.zoom) * lerp;
-
-      // Update agent autonomous state & movement
-      const agentMoveState: boolean[] = [];
-      for (let i = 0; i < agents.length; i++) {
-        const ag = agents[i];
-        const snap = live.snapshotMap.get(ag.layout.stationId);
-        const status: StationLiveStatus = snap?.status || 'Idle';
-        const forcedMode = live.deltaSyncing
-          ? 'sync'
-          : live.standupMode
-            ? 'standup'
-            : '';
-
-        if (forcedMode !== ag.lastForcedMode) {
-          ag.lastForcedMode = forcedMode;
-          if (forcedMode === 'sync') {
-            ag.activity = 'checking_core';
-            ag.bubbleText = 'CHECKING CORE';
-            ag.bubbleKind = 'speech';
-            ag.activityDetail = 'Syncing live deltas with Sync Core';
-            ag.waypoints = buildPixelPath(ag.x, ag.y, ag.layout.syncX, ag.layout.syncY);
-            ag.waypointIdx = 0;
-          } else if (forcedMode === 'standup') {
-            ag.activity = 'visit_standup';
-            ag.bubbleText = status === 'Needs Triage' ? 'ALERT!' : 'STAND-UP';
-            ag.bubbleKind = 'speech';
-            ag.activityDetail = 'Reporting station telemetry in Stand-Up huddle';
-            ag.waypoints = buildPixelPath(ag.x, ag.y, ag.layout.standupX, ag.layout.standupY);
-            ag.waypointIdx = 0;
-          } else {
-            const nextAct = ACTIVITY_POOL[(i + Math.floor(elapsed / 5)) % ACTIVITY_POOL.length];
-            assignActivity(ag, nextAct, elapsed, i);
-          }
-        } else if (!forcedMode && !reducedMotion && elapsed >= ag.nextSwitchAt) {
-          const idxOffset = Math.floor((elapsed + i * 3) / 7);
-          const nextAct =
-            status === 'Needs Triage'
-              ? idxOffset % 2 === 0
-                ? 'checking_core'
-                : 'running_tests'
-              : ACTIVITY_POOL[(i + idxOffset) % ACTIVITY_POOL.length];
-          assignActivity(ag, nextAct, elapsed, i);
+    const afterDraw = (cb: () => void) => {
+      const gl = renderer.getContext() as WebGL2RenderingContext;
+      if (typeof gl.fenceSync !== 'function') {
+        swTimerId = window.setTimeout(cb, 80);
+        return;
+      }
+      const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+      if (!sync) {
+        swTimerId = window.setTimeout(cb, 80);
+        return;
+      }
+      const poll = () => {
+        if (disposed) {
+          gl.deleteSync(sync);
+          return;
         }
+        const state = gl.clientWaitSync(sync, 0, 0);
+        if (state === gl.ALREADY_SIGNALED || state === gl.CONDITION_SATISFIED) {
+          gl.deleteSync(sync);
+          swTimerId = window.setTimeout(cb, 80);
+        } else {
+          swTimerId = window.setTimeout(poll, 4);
+        }
+      };
+      gl.flush();
+      poll();
+    };
 
-        // Move toward waypoint
-        let isMoving = false;
-        if (ag.waypointIdx < ag.waypoints.length) {
-          const [tx, ty] = ag.waypoints[ag.waypointIdx];
-          const dx = tx - ag.x;
-          const dy = ty - ag.y;
-          const dist = Math.hypot(dx, dy);
-          if (dist < 1.2) {
-            ag.x = tx;
-            ag.y = ty;
-            ag.waypointIdx += 1;
-          } else {
-            isMoving = true;
-            const speed = 44; // logical pixels / sec
-            const step = Math.min(dist, speed * dt);
-            ag.x += (dx / dist) * step;
-            ag.y += (dy / dist) * step;
-            if (Math.abs(dx) > Math.abs(dy)) {
-              ag.facing = dx < 0 ? 'left' : 'right';
-            } else {
-              ag.facing = dy < 0 ? 'up' : 'down';
+    const tick = (now: number) => {
+      if (disposed) return;
+      const dt = Math.min(0.08, Math.max(0.008, (now - prevTime) / 1000));
+      prevTime = now;
+
+      // Update selection ring visibility cleanly if editLayoutMode toggled
+      if (!draggingId) {
+        for (const [, group] of draggableGroups.entries()) {
+          const ring = group.getObjectByName('selection-ring');
+          if (ring instanceof THREE.Mesh && ring.material instanceof THREE.MeshBasicMaterial) {
+            if (!editLayoutModeRef.current && ring.material.visible) {
+              ring.material.visible = false;
+            } else if (editLayoutModeRef.current && !ring.material.visible) {
+              ring.material.visible = true;
+              ring.material.opacity = 0.4;
+              ring.material.color.setHex(0x38bdf8);
             }
           }
-        } else {
-          ag.facing = ag.activity === 'writing_board' ? 'up' : 'down';
-        }
-        agentMoveState[i] = isMoving;
-      }
-
-      // Sync activity readout to React banner at ~1.5Hz
-      if (now - lastUiSync > 700) {
-        lastUiSync = now;
-        const nextMap: Record<string, string> = {};
-        for (const a of agents) nextMap[a.layout.stationId] = a.activityDetail;
-        setAgentActivities(nextMap);
-      }
-
-      // 1. Draw logical pixel scene onto worldBuf (480x280 crisp pixels)
-      if (wCtx) {
-        wCtx.imageSmoothingEnabled = false;
-        wCtx.clearRect(0, 0, SCENE_W, SCENE_H);
-        wCtx.drawImage(offscreen, 0, 0);
-
-        // Draw animated Server Room & Sync Core
-        drawServerRoomAndSyncCore(
-          wCtx,
-          elapsed,
-          live.deltaSyncing,
-          live.selectedStationId === 'synccore' || currentHoveredId === 'synccore'
-        );
-
-        // Y-sort agents for clean RPG depth overlap
-        const sortedAgents = [...agents].sort((a, b) => a.y - b.y);
-        for (const ag of sortedAgents) {
-          const idx = agents.indexOf(ag);
-          const snap = live.snapshotMap.get(ag.layout.stationId);
-          const status: StationLiveStatus = snap?.status || 'Idle';
-          const isSel =
-            live.selectedStationId === ag.layout.stationId ||
-            currentHoveredId === ag.layout.stationId;
-          drawPixelCharacter(
-            wCtx,
-            ag,
-            status,
-            isSel,
-            elapsed,
-            agentMoveState[idx]
-          );
         }
       }
 
-      // 2. Blit crisp pixel-art world onto display canvas with zoom/pan
-      const viewW = container.clientWidth;
-      const viewH = container.clientHeight;
-      ctx.fillStyle = '#0f1623';
-      ctx.fillRect(0, 0, viewW, viewH);
+      // Sync Core Crystal Animation
+      const coreActive = deltaSyncingRef.current || now < syncBurstUntil;
+      syncCoreRig.crystal.rotation.y += dt * (coreActive ? 2.8 : 0.9);
+      syncCoreRig.crystal.position.y = 1.38 + Math.sin(now * 0.0032) * 0.08;
+      syncCoreRig.innerRing.rotation.z += dt * (coreActive ? 2.1 : 0.7);
+      syncCoreRig.outerRing.rotation.y -= dt * (coreActive ? 1.7 : 0.55);
+      syncCoreRig.crystalMat.color.setHex(coreActive ? 0xf59e0b : 0x38bdf8);
+      syncCoreRig.crystalMat.emissive.setHex(coreActive ? 0xea580c : 0x0ea5e9);
+      syncCoreRig.coreLight.color.setHex(coreActive ? 0xf59e0b : 0x38bdf8);
+      syncCoreRig.coreLight.intensity = coreActive
+        ? 3.2 + Math.sin(now * 0.01) * 0.6
+        : 2.0 + Math.sin(now * 0.004) * 0.25;
 
-      const baseFitScale = Math.min(viewW / SCENE_W, viewH / SCENE_H);
-      const scale = Math.max(1, baseFitScale * cam.zoom);
-      currentViewScale = scale;
-
-      const drawW = SCENE_W * scale;
-      const drawH = SCENE_H * scale;
-      const offsetX = Math.round(viewW / 2 - cam.centerX * scale);
-      const offsetY = Math.round(viewH / 2 - cam.centerY * scale);
-
-      ctx.imageSmoothingEnabled = false;
-      ctx.drawImage(worldBuf, offsetX, offsetY, drawW, drawH);
-
-      const toScreenX = (wx: number) => offsetX + wx * scale;
-      const toScreenY = (wy: number) => offsetY + wy * scale;
-
-      // 3. Draw animated pixel arrows between active agents, collaborators & Sync Core
-      const byId = new Map<string, AgentSimState>();
-      for (const ag of agents) byId.set(ag.layout.stationId, ag);
-
-      for (const ag of agents) {
-        const snap = live.snapshotMap.get(ag.layout.stationId);
-        const status: StationLiveStatus = snap?.status || 'Idle';
-        const connectsToCore =
-          live.deltaSyncing ||
-          ag.activity === 'checking_core' ||
-          status === 'Needs Triage' ||
-          status === 'New Deltas';
-
-        if (connectsToCore) {
-          const arrowColor =
-            status === 'Needs Triage'
-              ? '#fb7185'
-              : live.deltaSyncing
-                ? '#fb923c'
-                : '#38bdf8';
-          drawAnimatedPixelArrow(
-            ctx,
-            ag.x,
-            ag.y - 6,
-            SYNC_CORE_POS.x + 12,
-            SYNC_CORE_POS.y - 4,
-            arrowColor,
-            elapsed,
-            toScreenX,
-            toScreenY,
-            scale
-          );
-        }
-
-        if (ag.collabPartnerId) {
-          const partner = byId.get(ag.collabPartnerId);
-          if (partner) {
-            drawAnimatedPixelArrow(
-              ctx,
-              ag.x,
-              ag.y - 8,
-              partner.x,
-              partner.y - 8,
-              '#4ade80',
-              elapsed,
-              toScreenX,
-              toScreenY,
-              scale
+      // Server Rack LED subtle activity blink
+      rackRigs.forEach((rack, rIdx) => {
+        rack.ledMeshes.forEach((led, lIdx) => {
+          const mat = led.material;
+          if (mat instanceof THREE.MeshBasicMaterial) {
+            const wave = Math.sin(now * 0.006 + rIdx * 1.7 + lIdx * 0.9);
+            mat.color.setHex(
+              coreActive
+                ? wave > 0
+                  ? 0xf59e0b
+                  : 0x38bdf8
+                : wave > -0.3
+                ? lIdx % 2 === 0
+                  ? 0x22d3ee
+                  : 0x10b981
+                : 0x1e293b
             );
           }
+        });
+      });
+
+      const currentHostWidth = renderer.domElement.clientWidth || 900;
+      const currentHostHeight = renderer.domElement.clientHeight || 540;
+
+      // Agent state machine + locomotion
+      agentSims.forEach((sim, idx) => {
+        const snap = snapshotsRef.current.find((s) => s.id === sim.config.stationId);
+        const isChatTyping = typingAgentIdRef.current === sim.config.stationId;
+        const isStandUp = standUpModeRef.current;
+
+        // Enforce priority overrides: Chat Typing -> Stand-Up -> Periodic Routines
+        if (isChatTyping) {
+          if (sim.destinationKind !== 'desk') {
+            routeAgentTo(sim, 'desk', 'Typing', 'TYPING...');
+          } else {
+            sim.activity = 'Typing';
+            sim.bubbleText = 'TYPING...';
+          }
+        } else if (isStandUp) {
+          if (sim.destinationKind !== 'standup') {
+            routeAgentTo(sim, 'standup', 'Stand-Up', 'STAND-UP');
+          }
+        } else if (sim.destinationKind === 'standup') {
+          routeAgentTo(sim, 'desk', 'Working', 'WORKING');
+        } else if (now >= sim.nextRoutineAt && sim.waypoints.length === 0) {
+          sim.nextRoutineAt = now + 7500 + ((idx * 1900) % 5000);
+          const roll = (idx + Math.floor(now / 7000)) % 4;
+          if (roll === 0 && sim.destinationKind !== 'synccore') {
+            routeAgentTo(sim, 'synccore', 'Checking Core', 'CHECKING CORE');
+          } else if (sim.destinationKind !== 'desk') {
+            routeAgentTo(sim, 'desk', 'Typing', 'TYPING...');
+          } else if (roll === 1) {
+            sim.activity = 'Typing';
+            sim.bubbleText = 'TYPING...';
+          } else if (roll === 2) {
+            sim.activity = 'Working';
+            sim.bubbleText = snap && snap.unacknowledgedCount > 0 ? `${snap.unacknowledgedCount} ALERTS` : 'MONITORING';
+          } else {
+            sim.activity = 'Idle';
+            sim.bubbleText = snap?.status === 'Needs Triage' ? 'TRIAGE!' : '';
+          }
         }
-      }
 
-      // 4. Rebuild hitBoxes & draw crisp pixel nameplates + speech/thought bubbles
-      hitBoxes.length = 0;
+        // Advance along waypoints
+        let isWalking = false;
+        if (sim.waypointIdx < sim.waypoints.length) {
+          isWalking = true;
+          const [wx, wz] = sim.waypoints[sim.waypointIdx];
+          const dx = wx - sim.x;
+          const dz = wz - sim.z;
+          const dist = Math.hypot(dx, dz);
+          const speed = 2.35;
 
-      // Sync Core Nameplate & HitBox
-      const scSx = toScreenX(SYNC_CORE_POS.x);
-      const scSy = toScreenY(SYNC_CORE_POS.y - 24);
-      const syncSelected =
-        live.selectedStationId === 'synccore' || currentHoveredId === 'synccore';
-      drawPixelNameplate(
-        ctx,
-        scSx,
-        scSy - 18,
-        'SYNC CORE',
-        live.deltaSyncing ? '#fb923c' : '#38bdf8',
-        syncSelected
-      );
-      if (live.deltaSyncing) {
-        drawPixelSpeechBubble(
-          ctx,
-          scSx,
-          scSy - 36,
-          'SYNCING...',
-          'speech',
-          '#fb923c'
-        );
-      }
-      hitBoxes.push({
-        id: 'synccore',
-        kind: 'synccore',
-        label: 'Sync Core · Memory Terminal',
-        detail: live.deltaSyncing
-          ? 'Polling live CMMS changes right now...'
-          : `Click to run live Delta Check · Last sync ${formatCompactTime(live.monitorState?.lastCheckedAt)}`,
-        statusText: live.deltaSyncing ? 'Syncing' : 'Ready',
-        statusColor: live.deltaSyncing ? '#fb923c' : '#38bdf8',
-        sx: toScreenX(SYNC_CORE_POS.x - SYNC_CORE_POS.w / 2 - 4),
-        sy: toScreenY(SYNC_CORE_POS.y - SYNC_CORE_POS.h / 2 - 4),
-        sw: (SYNC_CORE_POS.w + 8) * scale,
-        sh: (SYNC_CORE_POS.h + 8) * scale,
-      });
-
-      // Stand-Up & Lounge quick hit zones
-      hitBoxes.push({
-        id: 'standup-zone',
-        kind: 'standup',
-        label: 'Stand-Up Table',
-        detail: live.standupMode
-          ? 'Click to return agents to their desks'
-          : 'Click to call all IT agents into Stand-Up Mode',
-        statusText: live.standupMode ? 'Active' : 'Ready',
-        statusColor: '#4ade80',
-        sx: toScreenX(STANDUP_TABLE_POS.x - 26),
-        sy: toScreenY(STANDUP_TABLE_POS.y - 18),
-        sw: 52 * scale,
-        sh: 36 * scale,
-      });
-
-      hitBoxes.push({
-        id: 'lounge-zone',
-        kind: 'lounge',
-        label: 'Ops Lounge',
-        detail: 'Break sofas & kitchenette · Click to zoom here',
-        statusText: 'Open',
-        statusColor: '#38bdf8',
-        sx: toScreenX(LOUNGE_CENTER_POS.x - 26),
-        sy: toScreenY(LOUNGE_CENTER_POS.y - 26),
-        sw: 52 * scale,
-        sh: 52 * scale,
-      });
-
-      // Agent nameplates, bubbles & hitBoxes
-      for (const ag of agents) {
-        const snap = live.snapshotMap.get(ag.layout.stationId);
-        const status: StationLiveStatus = snap?.status || 'Idle';
-        const pendingCount = snap?.unacknowledgedCount || 0;
-        const isSel =
-          live.selectedStationId === ag.layout.stationId ||
-          currentHoveredId === ag.layout.stationId;
-
-        const ax = toScreenX(ag.x);
-        const ay = toScreenY(ag.y - 21);
-
-        drawPixelNameplate(
-          ctx,
-          ax,
-          ay - 17,
-          ag.layout.nameplate,
-          statusCssColor(status),
-          isSel,
-          pendingCount
-        );
-
-        const activeBubble =
-          status === 'Needs Triage'
-            ? { text: 'TRIAGE!', kind: 'speech' as const, color: '#fb7185' }
-            : { text: ag.bubbleText, kind: ag.bubbleKind, color: ag.layout.accentHex };
-
-        if (activeBubble.text) {
-          drawPixelSpeechBubble(
-            ctx,
-            ax,
-            ay - 35,
-            activeBubble.text,
-            activeBubble.kind,
-            activeBubble.color
+          if (dist < 0.08) {
+            sim.x = wx;
+            sim.z = wz;
+            sim.waypointIdx += 1;
+            if (sim.waypointIdx >= sim.waypoints.length) {
+              sim.waypoints = [];
+            }
+          } else {
+            const step = Math.min(dist, speed * dt);
+            sim.x += (dx / dist) * step;
+            sim.z += (dz / dist) * step;
+            const targetAngle = Math.atan2(dx, dz);
+            const angleDiff = Math.atan2(
+              Math.sin(targetAngle - sim.rotY),
+              Math.cos(targetAngle - sim.rotY)
+            );
+            sim.rotY += angleDiff * Math.min(1, dt * 10);
+          }
+        } else {
+          // Face target station naturally when arrived
+          let desiredRot = Math.PI;
+          if (sim.destinationKind === 'standup') {
+            const tablePos = draggableGroups.get('prop-conference')?.position;
+            if (tablePos) {
+              desiredRot = Math.atan2(tablePos.x - sim.x, tablePos.z - sim.z);
+            }
+          } else if (sim.destinationKind === 'synccore') {
+            const corePos = draggableGroups.get('prop-synccore')?.position;
+            if (corePos) {
+              desiredRot = Math.atan2(corePos.x - sim.x, corePos.z - sim.z);
+            }
+          }
+          const angleDiff = Math.atan2(
+            Math.sin(desiredRot - sim.rotY),
+            Math.cos(desiredRot - sim.rotY)
           );
+          sim.rotY += angleDiff * Math.min(1, dt * 7);
         }
 
-        hitBoxes.push({
-          id: ag.layout.stationId,
-          kind: 'agent',
-          label: snap?.name || ag.layout.agentName,
-          detail: snap?.latestDelta
-            ? snap.latestDelta.title
-            : ag.activityDetail,
-          statusText: pendingCount > 0 ? `${status} (${pendingCount})` : status,
-          statusColor: statusCssColor(status),
-          sx: toScreenX(ag.x - 14),
-          sy: toScreenY(ag.y - 28),
-          sw: 28 * scale,
-          sh: 34 * scale,
+        sim.rig.root.position.set(sim.x, 0, sim.z);
+        sim.rig.root.rotation.y = sim.rotY;
+
+        // Articulated Walk vs Typing vs Idle Pose
+        if (isWalking) {
+          const swing = Math.sin(now * 0.011 + idx) * 0.62;
+          sim.rig.leftLeg.rotation.x = swing;
+          sim.rig.rightLeg.rotation.x = -swing;
+          sim.rig.leftArm.rotation.x = -swing * 0.75;
+          sim.rig.rightArm.rotation.x = swing * 0.75;
+          sim.rig.bodyGroup.position.y = Math.abs(Math.sin(now * 0.011 + idx)) * 0.045;
+        } else if (sim.activity === 'Typing' || sim.activity === 'Working') {
+          sim.rig.leftLeg.rotation.x = 0;
+          sim.rig.rightLeg.rotation.x = 0;
+          sim.rig.leftArm.rotation.x = -0.85 + Math.sin(now * 0.02 + idx) * 0.16;
+          sim.rig.rightArm.rotation.x = -0.85 - Math.sin(now * 0.02 + idx) * 0.16;
+          sim.rig.bodyGroup.position.y = Math.sin(now * 0.004 + idx) * 0.015;
+        } else {
+          sim.rig.leftLeg.rotation.x = 0;
+          sim.rig.rightLeg.rotation.x = 0;
+          sim.rig.leftArm.rotation.x = 0;
+          sim.rig.rightArm.rotation.x = 0;
+          sim.rig.bodyGroup.position.y = Math.sin(now * 0.003 + idx) * 0.02;
+        }
+
+        // Halo color reflecting triage urgency or focus
+        const isFocused = focusedIdRef.current === sim.config.stationId;
+        const haloColor =
+          snap?.status === 'Needs Triage'
+            ? 0xf43f5e
+            : snap?.status === 'New Deltas'
+            ? 0xf97316
+            : isFocused
+            ? 0x38bdf8
+            : 0x10b981;
+        sim.rig.haloMaterial.color.setHex(haloColor);
+        sim.rig.haloMaterial.opacity = isFocused ? 0.92 : 0.45;
+        sim.rig.statusHalo.scale.setScalar(isFocused ? 1.24 : 1.0);
+
+        // Update Projected HTML Nameplate & Speech Bubble without React re-renders
+        projVec.set(sim.x, 1.56, sim.z);
+        projVec.project(camera);
+        const btn = labelRefs.current[sim.config.stationId];
+        if (btn) {
+          if (projVec.z > 1 || projVec.z < -1) {
+            btn.style.opacity = '0';
+            btn.style.pointerEvents = 'none';
+          } else {
+            const sx = (projVec.x * 0.5 + 0.5) * currentHostWidth;
+            const sy = (-projVec.y * 0.5 + 0.5) * currentHostHeight;
+            btn.style.opacity = '1';
+            btn.style.pointerEvents = editLayoutModeRef.current ? 'none' : 'auto';
+            btn.style.transform = `translate3d(${sx.toFixed(1)}px, ${sy.toFixed(1)}px, 0) translate(-50%, -100%)`;
+          }
+        }
+        const bubbleEl = bubbleRefs.current[sim.config.stationId];
+        if (bubbleEl) {
+          const showBubble = Boolean(sim.bubbleText) && (
+            isChatTyping ||
+            isStandUp ||
+            sim.activity === 'Checking Core' ||
+            sim.activity === 'Typing' ||
+            isFocused ||
+            (snap && snap.unacknowledgedCount > 0)
+          );
+          bubbleEl.style.display = showBubble ? 'block' : 'none';
+          if (showBubble && bubbleEl.textContent !== sim.bubbleText) {
+            bubbleEl.textContent = sim.bubbleText;
+          }
+        }
+      });
+
+      // Push subtle live status badges to React card HUD every ~500ms only when changed
+      if (now - lastStatusPushAt > 500) {
+        lastStatusPushAt = now;
+        setAgentLiveStatuses((prev) => {
+          let changed = false;
+          for (const sim of agentSims) {
+            if (prev[sim.config.stationId] !== sim.activity) {
+              changed = true;
+              break;
+            }
+          }
+          if (!changed) return prev;
+          const next: Record<string, AgentActivityStatus> = {};
+          for (const sim of agentSims) next[sim.config.stationId] = sim.activity;
+          return next;
         });
       }
 
-      if (!reducedMotion) {
-        rafId = requestAnimationFrame(renderFrame);
+      // Smooth Camera Follow or Preset Lerp
+      if (cameraModeRef.current === 'follow' && !editLayoutModeRef.current) {
+        const targetAgent = agentSims.find((s) => s.config.stationId === focusedIdRef.current);
+        if (targetAgent) {
+          targetLookAt.set(targetAgent.x, 0.9, targetAgent.z);
+          controls.target.x = THREE.MathUtils.damp(controls.target.x, targetLookAt.x, 5.5, dt);
+          controls.target.y = THREE.MathUtils.damp(controls.target.y, targetLookAt.y, 5.5, dt);
+          controls.target.z = THREE.MathUtils.damp(controls.target.z, targetLookAt.z, 5.5, dt);
+
+          if (!userOrbitInterrupted) {
+            targetCamPos.set(
+              targetAgent.x + followOffset.x,
+              followOffset.y,
+              targetAgent.z + followOffset.z
+            );
+            camera.position.x = THREE.MathUtils.damp(camera.position.x, targetCamPos.x, 4.5, dt);
+            camera.position.y = THREE.MathUtils.damp(camera.position.y, targetCamPos.y, 4.5, dt);
+            camera.position.z = THREE.MathUtils.damp(camera.position.z, targetCamPos.z, 4.5, dt);
+          }
+        }
+      } else if (cameraAnimating) {
+        camera.position.x = THREE.MathUtils.damp(camera.position.x, targetCamPos.x, 6.2, dt);
+        camera.position.y = THREE.MathUtils.damp(camera.position.y, targetCamPos.y, 6.2, dt);
+        camera.position.z = THREE.MathUtils.damp(camera.position.z, targetCamPos.z, 6.2, dt);
+        controls.target.x = THREE.MathUtils.damp(controls.target.x, targetLookAt.x, 6.2, dt);
+        controls.target.y = THREE.MathUtils.damp(controls.target.y, targetLookAt.y, 6.2, dt);
+        controls.target.z = THREE.MathUtils.damp(controls.target.z, targetLookAt.z, 6.2, dt);
+        if (
+          camera.position.distanceTo(targetCamPos) < 0.05 &&
+          controls.target.distanceTo(targetLookAt) < 0.05
+        ) {
+          cameraAnimating = false;
+        }
+      }
+
+      controls.update();
+      renderer.render(scene, camera);
+
+      if (isSoftwareGl) {
+        afterDraw(() => {
+          if (!disposed) tick(performance.now());
+        });
+      } else {
+        rafId = requestAnimationFrame(tick);
       }
     };
 
-    rafId = requestAnimationFrame(renderFrame);
+    if (isSoftwareGl) {
+      tick(performance.now());
+    } else {
+      rafId = requestAnimationFrame(tick);
+    }
 
     return () => {
       disposed = true;
       cancelAnimationFrame(rafId);
-      ro.disconnect();
-      canvas.removeEventListener('pointerdown', handlePointerDown);
+      clearTimeout(swTimerId);
+      resizeObserver.disconnect();
+      controls.removeEventListener('start', onControlStart);
+      renderer.domElement.removeEventListener('webglcontextlost', handleContextLost);
+      renderer.domElement.removeEventListener('webglcontextrestored', handleContextRestored);
+      renderer.domElement.removeEventListener('pointerdown', handlePointerDown);
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', handlePointerUp);
-      canvas.removeEventListener('wheel', handleWheel);
+      controls.dispose();
+      envRT.dispose();
+      pmremGenerator.dispose();
+      scene.traverse((obj) => {
+        if (obj instanceof THREE.Mesh) {
+          obj.geometry?.dispose();
+          if (Array.isArray(obj.material)) {
+            obj.material.forEach((m) => {
+              const maybeMap = (m as THREE.MeshStandardMaterial).map;
+              if (maybeMap) maybeMap.dispose();
+              m.dispose();
+            });
+          } else if (obj.material) {
+            const maybeMap = (obj.material as THREE.MeshStandardMaterial).map;
+            if (maybeMap) maybeMap.dispose();
+            obj.material.dispose();
+          }
+        }
+      });
+      renderer.dispose();
+      if (host.contains(renderer.domElement)) {
+        host.removeChild(renderer.domElement);
+      }
     };
   }, []);
 
-  const containerClass = isFullscreen
-    ? 'fixed inset-0 z-50 bg-[#0f1623] flex flex-col'
-    : compact
-      ? 'relative h-[430px] rounded-xl overflow-hidden border border-slate-800 bg-[#0f1623] flex flex-col'
-      : 'relative h-[530px] rounded-xl overflow-hidden border border-slate-800 bg-[#0f1623] flex flex-col';
+  const focusedSnapshot = snapshotById.get(hoveredId || focusedId) || snapshots[0];
+  const focusedConfig =
+    AGENT_CONFIGS.find((a) => a.stationId === (hoveredId || focusedId)) ||
+    AGENT_CONFIGS[0];
+  const focusedActivity = agentLiveStatuses[focusedConfig.stationId] || 'Working';
+  const drawerAgentId = (focusedId || 'assets-fleet') as AgentChatId;
+  const drawerStation = snapshotById.get(drawerAgentId) || null;
 
   return (
-    <div className={containerClass}>
-      {/* Top HQ Header & Agent Roster Bar */}
-      <div className="shrink-0 border-b border-slate-800 bg-[#111827] px-3 py-2 space-y-2 z-10">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="text-[10px] font-mono text-slate-400">
-            WATERMARK:{' '}
-            <span className="text-slate-200 tabular-nums">
-              {monitorState?.lastCheckedAt
-                ? formatCompactTime(monitorState.lastCheckedAt)
-                : 'Awaiting sync'}
-            </span>
-          </div>
+    <div
+      ref={containerRef}
+      className={`relative rounded-xl border border-slate-800 bg-[#0b1220] overflow-hidden select-none ${
+        isFullscreen
+          ? 'h-screen w-screen rounded-none'
+          : compact
+          ? 'h-[470px]'
+          : 'h-[580px] lg:h-[640px]'
+      }`}
+    >
+      {/* Three.js Canvas Host */}
+      <div ref={canvasHostRef} className="absolute inset-0 w-full h-full" />
 
-          <div className="text-center font-mono text-[11px] sm:text-xs font-bold tracking-[0.22em] text-amber-300/95 uppercase">
-            TRISTELLAR HEADQUARTERS
-          </div>
+      {/* Projected Screen-Space Agent Nameplates & Speech Bubbles */}
+      <div className="absolute inset-0 pointer-events-none overflow-hidden z-10">
+        {AGENT_CONFIGS.map((cfg) => {
+          const snap = snapshotById.get(cfg.stationId);
+          const isFocused = focusedId === cfg.stationId;
+          const dotClass = getStationStatusDotClass(snap);
 
-          <div className="flex items-center gap-1.5">
+          return (
             <button
+              key={cfg.stationId}
+              ref={(el) => {
+                labelRefs.current[cfg.stationId] = el;
+              }}
               type="button"
-              onClick={handleToggleStandup}
-              className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[10px] font-semibold tracking-wider uppercase transition-colors ${
-                standupMode
-                  ? 'border-emerald-500 bg-emerald-950/80 text-emerald-200'
-                  : 'border-emerald-700/70 bg-emerald-950/50 text-emerald-300 hover:bg-emerald-900/60'
-              }`}
+              onClick={() => handleFocusAgent(cfg.stationId, true)}
+              className="absolute top-0 left-0 flex flex-col items-center gap-1 focus:outline-none group"
+              style={{ opacity: 0 }}
             >
-              <Users className="w-3 h-3" />
-              <span>{standupMode ? 'Stand-Up Active' : 'Stand-Up Mode'}</span>
+              <div
+                ref={(el) => {
+                  bubbleRefs.current[cfg.stationId] = el;
+                }}
+                className="px-2 py-0.5 rounded-md bg-slate-950/95 border border-cyan-500/70 text-[10px] font-mono font-semibold text-cyan-200 shadow-md whitespace-nowrap"
+                style={{ display: 'none' }}
+              />
+              <span
+                className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-[10px] font-mono font-semibold tracking-wide whitespace-nowrap transition-colors ${
+                  isFocused
+                    ? 'bg-slate-900 border-cyan-400 text-white shadow-lg'
+                    : 'bg-slate-950/90 border-slate-700/90 text-slate-200 group-hover:border-cyan-500/80'
+                }`}
+              >
+                <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${dotClass}`} />
+                <span>{cfg.nameplate}</span>
+              </span>
             </button>
-            <button
-              type="button"
-              onClick={() => setIsFullscreen((prev) => !prev)}
-              className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-[10px] font-medium text-slate-200 hover:bg-slate-800"
-              title={isFullscreen ? 'Exit Fullscreen' : 'Expand Pixel Office View'}
-            >
-              {isFullscreen ? (
-                <Minimize2 className="w-3 h-3" />
-              ) : (
-                <Maximize2 className="w-3 h-3" />
-              )}
-            </button>
-          </div>
-        </div>
+          );
+        })}
+      </div>
 
-        {/* Agent Roster Strip */}
-        <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
-          {STATION_PIXEL_LAYOUTS.map((layout) => {
-            const snap = snapshotMap.get(layout.stationId);
-            const status: StationLiveStatus = snap?.status || 'Idle';
-            const pendingCount = snap?.unacknowledgedCount || 0;
-            const isSelected = focusedId === layout.stationId;
+      {/* Floating Top Agent Pill Bar + Follow / Overview Toggle */}
+      <div className="absolute top-3 left-3 right-3 z-20 flex flex-wrap items-center justify-between gap-2 pointer-events-none">
+        <div className="pointer-events-auto flex flex-wrap items-center gap-1.5 bg-slate-950/95 border border-slate-800 rounded-xl px-2.5 py-1.5 shadow-xl max-w-full overflow-x-auto">
+          {AGENT_CONFIGS.map((cfg) => {
+            const snap = snapshotById.get(cfg.stationId);
+            const active = focusedId === cfg.stationId;
+            const count = snap?.unacknowledgedCount ?? 0;
+
             return (
               <button
-                key={layout.stationId}
+                key={cfg.stationId}
                 type="button"
-                onClick={() => {
-                  setFocusedId(layout.stationId);
-                  onSelectStation(layout.stationId);
-                }}
-                className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
-                  isSelected
-                    ? 'border-sky-400 bg-slate-800 text-white'
-                    : 'border-slate-800 bg-slate-900/90 text-slate-300 hover:border-slate-700 hover:text-white'
+                onClick={() => handleFocusAgent(cfg.stationId, true)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium transition-colors whitespace-nowrap ${
+                  active
+                    ? 'bg-cyan-500/20 border border-cyan-400/80 text-white'
+                    : 'border border-transparent text-slate-300 hover:bg-slate-800/80 hover:text-white'
                 }`}
               >
                 <span
-                  className="w-2 h-2 shrink-0"
-                  style={{ backgroundColor: statusCssColor(status) }}
-                  aria-hidden="true"
+                  className={`w-2 h-2 rounded-full shrink-0 ${getStationStatusDotClass(snap)}`}
                 />
-                <span>{layout.agentName}</span>
-                {pendingCount > 0 && (
-                  <span className="font-mono text-[10px] text-amber-300 tabular-nums">
-                    {pendingCount}
+                <span>{cfg.shortName}</span>
+                {count > 0 && (
+                  <span className="px-1 rounded bg-orange-500/25 text-orange-300 font-mono text-[10px] tabular-nums">
+                    {count}
                   </span>
                 )}
               </button>
             );
           })}
+
+          <div className="w-px h-4 bg-slate-800 mx-0.5 hidden sm:block" />
+
           <button
             type="button"
-            onClick={() => handleSelectPreset(CAMERA_PRESETS[4])}
-            className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
-              focusedId === 'synccore'
-                ? 'border-sky-400 bg-slate-800 text-white'
-                : 'border-slate-800 bg-slate-900/90 text-slate-300 hover:border-slate-700 hover:text-white'
+            onClick={() => {
+              setCameraMode('synccore');
+              applyPresetCameraRef.current('synccore');
+            }}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium transition-colors whitespace-nowrap ${
+              cameraMode === 'synccore'
+                ? 'bg-cyan-500/20 border border-cyan-400/80 text-cyan-200'
+                : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
             }`}
           >
-            <span
-              className="w-2 h-2 shrink-0"
-              style={{ backgroundColor: deltaSyncing ? '#fb923c' : '#38bdf8' }}
-              aria-hidden="true"
-            />
+            <Sparkles className="w-3 h-3 text-cyan-400" />
             <span>Sync Core</span>
+          </button>
+        </div>
+
+        <div className="pointer-events-auto flex items-center gap-1.5">
+          {/* Segmented HQ Isometric | Follow Agent Toggle */}
+          <div className="inline-flex items-center p-1 rounded-xl bg-slate-950/95 border border-slate-800 shadow-xl">
+            <button
+              type="button"
+              onClick={() => {
+                setCameraMode('isometric');
+                applyPresetCameraRef.current('isometric');
+              }}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium transition-colors whitespace-nowrap ${
+                cameraMode === 'isometric'
+                  ? 'bg-slate-800 text-white'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Compass className="w-3 h-3" />
+              <span>HQ Isometric</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setCameraMode('follow');
+                applyPresetCameraRef.current('follow');
+              }}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium transition-colors whitespace-nowrap ${
+                cameraMode === 'follow'
+                  ? 'bg-cyan-600 text-white'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Crosshair className="w-3 h-3" />
+              <span>Follow Agent</span>
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => void handleToggleFullscreen()}
+            title={isFullscreen ? 'Exit Fullscreen' : 'Fullscreen 3D HQ'}
+            className="p-2 rounded-xl bg-slate-950/95 border border-slate-800 text-slate-300 hover:text-white hover:border-slate-700 shadow-xl transition-colors"
+          >
+            {isFullscreen ? (
+              <Minimize2 className="w-3.5 h-3.5" />
+            ) : (
+              <Maximize2 className="w-3.5 h-3.5" />
+            )}
           </button>
         </div>
       </div>
 
-      {/* 2D Top-Down 16-Bit RPG Pixel-Art Canvas */}
-      <div ref={containerRef} className="relative flex-1 min-h-0 select-none">
-        <canvas
-          ref={canvasRef}
-          className="block w-full h-full"
-          style={{ imageRendering: 'pixelated' }}
-          aria-label="Interactive 2D 16-bit Pixel-Art IT Operations Office"
-        />
+      {/* Edit Layout Banner */}
+      {editLayoutMode && (
+        <div className="absolute top-16 left-3 z-20 flex flex-wrap items-center gap-2 bg-amber-950/95 border border-amber-600/80 text-amber-100 rounded-lg px-3 py-1.5 text-[11px] shadow-lg">
+          <Move className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+          <span>
+            Edit Layout Active: drag desks, tables, plants, or Sync Core to rearrange.
+          </span>
+          <button
+            type="button"
+            onClick={handleResetLayout}
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/20 border border-amber-500/60 text-amber-200 hover:bg-amber-500/30 font-medium"
+          >
+            <RotateCcw className="w-3 h-3" />
+            <span>Reset Layout</span>
+          </button>
+        </div>
+      )}
 
-        {/* Floating Live Status / Triage Card */}
-        {activeFeedBanner && !hudCollapsed && (
-          <div className="pointer-events-auto absolute bottom-[62px] left-1/2 -translate-x-1/2 max-w-[92%] sm:max-w-[500px] rounded-xl border border-slate-700/90 bg-[#0b1120]/95 px-3.5 py-2 text-xs text-slate-200 shadow-xl">
-            <div className="flex items-center justify-between gap-3">
-              <div className="min-w-0">
-                <div className="flex items-center gap-2">
-                  <span
-                    className="w-2 h-2 shrink-0"
-                    style={{ backgroundColor: activeFeedBanner.statusColor }}
-                    aria-hidden="true"
-                  />
-                  <span className="font-semibold text-white truncate">
-                    {activeFeedBanner.label}
-                  </span>
-                  <span
-                    className="font-mono text-[10px] font-semibold shrink-0"
-                    style={{ color: activeFeedBanner.statusColor }}
-                  >
-                    {activeFeedBanner.statusText}
-                  </span>
-                </div>
-                <p className="text-[11px] text-slate-400 truncate mt-0.5">
-                  {activeFeedBanner.detail}
-                </p>
+      {/* WebGL Context Lost Notice */}
+      {webglLost && (
+        <div className="absolute inset-0 z-40 bg-slate-950/95 flex items-center justify-center p-6 text-center">
+          <div className="space-y-2 max-w-sm">
+            <p className="text-sm font-semibold text-white">3D Viewport Paused</p>
+            <p className="text-xs text-slate-400">
+              WebGL rendering context was interrupted. Wait a moment for automatic recovery or switch to Card View.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Bottom Floating Status Card + Room Switcher & Edit Layout Toolbar */}
+      <div className="absolute bottom-3 left-3 right-3 z-20 flex flex-col lg:flex-row lg:items-end justify-between gap-2.5 pointer-events-none">
+        {/* Focused Agent Status Card */}
+        {focusedSnapshot && (
+          <div className="pointer-events-auto bg-slate-950/95 border border-slate-800 rounded-xl px-3.5 py-2.5 shadow-xl max-w-md flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <span
+                  className={`w-2 h-2 rounded-full shrink-0 ${getStationStatusDotClass(
+                    focusedSnapshot
+                  )}`}
+                />
+                <h3 className="text-xs font-semibold text-white truncate">
+                  {focusedSnapshot.name}
+                </h3>
+                <span className="text-[10px] font-mono text-cyan-300 shrink-0">
+                  {focusedActivity}
+                </span>
               </div>
-              {MONITOR_STATIONS.some((s) => s.id === activeFeedBanner.id) && (
-                <button
-                  type="button"
-                  onClick={() => onSelectStation(activeFeedBanner.id)}
-                  className="inline-flex items-center gap-1 rounded-md bg-orange-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-orange-500 shrink-0"
-                >
-                  <span>Triage</span>
-                  <ArrowRight className="w-3 h-3" />
-                </button>
-              )}
+              <p className="text-[11px] text-slate-400 truncate mt-0.5">
+                {focusedSnapshot.latestDelta
+                  ? focusedSnapshot.latestDelta.title
+                  : focusedSnapshot.role}
+              </p>
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => handleOpenChatForFocused(focusedSnapshot.id)}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-[11px] font-semibold transition-colors"
+              >
+                <MessageSquare className="w-3 h-3" />
+                <span>Chat</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleOpenChatForFocused(focusedSnapshot.id)}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-200 text-[11px] font-medium transition-colors"
+              >
+                <span>Triage</span>
+              </button>
             </div>
           </div>
         )}
 
-        {/* Collapsible Unified Bottom Camera & Room Switcher Bar */}
-        <div
-          className={`absolute bottom-2.5 left-1/2 -translate-x-1/2 w-max max-w-[94%] transition-transform duration-200 ${
-            hudCollapsed ? 'translate-y-[calc(100%-24px)]' : 'translate-y-0'
-          }`}
-        >
-          <div className="flex justify-center">
-            <button
-              type="button"
-              onClick={() => setHudCollapsed((prev) => !prev)}
-              className="inline-flex items-center gap-1 rounded-t-md border border-b-0 border-slate-700/90 bg-[#0b1120]/95 px-3 py-0.5 text-[10px] font-medium text-slate-300 hover:text-white"
-            >
-              {hudCollapsed ? (
-                <>
-                  <ChevronUp className="w-3 h-3" />
-                  <span>Show Controls</span>
-                </>
-              ) : (
-                <>
-                  <ChevronDown className="w-3 h-3" />
-                  <span>Hide Controls</span>
-                </>
-              )}
-            </button>
-          </div>
+        {/* Bottom Camera & Edit Controls Toolbar */}
+        <div className="pointer-events-auto flex flex-col items-end gap-1.5">
+          <button
+            type="button"
+            onClick={() => setControlsCollapsed((prev) => !prev)}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-950/95 border border-slate-800 text-[11px] text-slate-300 hover:text-white shadow-lg"
+          >
+            {controlsCollapsed ? (
+              <>
+                <ChevronUp className="w-3 h-3" />
+                <span>Show Controls</span>
+              </>
+            ) : (
+              <>
+                <ChevronDown className="w-3 h-3" />
+                <span>Hide Controls</span>
+              </>
+            )}
+          </button>
 
-          <div className="flex flex-wrap items-center justify-center gap-1.5 rounded-xl border border-slate-700/90 bg-[#0b1120]/95 px-2.5 py-1.5 text-[11px] text-slate-300 shadow-xl">
-            <div className="flex flex-wrap items-center gap-1 pr-2 border-r border-slate-800">
-              <Compass className="w-3.5 h-3.5 text-slate-400 mr-0.5 hidden sm:inline" />
-              {CAMERA_PRESETS.map((preset) => (
-                <button
-                  key={preset.id}
-                  type="button"
-                  onClick={() => handleSelectPreset(preset)}
-                  className={`px-2 py-0.5 rounded-md font-medium transition-colors whitespace-nowrap ${
-                    activePreset === preset.id
-                      ? 'bg-orange-500 text-white'
-                      : 'bg-slate-900 text-slate-300 hover:bg-slate-800 hover:text-white'
-                  }`}
-                >
-                  {preset.label}
-                </button>
-              ))}
+          {!controlsCollapsed && (
+            <div className="flex flex-wrap items-center gap-1 bg-slate-950/95 border border-slate-800 rounded-xl p-1.5 shadow-xl">
+              {(['isometric', 'standup', 'server', 'lounge', 'synccore'] as const).map(
+                (presetKey) => {
+                  const preset = CAMERA_PRESETS[presetKey];
+                  const isActive =
+                    presetKey === 'standup'
+                      ? standUpMode
+                      : cameraMode === presetKey;
+
+                  return (
+                    <button
+                      key={presetKey}
+                      type="button"
+                      onClick={() => {
+                        if (presetKey === 'standup') {
+                          setStandUpMode((prev) => !prev);
+                        } else {
+                          setStandUpMode(false);
+                          setCameraMode(presetKey);
+                          applyPresetCameraRef.current(presetKey);
+                        }
+                      }}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium transition-colors whitespace-nowrap ${
+                        isActive
+                          ? 'bg-slate-800 text-white border border-slate-600'
+                          : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900'
+                      }`}
+                    >
+                      {presetKey === 'standup' && <Users className="w-3 h-3" />}
+                      <span>{preset.label}</span>
+                    </button>
+                  );
+                }
+              )}
+
+              <div className="w-px h-4 bg-slate-800 mx-0.5" />
+
               <button
                 type="button"
-                onClick={() => handleSelectPreset(CAMERA_PRESETS[0])}
-                className="p-1 rounded-md bg-slate-900 text-slate-400 hover:bg-slate-800 hover:text-white"
+                onClick={() => {
+                  setEditLayoutMode((prev) => !prev);
+                }}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium transition-colors whitespace-nowrap ${
+                  editLayoutMode
+                    ? 'bg-amber-500 text-slate-950 font-semibold'
+                    : 'text-slate-300 hover:bg-slate-900 hover:text-white'
+                }`}
+              >
+                <Wrench className="w-3 h-3" />
+                <span>Edit Layout</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setStandUpMode(false);
+                  setCameraMode('isometric');
+                  applyPresetCameraRef.current('isometric');
+                }}
                 title="Reset Camera"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] text-slate-400 hover:text-white hover:bg-slate-900 transition-colors"
               >
                 <RotateCcw className="w-3 h-3" />
+                <span>Reset Cam</span>
               </button>
-            </div>
 
-            {onTriggerSync && (
-              <button
-                type="button"
-                onClick={onTriggerSync}
-                disabled={deltaSyncing}
-                className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-0.5 font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
-              >
-                <RefreshCw
-                  className={`w-3 h-3 ${deltaSyncing ? 'animate-spin text-sky-400' : ''}`}
-                />
-                <span>{deltaSyncing ? 'Syncing...' : 'Sync Now'}</span>
-              </button>
-            )}
-          </div>
+              {onTriggerSync && (
+                <button
+                  type="button"
+                  onClick={onTriggerSync}
+                  disabled={deltaSyncing}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 text-[11px] font-medium disabled:opacity-55 transition-colors whitespace-nowrap"
+                >
+                  <RefreshCw
+                    className={`w-3 h-3 ${deltaSyncing ? 'animate-spin' : ''}`}
+                  />
+                  <span>{deltaSyncing ? 'Syncing...' : 'Sync Now'}</span>
+                </button>
+              )}
+            </div>
+          )}
         </div>
       </div>
+
+      {/* Right-Side Slide-Out Agent Chat Drawer */}
+      <AgentChatDrawer
+        isOpen={drawerOpen}
+        agentId={drawerAgentId}
+        station={drawerStation}
+        operatorName={operatorName}
+        onClose={() => setDrawerOpen(false)}
+        onOpenTriageModal={(stationId) => onSelectStation(stationId)}
+        onOpenModule={onOpenModule}
+        onDataMutated={onDataMutated}
+        onTypingStateChange={(agentId, isTyping) => {
+          setTypingAgentId(isTyping ? agentId : null);
+        }}
+      />
     </div>
   );
 };

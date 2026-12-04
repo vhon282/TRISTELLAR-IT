@@ -1123,7 +1123,20 @@ Deno.serve(async (req: Request) => {
       message?: unknown;
       history?: unknown;
       allowWriteActions?: unknown;
+      model?: unknown;
     };
+
+    const ALLOWED_CHAT_MODELS = [
+      'gemini-4-hydrogen',
+      'gemini-3.1-flash-lite',
+      'gemini-2.5-flash',
+    ] as const;
+    const requestedModelRaw = typeof body.model === 'string' ? body.model.trim() : '';
+    const selectedModel = ALLOWED_CHAT_MODELS.includes(
+      requestedModelRaw as (typeof ALLOWED_CHAT_MODELS)[number]
+    )
+      ? requestedModelRaw
+      : 'gemini-4-hydrogen';
 
     const rawAgent = String(body.agentId || body.agent || 'all').trim() as AgentChatId;
     const agentId: AgentChatId = Object.prototype.hasOwnProperty.call(AGENT_PERSONAS, rawAgent)
@@ -1273,14 +1286,30 @@ Deno.serve(async (req: Request) => {
     } | undefined;
 
     for (let step = 0; step < 6; step++) {
-      const useFastFallbackDirectly = Date.now() < primaryModelCooldownUntil;
+      const useFastFallbackDirectly =
+        selectedModel === 'gemini-4-hydrogen' && Date.now() < primaryModelCooldownUntil;
+      const targetModel = useFastFallbackDirectly ? 'gemini-3.1-flash-lite' : selectedModel;
       let stepResponse;
-      if (useFastFallbackDirectly) {
-        stepResponse = await ai.models.generateContent({
-          model: 'gemini-3.1-flash-lite',
-          contents,
-          config: { systemInstruction, tools: activeTools },
-        });
+      if (targetModel !== 'gemini-4-hydrogen') {
+        try {
+          stepResponse = await ai.models.generateContent({
+            model: targetModel,
+            contents,
+            config: { systemInstruction, tools: activeTools },
+          });
+        } catch (explicitErr) {
+          if (targetModel === 'gemini-3.1-flash-lite') throw explicitErr;
+          const errMsg = explicitErr instanceof Error ? explicitErr.message : 'Selected model failed.';
+          const lower = errMsg.toLowerCase();
+          if (lower.includes('429') || lower.includes('quota') || lower.includes('resource_exhausted') || lower.includes('api key')) {
+            throw explicitErr;
+          }
+          stepResponse = await ai.models.generateContent({
+            model: 'gemini-3.1-flash-lite',
+            contents: contents.slice(-4),
+            config: { systemInstruction, tools: activeTools },
+          });
+        }
       } else {
         try {
           stepResponse = await ai.models.generateContent({

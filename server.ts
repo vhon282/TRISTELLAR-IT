@@ -2971,8 +2971,21 @@ async function startServer(): Promise<void> {
           message?: unknown;
           history?: unknown;
           allowWriteActions?: unknown;
+          model?: unknown;
         };
         const allowWriteActions = bodyObj.allowWriteActions !== false;
+
+        const ALLOWED_CHAT_MODELS = [
+          'gemini-4-hydrogen',
+          'gemini-3.1-flash-lite',
+          'gemini-2.5-flash',
+        ] as const;
+        const requestedModelRaw = typeof bodyObj.model === 'string' ? bodyObj.model.trim() : '';
+        const selectedModel = ALLOWED_CHAT_MODELS.includes(
+          requestedModelRaw as (typeof ALLOWED_CHAT_MODELS)[number]
+        )
+          ? requestedModelRaw
+          : 'gemini-4-hydrogen';
 
         const rawAgentId = String(bodyObj.agentId || 'all').trim() as AgentChatId;
         const agentId: AgentChatId = Object.prototype.hasOwnProperty.call(
@@ -3071,7 +3084,7 @@ async function startServer(): Promise<void> {
           let stepResponse;
           try {
             stepResponse = await runGeminiWithRetryAndFallback(
-              'gemini-4-hydrogen',
+              selectedModel,
               (model) =>
                 ai.models.generateContent({
                   model,

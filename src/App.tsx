@@ -253,6 +253,21 @@ export default function App() {
     setAgentChatModalOpen(true);
   };
 
+  const refreshWorkspaceAfterAgentMutation = async () => {
+    try {
+      const [reloadedDb, refreshedDeltas] = await Promise.all([
+        storageAdapter.load(),
+        fetchRecentDeltas(100),
+      ]);
+      remoteLoadedDbRef.current = reloadedDb;
+      setDb(reloadedDb);
+      setCmmsDeltas((prev) => mergeCmmsDeltaLists(prev, refreshedDeltas));
+      notifyCmmsStateChanged(reloadedDb.updatedAt);
+    } catch {
+      // Best-effort refresh after agent action
+    }
+  };
+
   useEffect(() => {
     operatorNameRef.current = authUser?.displayName || '';
   }, [authUser]);
@@ -1660,6 +1675,8 @@ export default function App() {
                     setDeltaModalOpen(true);
                   }}
                   onOpenAgentChat={(agentId) => openAgentChat(agentId)}
+                  operatorName={authUser.displayName}
+                  onDataMutated={refreshWorkspaceAfterAgentMutation}
                 />
               )}
 
@@ -2005,20 +2022,7 @@ export default function App() {
         monitorState={monitorState}
         operatorName={authUser.displayName}
         onOpenModule={(mod, sub) => handleNavigate(mod, sub)}
-        onDataMutated={async () => {
-          try {
-            const [reloadedDb, refreshedDeltas] = await Promise.all([
-              storageAdapter.load(),
-              fetchRecentDeltas(100),
-            ]);
-            remoteLoadedDbRef.current = reloadedDb;
-            setDb(reloadedDb);
-            setCmmsDeltas((prev) => mergeCmmsDeltaLists(prev, refreshedDeltas));
-            notifyCmmsStateChanged(reloadedDb.updatedAt);
-          } catch {
-            // Best-effort refresh after agent action
-          }
-        }}
+        onDataMutated={refreshWorkspaceAfterAgentMutation}
       />
     </div>
   );
