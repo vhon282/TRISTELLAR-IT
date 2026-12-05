@@ -136,6 +136,19 @@ const AGENT_READ_TOOLS: FunctionDeclaration[] = [
     },
   },
   {
+    name: 'search_disposal_items',
+    description:
+      'Search Disposal / Keep turnover records by asset tag, model, brand, equipmentType, status, or keyword.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: { type: Type.STRING, description: 'Keyword matching assetTag, model, brand, equipmentType, or assortedItem.' },
+        status: { type: Type.STRING, description: 'Optional status filter: Defective, For Disposal, or Keep.' },
+        limit: { type: Type.NUMBER, description: 'Maximum rows to return (default 40).' },
+      },
+    },
+  },
+  {
     name: 'inspect_cmms_health',
     description:
       'Analyze CMMS database, background monitor_state errors, orphaned PM links, date typos, and asset maintenance sync gaps without modifying records.',
@@ -187,6 +200,29 @@ const AGENT_WRITE_TOOLS: FunctionDeclaration[] = [
     },
   },
   {
+    name: 'create_asset',
+    description:
+      'Add/register a new hardware asset (e.g., router, access point, switch, computer, printer, UPS, or peripheral) into the live CMMS asset registry. Use this when the operator sends hardware details or a device photo and asks to add/register it.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        equipmentName: { type: Type.STRING, description: 'Descriptive hardware name.' },
+        assetCode: { type: Type.STRING, description: 'Optional asset tag/code (auto-generated if omitted).' },
+        serialNumber: { type: Type.STRING, description: 'Serial number (S/N) read from label or prompt.' },
+        category: { type: Type.STRING, description: 'Computer, Printer, or Peripherals (use Peripherals for routers/APs/switches).' },
+        brand: { type: Type.STRING, description: 'Manufacturer brand (e.g. Tenda, Ruijie, HP).' },
+        model: { type: Type.STRING, description: 'Model number/name (e.g. W15E).' },
+        specification: { type: Type.STRING, description: 'Specs, MAC address, port count, or rating.' },
+        branchLocation: { type: Type.STRING, description: 'Branch name (defaults to Main).' },
+        assignedTo: { type: Type.STRING, description: 'Custodian or department (defaults to IT Dept.).' },
+        condition: { type: Type.STRING, description: 'GOOD, FAIR, POOR, or BAD (defaults to GOOD).' },
+        operationalStatus: { type: Type.STRING, description: 'OPERATIONAL, DEGRADED, DOWN, MAINTENANCE, or RETIRED.' },
+        notes: { type: Type.STRING, description: 'Additional notes.' },
+      },
+      required: ['equipmentName'],
+    },
+  },
+  {
     name: 'update_asset',
     description: 'Update operationalStatus, condition, assignedTo, lastMaintenanceDate, or notes for a specific CMMS asset.',
     parameters: {
@@ -203,6 +239,23 @@ const AGENT_WRITE_TOOLS: FunctionDeclaration[] = [
     },
   },
   {
+    name: 'create_spare_part',
+    description: 'Add a new spare part or consumable item to the CMMS spare parts inventory.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        item: { type: Type.STRING, description: 'Spare part name.' },
+        type: { type: Type.STRING, description: 'Part category/type (e.g. Network, Power, Printer).' },
+        description: { type: Type.STRING, description: 'Detailed part specification.' },
+        stockLeft: { type: Type.NUMBER, description: 'Initial stock count on hand (defaults to 1).' },
+        requestQuantity: { type: Type.NUMBER, description: 'Requested reorder quantity (defaults to 0).' },
+        isUrgent: { type: Type.BOOLEAN, description: 'Mark urgent true/false.' },
+        notes: { type: Type.STRING, description: 'Optional notes.' },
+      },
+      required: ['item'],
+    },
+  },
+  {
     name: 'update_spare_part',
     description: 'Update stockLeft, requestQuantity, isUrgent, or notes for a spare part in CMMS.',
     parameters: {
@@ -215,6 +268,39 @@ const AGENT_WRITE_TOOLS: FunctionDeclaration[] = [
         isUrgent: { type: Type.BOOLEAN, description: 'Mark urgent true/false.' },
         notes: { type: Type.STRING, description: 'Updated notes.' },
       },
+    },
+  },
+  {
+    name: 'create_disposal_items',
+    description:
+      'Log one or multiple defective, disposal, or keep hardware turnover items (e.g. mice, keyboards, printers, UPS with asset tags like 00070-01) into the Parts & Disposal -> Disposal / Keep tab.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        items: {
+          type: Type.ARRAY,
+          description: 'Array of turnover items to log.',
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              assetTag: { type: Type.STRING, description: 'Asset tag (e.g. 00070-01).' },
+              model: { type: Type.STRING, description: 'Model or device description.' },
+              brand: { type: Type.STRING, description: 'Manufacturer brand (e.g. A4TECH).' },
+              status: { type: Type.STRING, description: 'Defective, For Disposal, or Keep.' },
+              fromBranch: { type: Type.STRING, description: 'Source branch (defaults to Main).' },
+              department: { type: Type.STRING, description: 'Department (defaults to IT).' },
+              equipmentType: { type: Type.STRING, description: 'Equipment type (e.g. Mouse, Keyboard, Printer).' },
+              endBranch: { type: Type.STRING, description: 'Destination branch/storage (defaults to Main IT Storage).' },
+              assortedItem: { type: Type.STRING, description: 'Label notes, secondary code, S/N, accessories, or photo reference.' },
+              qty: { type: Type.NUMBER, description: 'Quantity (defaults to 1).' },
+              area: { type: Type.STRING, description: 'Storage box or area note.' },
+              turnoverDate: { type: Type.STRING, description: 'YYYY-MM-DD date (defaults to today).' },
+            },
+            required: ['model'],
+          },
+        },
+      },
+      required: ['items'],
     },
   },
   {
@@ -330,8 +416,11 @@ async function executeTool(params: {
   const writeTools = new Set([
     'delete_pm_tasks',
     'update_pm_tasks',
+    'create_asset',
     'update_asset',
+    'create_spare_part',
     'update_spare_part',
+    'create_disposal_items',
     'create_it_note',
     'update_delta_alerts',
     'diagnose_and_repair_cmms',
@@ -436,6 +525,29 @@ async function executeTool(params: {
     });
 
     return { totalMatching: matched.length, parts: matched.slice(0, limit) };
+  }
+
+  if (toolName === 'search_disposal_items') {
+    const payload = await loadCmmsPayload(client);
+    const disposals = Array.isArray(payload.disposalItems)
+      ? (payload.disposalItems as Record<string, unknown>[])
+      : [];
+    const query = typeof args.query === 'string' ? args.query.trim().toLowerCase() : '';
+    const statusFilter = typeof args.status === 'string' ? args.status.trim().toLowerCase() : '';
+    const limit = Math.min(80, Math.max(1, Number(args.limit) || 40));
+
+    const matched = disposals.filter((d) => {
+      if (statusFilter && String(d.status || '').toLowerCase() !== statusFilter) return false;
+      if (query) {
+        const hay = [d.assetTag, d.model, d.brand, d.equipmentType, d.fromBranch, d.assortedItem, d.area]
+          .map((v) => String(v || '').toLowerCase())
+          .join(' ');
+        if (!hay.includes(query)) return false;
+      }
+      return true;
+    });
+
+    return { totalMatching: matched.length, disposalItems: matched.slice(0, limit) };
   }
 
   if (toolName === 'delete_pm_tasks') {
@@ -583,6 +695,121 @@ async function executeTool(params: {
     return { ok: true, updatedCount: updatedLabels.length, updatedSeqNumbers: updatedLabels };
   }
 
+  if (toolName === 'create_asset') {
+    const equipmentName = typeof args.equipmentName === 'string' ? args.equipmentName.trim().slice(0, 140) : '';
+    if (!equipmentName) {
+      return { ok: false, error: 'equipmentName is required to add an asset.' };
+    }
+
+    const payload = await loadCmmsPayload(client);
+    const assets = Array.isArray(payload.assets) ? (payload.assets as Record<string, unknown>[]) : [];
+    const serialNumber = typeof args.serialNumber === 'string' ? args.serialNumber.trim().slice(0, 120) : '';
+    const rawCode = typeof args.assetCode === 'string' ? args.assetCode.trim().toUpperCase().slice(0, 60) : '';
+
+    const existingBySerial = serialNumber
+      ? assets.find((a) => String(a.serialNumber || '').trim().toUpperCase() === serialNumber.toUpperCase())
+      : undefined;
+    if (existingBySerial) {
+      return {
+        ok: false,
+        error: `An asset with serial number "${serialNumber}" already exists (${String(existingBySerial.assetCode || existingBySerial.equipmentName)}).`,
+        existingAsset: existingBySerial,
+      };
+    }
+
+    let assetCode = rawCode;
+    if (!assetCode) {
+      const prefix = /printer/i.test(equipmentName)
+        ? 'TRIS-PRN'
+        : /pc|laptop|desktop|server/i.test(equipmentName)
+          ? 'TRIS-PC'
+          : 'TRIS-NET';
+      let seq = assets.length + 1;
+      const usedCodes = new Set(assets.map((a) => String(a.assetCode || '').trim().toUpperCase()));
+      while (usedCodes.has(`${prefix}-${String(seq).padStart(3, '0')}`)) {
+        seq += 1;
+      }
+      assetCode = `${prefix}-${String(seq).padStart(3, '0')}`;
+    } else if (assets.some((a) => String(a.assetCode || '').trim().toUpperCase() === assetCode)) {
+      return { ok: false, error: `Asset code "${assetCode}" already exists.` };
+    }
+
+    const rawCategory = typeof args.category === 'string' ? args.category.trim().toLowerCase() : '';
+    const category =
+      rawCategory === 'computer' ? 'Computer' : rawCategory === 'printer' ? 'Printer' : 'Peripherals';
+    const validStatuses = new Set(['OPERATIONAL', 'DEGRADED', 'DOWN', 'MAINTENANCE', 'RETIRED']);
+    const rawStatus = typeof args.operationalStatus === 'string' ? args.operationalStatus.trim().toUpperCase() : '';
+    const operationalStatus = validStatuses.has(rawStatus) ? rawStatus : 'OPERATIONAL';
+    const validConditions = new Set(['GOOD', 'FAIR', 'POOR', 'BAD']);
+    const rawCond = typeof args.condition === 'string' ? args.condition.trim().toUpperCase() : '';
+    const condition = validConditions.has(rawCond) ? rawCond : 'GOOD';
+
+    const brandVal = typeof args.brand === 'string' ? args.brand.trim().slice(0, 80) : '';
+    const modelVal = typeof args.model === 'string' ? args.model.trim().slice(0, 80) : '';
+    const specVal = typeof args.specification === 'string' ? args.specification.trim().slice(0, 300) : '';
+    const notesVal = typeof args.notes === 'string' && args.notes.trim() ? args.notes.trim().slice(0, 400) : `Added by ${operatorName || 'IT Operator'} via AI Agent`;
+    const matchHaystack = `${serialNumber} ${brandVal} ${modelVal} ${equipmentName} ${specVal}`.toLowerCase();
+    const matchedPhotoUrl = /optiplex|dl-?70\d{2}/i.test(matchHaystack)
+      ? '/assets/hardware/dell-optiplex.png'
+      : /latitude/i.test(matchHaystack)
+        ? '/assets/hardware/dell-latitude.jpg'
+        : /thinkpad|x1\s*carbon|lnv-?x1/i.test(matchHaystack)
+          ? '/assets/hardware/thinkpad-x1.jpg'
+          : /prodesk|elitedesk|hp-?pd/i.test(matchHaystack)
+            ? '/assets/hardware/hp-prodesk.jpg'
+            : /proliant|ml350|dl3[68]0|hpe-?ml/i.test(matchHaystack)
+              ? '/assets/hardware/hpe-proliant.jpg'
+              : /laserjet|m40[246]|vnb\d/i.test(matchHaystack)
+                ? '/assets/hardware/hp-laserjet.jpg'
+                : /lq-?\d{3}|dot\s*matrix|eps-?lq/i.test(matchHaystack)
+                  ? '/assets/hardware/epson-lq.jpg'
+                  : /brother.*\b(mfc|printer)|mfc-?[lj]\d+/i.test(matchHaystack)
+                    ? '/assets/hardware/brother-mfc.jpg'
+                    : /barcode\s*scanner|ds2208|zbr-?ds/i.test(matchHaystack)
+                      ? '/assets/hardware/barcode-scanner.jpg'
+                      : /unifi\s*switch|usw-?\d+|ubnt-?usw/i.test(matchHaystack)
+                        ? '/assets/hardware/unifi-switch.jpg'
+                        : /unifi\s*(ap|access\s*point)|uap-/i.test(matchHaystack)
+                          ? '/assets/hardware/unifi-ap.jpg'
+                          : /back-?ups|smart-?ups|apc-?bx/i.test(matchHaystack)
+                            ? '/assets/hardware/apc-ups.jpg'
+                            : /tenda|w15e|d53ac8|2207747/i.test(matchHaystack)
+                              ? '/assets/hardware/tenda-router.jpg'
+                              : /tp-?link|ax1500/i.test(matchHaystack)
+                                ? '/assets/hardware/tp-link-router.jpg'
+                                : /mikrotik|rb951|routerboard/i.test(matchHaystack)
+                                  ? '/assets/hardware/mikrotik-router.jpg'
+                                  : 'N/A';
+
+    const newAsset = {
+      id: `ast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      equipmentName,
+      assetCode,
+      serialNumber,
+      category,
+      brand: brandVal,
+      model: modelVal,
+      specification: specVal,
+      branchLocation: typeof args.branchLocation === 'string' && args.branchLocation.trim() ? args.branchLocation.trim().slice(0, 60) : 'Main',
+      assignedTo: typeof args.assignedTo === 'string' && args.assignedTo.trim() ? args.assignedTo.trim().slice(0, 80) : operatorName || 'IT Dept.',
+      condition,
+      operationalStatus,
+      lastMaintenanceDate: new Date().toISOString().slice(0, 10),
+      notes: notesVal,
+      photoUrl: matchedPhotoUrl,
+    };
+
+    payload.assets = [newAsset, ...assets];
+    await saveCmmsPayload(client, payload, operatorUserId);
+    executedActions.push({
+      tool: 'create_asset',
+      summary: `Added asset ${assetCode} (${equipmentName})`,
+      affectedCount: 1,
+      items: [assetCode],
+    });
+    return { ok: true, asset: newAsset };
+  }
+
   if (toolName === 'update_asset') {
     const code = typeof args.assetCode === 'string' ? args.assetCode.trim().toUpperCase() : '';
     const id = typeof args.assetId === 'string' ? args.assetId.trim() : '';
@@ -632,6 +859,33 @@ async function executeTool(params: {
     return { ok: true, updatedCount: updatedItems.length, items: updatedItems };
   }
 
+  if (toolName === 'create_spare_part') {
+    const item = typeof args.item === 'string' ? args.item.trim().slice(0, 140) : '';
+    if (!item) return { ok: false, error: 'item name is required to add a spare part.' };
+    const payload = await loadCmmsPayload(client);
+    const parts = Array.isArray(payload.spareParts) ? (payload.spareParts as Record<string, unknown>[]) : [];
+    const newPart = {
+      id: `sp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      item,
+      type: typeof args.type === 'string' && args.type.trim() ? args.type.trim().slice(0, 60) : 'Hardware',
+      description: typeof args.description === 'string' && args.description.trim() ? args.description.trim().slice(0, 240) : item,
+      requestQuantity: args.requestQuantity !== undefined && Number.isFinite(Number(args.requestQuantity)) ? Math.max(0, Number(args.requestQuantity)) : 0,
+      stockLeft: args.stockLeft !== undefined && Number.isFinite(Number(args.stockLeft)) ? Math.max(0, Number(args.stockLeft)) : 1,
+      isUrgent: args.isUrgent === true,
+      fromJack: false,
+      notes: typeof args.notes === 'string' ? args.notes.trim().slice(0, 300) : '',
+    };
+    payload.spareParts = [newPart, ...parts];
+    await saveCmmsPayload(client, payload, operatorUserId);
+    executedActions.push({
+      tool: 'create_spare_part',
+      summary: `Added spare part "${item}" (Stock: ${newPart.stockLeft})`,
+      affectedCount: 1,
+      items: [item],
+    });
+    return { ok: true, part: newPart };
+  }
+
   if (toolName === 'update_spare_part') {
     const partId = typeof args.partId === 'string' ? args.partId.trim() : '';
     const itemName = typeof args.item === 'string' ? args.item.trim().toLowerCase() : '';
@@ -672,6 +926,115 @@ async function executeTool(params: {
       items: updatedItems,
     });
     return { ok: true, updatedCount: updatedItems.length, items: updatedItems };
+  }
+
+  if (toolName === 'create_disposal_items') {
+    const rawItems = Array.isArray(args.items) ? args.items : [];
+    if (rawItems.length === 0) {
+      return { ok: false, error: 'Provide at least one item in items[] to log into Disposal / Keep.' };
+    }
+
+    const payload = await loadCmmsPayload(client);
+    const disposals = Array.isArray(payload.disposalItems)
+      ? (payload.disposalItems as Record<string, unknown>[])
+      : [];
+    const existingTags = new Set(
+      disposals
+        .map((d) => String(d.assetTag || '').replace(/\s+/g, '').toUpperCase())
+        .filter(Boolean)
+    );
+
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const created: Record<string, unknown>[] = [];
+    const skippedDuplicates: string[] = [];
+
+    for (const raw of rawItems.slice(0, 50)) {
+      if (!raw || typeof raw !== 'object') continue;
+      const entry = raw as Record<string, unknown>;
+      const model = typeof entry.model === 'string' ? entry.model.trim().slice(0, 140) : '';
+      if (!model) continue;
+      const assetTag =
+        typeof entry.assetTag === 'string'
+          ? entry.assetTag.trim().replace(/\s*-\s*/g, '-').slice(0, 60)
+          : '';
+      const normTag = assetTag.replace(/\s+/g, '').toUpperCase();
+      if (normTag && existingTags.has(normTag)) {
+        skippedDuplicates.push(assetTag);
+        continue;
+      }
+      if (normTag) existingTags.add(normTag);
+
+      const rawStatus = typeof entry.status === 'string' ? entry.status.trim().toLowerCase() : '';
+      const status = rawStatus.includes('keep')
+        ? 'Keep'
+        : rawStatus.includes('disposal')
+          ? 'For Disposal'
+          : 'Defective';
+
+      created.push({
+        id: `dk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        model,
+        brand: typeof entry.brand === 'string' ? entry.brand.trim().slice(0, 80) : '',
+        status,
+        fromBranch:
+          typeof entry.fromBranch === 'string' && entry.fromBranch.trim()
+            ? entry.fromBranch.trim().slice(0, 60)
+            : 'Main',
+        assetTag,
+        turnoverDate:
+          typeof entry.turnoverDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(entry.turnoverDate.trim())
+            ? entry.turnoverDate.trim()
+            : todayIso,
+        department:
+          typeof entry.department === 'string' && entry.department.trim()
+            ? entry.department.trim().slice(0, 60)
+            : 'IT',
+        equipmentType:
+          typeof entry.equipmentType === 'string' && entry.equipmentType.trim()
+            ? entry.equipmentType.trim().slice(0, 60)
+            : 'Peripheral',
+        endBranch:
+          typeof entry.endBranch === 'string' && entry.endBranch.trim()
+            ? entry.endBranch.trim().slice(0, 80)
+            : 'Main IT Storage',
+        assortedItem:
+          typeof entry.assortedItem === 'string' ? entry.assortedItem.trim().slice(0, 260) : '',
+        qty:
+          entry.qty !== undefined && Number.isFinite(Number(entry.qty))
+            ? Math.max(1, Number(entry.qty))
+            : 1,
+        area:
+          typeof entry.area === 'string' && entry.area.trim()
+            ? entry.area.trim().slice(0, 80)
+            : 'IT Peripherals Box',
+      });
+    }
+
+    if (created.length === 0) {
+      return {
+        ok: false,
+        error:
+          skippedDuplicates.length > 0
+            ? `All provided asset tags already exist in Disposal / Keep (${skippedDuplicates.join(', ')}).`
+            : 'No valid disposal/keep items could be parsed.',
+      };
+    }
+
+    payload.disposalItems = [...created, ...disposals];
+    await saveCmmsPayload(client, payload, operatorUserId);
+    const labels = created.map((c) => `${String(c.assetTag || c.model)} (${String(c.status)})`);
+    executedActions.push({
+      tool: 'create_disposal_items',
+      summary: `Logged ${created.length} item(s) into Disposal / Keep`,
+      affectedCount: created.length,
+      items: labels.slice(0, 12),
+    });
+    return {
+      ok: true,
+      createdCount: created.length,
+      skippedDuplicates,
+      items: created,
+    };
   }
 
   if (toolName === 'create_it_note') {
@@ -1212,6 +1575,7 @@ Deno.serve(async (req: Request) => {
     const assets = Array.isArray(payload.assets) ? (payload.assets as Record<string, unknown>[]) : [];
     const tasks = Array.isArray(payload.maintenanceTasks) ? (payload.maintenanceTasks as Record<string, unknown>[]) : [];
     const parts = Array.isArray(payload.spareParts) ? (payload.spareParts as Record<string, unknown>[]) : [];
+    const disposalItems = Array.isArray(payload.disposalItems) ? (payload.disposalItems as Record<string, unknown>[]) : [];
     const vouchers = Array.isArray(payload.wifiVouchers) ? (payload.wifiVouchers as Record<string, unknown>[]) : [];
     const tickets = Array.isArray(payload.helpdeskTickets) ? (payload.helpdeskTickets as Record<string, unknown>[]) : [];
 
@@ -1223,6 +1587,7 @@ Deno.serve(async (req: Request) => {
         pmPending: tasks.filter((t) => t.status === 'Pending').length,
         pmDone: tasks.filter((t) => t.status === 'Done').length,
         spareParts: parts.length,
+        disposalItems: disposalItems.length,
         helpdeskTickets: tickets.length,
         wifiVouchers: vouchers.length,
       },
@@ -1277,13 +1642,14 @@ Deno.serve(async (req: Request) => {
 
     const authInstruction = allowWriteActions
       ? [
-          `Operator Write Authorization: GRANTED for "${operatorName}". Use the provided search, diagnostic, Telegram, and write tools directly whenever needed.`,
+          `Operator Write Authorization: GRANTED for "${operatorName}". Use the provided search, creation (create_asset, create_spare_part, create_disposal_items), update, diagnostic, and Telegram tools directly whenever needed.`,
+          'PHOTO & HARDWARE LABEL WORKFLOW: When an operator uploads photos or pastes a hardware table and asks to add/log/register them: (1) use create_disposal_items for defective, keep, or disposal turnover batches (including mice/peripherals/assets marked DEFECT, KEEP, FOR DISPOSAL, or Unmarked turnover boxes with asset tags like 00070-01); (2) use create_asset for active routers/APs/switches/PCs/printers entering Asset Registry; (3) use create_spare_part for consumables/spare parts. Default branchLocation/fromBranch to "Main" if unspecified, then report all saved fields clearly.',
           'You CAN communicate with the Telegram bot using check_telegram_bot and send_telegram_message whenever the operator asks about Telegram or asks to message/notify Telegram.',
           'SELF-REPAIR PROTOCOL: If any tool returns ok: false, an error, or 0 matches, NEVER stop or apologize immediately. Analyze the error and diagnosticHint, call search_pm_tasks / search_assets / search_spare_parts / inspect_cmms_health to inspect the real data, adjust your arguments or run diagnose_and_repair_cmms, and retry automatically. Clearly state the root cause found and the fix applied.',
           'When the operator asks you to check/fix errors or self-repair, call diagnose_and_repair_cmms directly.',
         ].join('\n')
       : [
-          'Operator Write Authorization: READ-ONLY MODE. Use read/search/inspect_cmms_health/check_telegram_bot tools to analyze issues and tell the operator to enable Edits Authorized to apply repairs or send Telegram messages.',
+          'Operator Write Authorization: READ-ONLY MODE. Use read/search/inspect_cmms_health/check_telegram_bot tools to analyze issues and tell the operator to enable Edits Authorized to apply repairs, add assets, or send Telegram messages.',
         ].join('\n');
 
     const systemInstruction = [
@@ -1403,22 +1769,121 @@ Deno.serve(async (req: Request) => {
 
       if (functionCalls.length === 0) {
         finalResponseText = (stepResponse.text || '').trim();
-        if (!finalResponseText && step === 0) {
-          modelUsed = 'gemini-3.1-flash-lite';
-          const fallbackRes = await ai.models.generateContent({
-            model: 'gemini-3.1-flash-lite',
-            contents: [{ role: 'user', parts: userParts }],
-            config: { systemInstruction },
-          });
-          finalResponseText = (fallbackRes.text || '').trim();
-          if (finalResponseText) {
+        if (!finalResponseText) {
+          const altModel =
+            modelUsed === 'gemini-3.1-flash-lite'
+              ? 'gemini-4-hydrogen'
+              : 'gemini-3.1-flash-lite';
+
+          if (step === 0) {
+            try {
+              modelUsed = altModel;
+              const altToolRes = await ai.models.generateContent({
+                model: altModel,
+                contents,
+                config: {
+                  systemInstruction,
+                  tools: activeTools,
+                  ...(altModel === 'gemini-4-hydrogen'
+                    ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                    : {}),
+                },
+              });
+              const altCalls = altToolRes.functionCalls ?? [];
+              if (altCalls.length > 0) {
+                const altContent = altToolRes.candidates?.[0]?.content;
+                if (altContent) contents.push(altContent);
+                const altResponseParts = [];
+                for (const call of altCalls) {
+                  const callName = call.name || '';
+                  const callArgs = call.args && typeof call.args === 'object' ? (call.args as Record<string, unknown>) : {};
+                  let toolOutput: Record<string, unknown>;
+                  try {
+                    toolOutput = await executeTool({
+                      client: dbClient,
+                      operatorUserId,
+                      operatorName,
+                      allowWriteActions,
+                      toolName: callName,
+                      args: callArgs,
+                      executedActions,
+                    });
+                  } catch (toolErr) {
+                    toolOutput = {
+                      ok: false,
+                      error: toolErr instanceof Error ? toolErr.message : 'Tool execution failed.',
+                    };
+                  }
+                  altResponseParts.push({
+                    functionResponse: {
+                      id: call.id,
+                      name: callName,
+                      response: toolOutput,
+                    },
+                  });
+                }
+                contents.push({ role: 'user', parts: altResponseParts });
+                serverSelfRepair = {
+                  repaired: true,
+                  errorCategory: 'transient_model',
+                  originalError: 'Primary model returned an empty response.',
+                  diagnosis: 'Empty/malformed response detected on initial turn.',
+                  fixApplied: `Switched to ${altModel} to complete tool execution.`,
+                  checksRun: [`Retried turn with ${altModel} and executed ${altCalls.length} tool(s)`],
+                };
+                continue;
+              }
+              finalResponseText = (altToolRes.text || '').trim();
+            } catch {
+              // Fall through to tool-free completion
+            }
+          }
+
+          if (!finalResponseText) {
+            const directPromptContents: Content[] = [
+              ...contents,
+              ...(step > 0
+                ? [
+                    {
+                      role: 'user' as const,
+                      parts: [
+                        {
+                          text: 'Provide a clear, concise final response answering the operator using the photo, CMMS snapshot, and any completed tool results above.',
+                        },
+                      ],
+                    },
+                  ]
+                : []),
+            ];
+            for (const candidateModel of [altModel, selectedModel]) {
+              try {
+                modelUsed = candidateModel;
+                const fallbackRes = await ai.models.generateContent({
+                  model: candidateModel,
+                  contents: directPromptContents,
+                  config: {
+                    systemInstruction,
+                    ...(candidateModel === 'gemini-4-hydrogen'
+                      ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                      : {}),
+                  },
+                });
+                finalResponseText = (fallbackRes.text || '').trim();
+                if (finalResponseText) break;
+              } catch {
+                // ignore and try next
+              }
+            }
+          }
+
+          if (finalResponseText && !serverSelfRepair) {
             serverSelfRepair = {
               repaired: true,
               errorCategory: 'transient_model',
               originalError: 'Primary model returned an empty response.',
-              diagnosis: 'Empty response detected on primary turn.',
-              fixApplied: 'Re-queried gemini-3.1-flash-lite cleanly to complete reply.',
-              checksRun: ['Verified empty response and retried on fallback model'],
+              diagnosis: 'Empty response detected on model turn.',
+              fixApplied: `Completed reply using ${modelUsed}.`,
+              checksRun: [`Verified empty response and completed reply on ${modelUsed}`],
             };
           }
         }
@@ -1462,6 +1927,34 @@ Deno.serve(async (req: Request) => {
       contents.push({ role: 'user', parts: responseParts });
     }
     const llmMs = Date.now() - llmStartedAt;
+
+    if (!finalResponseText.trim() && stepsExecuted >= 6) {
+      for (const candidateModel of ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'] as const) {
+        try {
+          modelUsed = candidateModel;
+          const wrapUpRes = await ai.models.generateContent({
+            model: candidateModel,
+            contents: [
+              ...contents,
+              {
+                role: 'user',
+                parts: [{ text: 'Summarize your findings and completed actions clearly for the operator.' }],
+              },
+            ],
+            config: {
+              systemInstruction,
+              ...(candidateModel === 'gemini-4-hydrogen'
+                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                : {}),
+            },
+          });
+          finalResponseText = (wrapUpRes.text || '').trim();
+          if (finalResponseText) break;
+        } catch {
+          // ignore
+        }
+      }
+    }
 
     const reply =
       finalResponseText ||

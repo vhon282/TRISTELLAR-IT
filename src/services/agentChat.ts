@@ -149,7 +149,17 @@ export function getAgentChatProfile(agentId: AgentChatId): AgentChatProfile {
   );
 }
 
-async function extractEdgeFunctionErrorMessage(err: unknown): Promise<string> {
+class EdgeFunctionApplicationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'EdgeFunctionApplicationError';
+  }
+}
+
+async function extractEdgeFunctionErrorMessage(err: unknown): Promise<{
+  message: string;
+  hasStructuredPayload: boolean;
+}> {
   if (err && typeof err === 'object') {
     const errObj = err as { message?: string; context?: Response };
     if (errObj.context && typeof errObj.context.json === 'function') {
@@ -158,15 +168,19 @@ async function extractEdgeFunctionErrorMessage(err: unknown): Promise<string> {
           error?: string;
           message?: string;
         };
-        if (body?.error) return body.error;
-        if (body?.message) return body.message;
+        if (body?.error) return { message: body.error, hasStructuredPayload: true };
+        if (body?.message) return { message: body.message, hasStructuredPayload: true };
       } catch {
         // ignore JSON parse issues on non-JSON error responses
       }
     }
-    if (errObj.message) return errObj.message;
+    if (errObj.message) return { message: errObj.message, hasStructuredPayload: false };
   }
-  return err instanceof Error ? err.message : 'Unable to reach agent-chat Edge Function.';
+  return {
+    message:
+      err instanceof Error ? err.message : 'Unable to reach agent-chat Edge Function.',
+    hasStructuredPayload: false,
+  };
 }
 
 async function invokeAgentChatEdgeFunction(params: {
@@ -195,19 +209,22 @@ async function invokeAgentChatEdgeFunction(params: {
 
   if (error) {
     const detail = await extractEdgeFunctionErrorMessage(error);
-    throw new Error(detail);
+    if (detail.hasStructuredPayload) {
+      throw new EdgeFunctionApplicationError(detail.message);
+    }
+    throw new Error(detail.message);
   }
 
   const payload = (data && typeof data === 'object' ? data : {}) as Partial<AgentChatResponse> & {
     error?: string;
   };
   if (payload.error) {
-    throw new Error(payload.error);
+    throw new EdgeFunctionApplicationError(payload.error);
   }
 
   const botReply = typeof payload.reply === 'string' ? payload.reply : '';
   if (!botReply.trim()) {
-    throw new Error('Agent chat Edge Function returned an empty reply.');
+    throw new EdgeFunctionApplicationError('The agent returned an empty response. Please try again.');
   }
 
   const clientTotalMs = Math.max(1, Math.round(performance.now() - edgeStartedAt));
@@ -279,6 +296,9 @@ export async function sendAgentChatMessage(params: {
         attachments: wireAttachments,
       });
     } catch (edgeErr) {
+      if (edgeErr instanceof EdgeFunctionApplicationError) {
+        throw edgeErr;
+      }
       const edgeMsg =
         edgeErr instanceof Error
           ? edgeErr.message
@@ -333,6 +353,9 @@ export async function sendAgentChatMessage(params: {
         attachments: wireAttachments,
       });
     } catch (edgeErr) {
+      if (edgeErr instanceof EdgeFunctionApplicationError) {
+        throw edgeErr;
+      }
       if (res && res.status >= 500) {
         throw new Error(
           `Agent chat server returned HTTP ${res.status}. Please retry in a moment.`
@@ -380,10 +403,12 @@ export async function sendAgentChatMessageWithSelfRepair(params: {
       err instanceof Error ? err.message : 'Unable to reach agent chat right now.';
     const repairResult = await runAgentSelfRepair({
       rawError,
+      currentModel: params.model,
       onProgress: params.onRepairProgress,
       retryOperation: (opts) =>
         sendAgentChatMessage({
           ...params,
+          model: opts?.overrideModel ?? params.model,
           compactHistoryLimit: opts?.compactHistoryLimit,
         }),
     });

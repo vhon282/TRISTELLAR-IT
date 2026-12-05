@@ -21,6 +21,7 @@ import {
   Sparkles,
   Sun,
   Sunrise,
+  TreePine,
   Users,
   Volume2,
   VolumeX,
@@ -87,6 +88,10 @@ import {
   computeOfficeWallMetrics,
   createWallDashboardAssembly,
 } from './office3d/wallDashboards';
+import {
+  type ChristmasDecorAssembly,
+  createChristmasDecorAssembly,
+} from './office3d/christmasDecor';
 
 interface DeltaOffice3DProps {
   db?: CmmsDatabase;
@@ -268,6 +273,7 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
   const [standUpMode, setStandUpMode] = useState(false);
   const [editLayoutMode, setEditLayoutMode] = useState(false);
   const [lightingMode, setLightingMode] = useState<LightingTimeMode>('auto');
+  const [christmasMode, setChristmasMode] = useState(true);
   const [soundEnabled, setSoundEnabled] = useState(false);
   const [controlsCollapsed, setControlsCollapsed] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -312,12 +318,14 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
   const standUpModeRef = useRef(standUpMode);
   const editLayoutModeRef = useRef(editLayoutMode);
   const lightingModeRef = useRef<LightingTimeMode>(lightingMode);
+  const christmasModeRef = useRef(christmasMode);
   const soundEnabledRef = useRef(soundEnabled);
   const deltaSyncingRef = useRef(deltaSyncing);
   const typingAgentIdRef = useRef(typingAgentId);
   const snapshotsRef = useRef(snapshots);
   const wallMetricsRef = useRef<OfficeWallMetrics>(wallMetrics);
   const wallDashboardRef = useRef<WallDashboardAssembly | null>(null);
+  const christmasDecorRef = useRef<ChristmasDecorAssembly | null>(null);
   const layoutPositionsRef = useRef(layoutPositions);
   const onTriggerSyncRef = useRef(onTriggerSync);
 
@@ -327,6 +335,7 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
   standUpModeRef.current = standUpMode;
   editLayoutModeRef.current = editLayoutMode;
   lightingModeRef.current = lightingMode;
+  christmasModeRef.current = christmasMode;
   soundEnabledRef.current = soundEnabled;
   deltaSyncingRef.current = deltaSyncing;
   typingAgentIdRef.current = typingAgentId;
@@ -338,6 +347,11 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
   useEffect(() => {
     wallDashboardRef.current?.updateMetrics(wallMetrics);
   }, [wallMetrics]);
+
+  useEffect(() => {
+    christmasDecorRef.current?.setEnabled(christmasMode);
+    wallDashboardRef.current?.setChristmasMode(christmasMode);
+  }, [christmasMode]);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -774,6 +788,14 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
         manualHoldUntil: 0,
       };
     });
+
+    // Christmas Decor Assembly (Tree, Presents, Wall Garlands, Wreaths, Snow, Agent Santa Hats)
+    const christmasDecor = createChristmasDecorAssembly();
+    christmasDecor.setEnabled(christmasModeRef.current);
+    christmasDecor.attachAgentHats(agentSims.map((s) => s.rig.headGroup));
+    christmasDecorRef.current = christmasDecor;
+    scene.add(christmasDecor.group);
+    wallDashboards.setChristmasMode(christmasModeRef.current);
 
     const projectedLabels: ProjectedLabelSlot[] = AGENT_CONFIGS.map((cfg) => ({
       stationId: cfg.stationId,
@@ -1329,15 +1351,16 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
       keyLight.position.y = THREE.MathUtils.damp(keyLight.position.y, atmo.keyPos[1], 3.2, dt);
       keyLight.position.z = THREE.MathUtils.damp(keyLight.position.z, atmo.keyPos[2], 3.2, dt);
       rimLight.intensity = THREE.MathUtils.damp(rimLight.intensity, atmo.rimIntensity, 4, dt);
+      const festiveBoost = christmasModeRef.current ? 1.28 : 1;
       deskLampFillLight.intensity = THREE.MathUtils.damp(
         deskLampFillLight.intensity,
-        atmo.lampIntensity,
+        atmo.lampIntensity * festiveBoost,
         4,
         dt
       );
       loungeWarmLight.intensity = THREE.MathUtils.damp(
         loungeWarmLight.intensity,
-        atmo.lampIntensity * 0.72,
+        atmo.lampIntensity * 0.72 * festiveBoost,
         4,
         dt
       );
@@ -1403,6 +1426,7 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
 
       wallDashboards.setGlowIntensity(0.42 + atmo.monitorGlow * 0.42);
       wallDashboards.animate(now, isSoftwareGl);
+      christmasDecor.animate(now, dt, isSoftwareGl);
 
       if (!draggingId) {
         for (const [, group] of draggableGroups.entries()) {
@@ -1870,6 +1894,7 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
     return () => {
       disposed = true;
       wallDashboardRef.current = null;
+      christmasDecorRef.current = null;
       cancelAnimationFrame(rafId);
       clearTimeout(swTimerId);
       resizeObserver.disconnect();
@@ -1880,6 +1905,7 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', handlePointerUp);
       controls.dispose();
+      christmasDecor.dispose();
       wallDashboards.dispose();
       envRT.dispose();
       pmremGenerator.dispose();
@@ -2087,6 +2113,31 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
               {lightingMode === 'auto'
                 ? `Auto · ${activeAtmosphere.periodLabel}`
                 : activeAtmosphere.periodLabel}
+            </span>
+          </button>
+
+          {/* Christmas Holiday Theme Toggle */}
+          <button
+            type="button"
+            onClick={() => setChristmasMode((prev) => !prev)}
+            title={
+              christmasMode
+                ? 'Christmas Theme Active (Click to hide holiday decor)'
+                : 'Enable Christmas Holiday Theme'
+            }
+            className={`inline-flex items-center gap-1.5 px-2.5 py-2 rounded-xl border text-[11px] font-medium shadow-xl transition-colors whitespace-nowrap ${
+              christmasMode
+                ? 'bg-rose-950/95 border-rose-500/75 text-rose-100 hover:border-rose-400'
+                : 'bg-slate-950/95 border-slate-800 text-slate-400 hover:text-white hover:border-slate-700'
+            }`}
+          >
+            <TreePine
+              className={`w-3.5 h-3.5 ${
+                christmasMode ? 'text-emerald-400' : 'text-slate-400'
+              }`}
+            />
+            <span className="hidden sm:inline">
+              {christmasMode ? 'Christmas' : 'Holiday Off'}
             </span>
           </button>
 

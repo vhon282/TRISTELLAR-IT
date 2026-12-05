@@ -9,6 +9,7 @@ import {
   AlertTriangle,
   Package,
   Archive,
+  ClipboardPaste,
 } from 'lucide-react';
 import {
   DisposalKeepItem,
@@ -58,6 +59,163 @@ const EMPTY_DISPOSAL: Omit<DisposalKeepItem, 'id'> = {
   area: '',
 };
 
+interface ParsedDisposalPasteRow {
+  assetTag: string;
+  model: string;
+  brand: string;
+  equipmentType: string;
+  status: DisposalStatus;
+  assortedItem: string;
+}
+
+function inferEquipmentTypeFromText(text: string): string {
+  const lower = text.toLowerCase();
+  if (lower.includes('mouse')) return 'Mouse';
+  if (lower.includes('keyboard')) return 'Keyboard';
+  if (lower.includes('monitor') || lower.includes('lcd')) return 'Monitor';
+  if (lower.includes('printer')) return 'Printer';
+  if (lower.includes('ups')) return 'UPS';
+  if (lower.includes('switch') || lower.includes('router') || lower.includes('ap')) {
+    return 'Network';
+  }
+  if (lower.includes('laptop') || lower.includes('pc') || lower.includes('desktop')) {
+    return 'Desktop PC';
+  }
+  return 'Peripheral';
+}
+
+function parseDisposalPasteText(
+  rawText: string,
+  defaultStatus: DisposalStatus
+): ParsedDisposalPasteRow[] {
+  const cleaned = rawText.replace(/\r\n?/g, '\n').trim();
+  if (!cleaned) return [];
+
+  const rows: ParsedDisposalPasteRow[] = [];
+
+  // Handle standard multi-line TSV or Markdown pipe tables first when lines carry tags cleanly
+  const nonEmptyLines = cleaned
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l && !/^\|?[\s:-]+\|/.test(l));
+
+  const looksMultiLineTsvOrPipe =
+    nonEmptyLines.length > 1 &&
+    nonEmptyLines.some((l) => l.includes('\t') || l.includes('|'));
+
+  if (looksMultiLineTsvOrPipe) {
+    for (const line of nonEmptyLines) {
+      if (/^asset\s*tag/i.test(line.replace(/^\|\s*/, ''))) continue;
+      const cells = line.includes('\t')
+        ? line.split('\t').map((c) => c.trim())
+        : line
+            .replace(/^\|/, '')
+            .replace(/\|$/, '')
+            .split('|')
+            .map((c) => c.trim());
+      if (cells.length === 0) continue;
+      const joined = cells.join(' ');
+      const tagMatch = cells[0].match(/(0?\d{4,5}\s*-\s*\d{2})/);
+      const assetTag = (tagMatch ? tagMatch[1] : cells[0]).replace(/\s+/g, '');
+      const secondary = cells[1] && cells[1] !== '—' && cells[1] !== '-' ? cells[1] : '';
+      const deviceDesc = cells[2] || cells[1] || 'Hardware Item';
+      const labelNotes = cells[3] || '';
+      const photoCol = cells[4] ? `Photo ${cells[4]}` : '';
+      const brandMatch = joined.match(/\b(A4TECH|Logitech|Dell|HP|Lenovo|Epson|Brother|TP-Link|Tenda|Ruijie|APC|Asus|Acer)\b/i);
+      const modelMatch = secondary.match(/Model:\s*([^\s/]+)/i);
+      const status: DisposalStatus = /\bdefect/i.test(labelNotes)
+        ? 'Defective'
+        : /\bkeep\b/i.test(labelNotes)
+          ? 'Keep'
+          : /\bdisposal\b/i.test(labelNotes)
+            ? 'For Disposal'
+            : defaultStatus;
+      const assortedParts = [
+        secondary && !modelMatch ? secondary : '',
+        secondary && modelMatch ? secondary.replace(/Model:\s*[^\s/]+\s*\/?\s*/i, '').trim() : '',
+        labelNotes,
+        photoCol,
+      ].filter(Boolean);
+      rows.push({
+        assetTag,
+        model: modelMatch ? modelMatch[1] : secondary && !secondary.includes('Model:') ? `${secondary} — ${deviceDesc}` : deviceDesc,
+        brand: brandMatch ? brandMatch[1].toUpperCase() === 'A4TECH' ? 'A4TECH' : brandMatch[1] : '',
+        equipmentType: inferEquipmentTypeFromText(deviceDesc),
+        status,
+        assortedItem: assortedParts.join(' · '),
+      });
+    }
+    return rows;
+  }
+
+  // Fallback for concatenated/run-together copied HTML tables (e.g. "...Photo00070 - 01—Wireless mouse...")
+  const strippedHeader = cleaned.replace(
+    /^.*?Asset\s*Tag(?:\s*Secondary\s*Code\s*\/?\s*Model)?(?:\s*Device\s*Type)?(?:\s*Status\s*\/?\s*Label\s*Notes)?(?:\s*Photo)?/i,
+    ''
+  );
+  const tagRegex = /(0\d{4}\s*-\s*\d{2})/g;
+  const matches = [...strippedHeader.matchAll(tagRegex)];
+
+  for (let i = 0; i < matches.length; i += 1) {
+    const startIdx = (matches[i].index ?? 0) + matches[i][0].length;
+    const endIdx = i + 1 < matches.length ? (matches[i + 1].index ?? strippedHeader.length) : strippedHeader.length;
+    const rawTag = matches[i][1].replace(/\s+/g, '');
+    let segment = strippedHeader.slice(startIdx, endIdx).trim();
+
+    // Trim trailing concatenated photo number belonging to the next row's tag prefix (e.g. "...Unmarked   5" before "00174 - 01")
+    let photoNote = '';
+    const trailingPhotoMatch = segment.match(/(?:\s{2,}|\)\s*)((?:\d+\s*,\s*)*\d+)\s*$/);
+    if (trailingPhotoMatch) {
+      photoNote = `Photo${trailingPhotoMatch[1].includes(',') ? 's' : ''} ${trailingPhotoMatch[1].trim()}`;
+      segment = segment.slice(0, trailingPhotoMatch.index).trim();
+    }
+
+    segment = segment.replace(/^[—–-]\s*/, '').trim();
+    const statusMatch = segment.match(
+      /(Marked\s+DEFECTIVE[^\n]*|Marked\s+DEFECT[^\n]*|Unmarked(?:\s*\([^)]*\))?|For\s+Disposal[^\n]*)/i
+    );
+    const labelNotes = statusMatch ? statusMatch[1].trim() : '';
+    const beforeStatus = statusMatch && statusMatch.index !== undefined
+      ? segment.slice(0, statusMatch.index).trim()
+      : segment;
+
+    const brandMatch = beforeStatus.match(/\b(A4TECH|Logitech|Dell|HP|Lenovo|Epson|Brother|TP-Link|Tenda|Ruijie|APC|Asus|Acer)\b/i);
+    const modelMatch = beforeStatus.match(/Model:\s*([^\s/]+)/i);
+    const secondaryCodeMatch = beforeStatus.match(/^([A-Z0-9]{5,12})(?=(?:Mouse|Wireless|Wired|Keyboard|Monitor|Printer))/i);
+
+    let model = beforeStatus;
+    let secondaryNote = '';
+    if (modelMatch) {
+      model = modelMatch[1];
+      const snMatch = beforeStatus.match(/S\/N:\s*([^\s)]+)/i);
+      if (snMatch) secondaryNote = `S/N: ${snMatch[1]}`;
+    } else if (secondaryCodeMatch) {
+      secondaryNote = `Secondary Code: ${secondaryCodeMatch[1]}`;
+      model = `${secondaryCodeMatch[1]} — ${beforeStatus.slice(secondaryCodeMatch[1].length).trim()}`;
+    }
+
+    const status: DisposalStatus = /\bdefect/i.test(labelNotes)
+      ? 'Defective'
+      : /\bkeep\b/i.test(labelNotes)
+        ? 'Keep'
+        : /\bdisposal\b/i.test(labelNotes)
+          ? 'For Disposal'
+          : defaultStatus;
+
+    const assortedParts = [secondaryNote, labelNotes, photoNote].filter(Boolean);
+    rows.push({
+      assetTag: rawTag,
+      model: model || 'Hardware Item',
+      brand: brandMatch ? (brandMatch[1].toUpperCase() === 'A4TECH' ? 'A4TECH' : brandMatch[1]) : '',
+      equipmentType: inferEquipmentTypeFromText(beforeStatus),
+      status,
+      assortedItem: assortedParts.join(' · '),
+    });
+  }
+
+  return rows;
+}
+
 export const PartsDisposalModule: React.FC<PartsDisposalModuleProps> = ({
   spareParts,
   disposalItems,
@@ -82,7 +240,22 @@ export const PartsDisposalModule: React.FC<PartsDisposalModuleProps> = ({
   const [disposalForm, setDisposalForm] = useState<Omit<DisposalKeepItem, 'id'>>(EMPTY_DISPOSAL);
 
   const [isCsvOpen, setIsCsvOpen] = useState(false);
+  const [pasteModalOpen, setPasteModalOpen] = useState(false);
+  const [pasteRawText, setPasteRawText] = useState('');
+  const [pasteDefaultBranch, setPasteDefaultBranch] = useState('Main');
+  const [pasteDefaultDept, setPasteDefaultDept] = useState('IT');
+  const [pasteDefaultEndBranch, setPasteDefaultEndBranch] = useState('Main IT Storage');
+  const [pasteDefaultArea, setPasteDefaultArea] = useState('IT Peripherals Box');
+  const [pasteDefaultStatus, setPasteDefaultStatus] = useState<DisposalStatus>('Defective');
+  const [pasteDefaultDate, setPasteDefaultDate] = useState(() =>
+    new Date().toISOString().slice(0, 10)
+  );
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  const parsedPasteRows = useMemo(
+    () => parseDisposalPasteText(pasteRawText, pasteDefaultStatus),
+    [pasteRawText, pasteDefaultStatus]
+  );
 
   const filteredParts = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -228,6 +401,20 @@ export const PartsDisposalModule: React.FC<PartsDisposalModuleProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {activeTab === 'disposal' && (
+            <button
+              type="button"
+              onClick={() => {
+                setPasteRawText('');
+                setPasteModalOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200 hover:bg-stone-50 dark:hover:bg-stone-800 transition-colors whitespace-nowrap shrink-0"
+            >
+              <ClipboardPaste className="w-3.5 h-3.5" />
+              <span>Paste Table</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => setIsCsvOpen(true)}
@@ -990,6 +1177,191 @@ export const PartsDisposalModule: React.FC<PartsDisposalModuleProps> = ({
         }
         onImportRows={handleImportCsv}
       />
+
+      {/* Paste Table Bulk Log Modal */}
+      <Modal
+        isOpen={pasteModalOpen}
+        onClose={() => setPasteModalOpen(false)}
+        title="Paste Hardware Inspection Table into Disposal / Keep"
+        maxWidthClass="max-w-3xl"
+      >
+        <div className="space-y-4">
+          <p className="text-xs text-stone-500 dark:text-stone-400">
+            Paste tab-separated rows, markdown tables, or copied table text containing asset tags (e.g. <span className="font-mono">00070 - 01</span>). Rows are previewed below before saving.
+          </p>
+
+          <textarea
+            rows={5}
+            value={pasteRawText}
+            onChange={(e) => setPasteRawText(e.target.value)}
+            placeholder="Paste table text here..."
+            className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-950 text-stone-900 dark:text-stone-100 focus:outline-none focus:ring-2 focus:ring-orange-500/40"
+          />
+
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+            <div>
+              <label className="block text-[11px] font-medium text-stone-600 dark:text-stone-400 mb-1">
+                From Branch
+              </label>
+              <select
+                value={pasteDefaultBranch}
+                onChange={(e) => setPasteDefaultBranch(e.target.value)}
+                className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-950 text-stone-900 dark:text-stone-100"
+              >
+                {BRANCHES.map((b) => (
+                  <option key={b} value={b}>
+                    {b}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-stone-600 dark:text-stone-400 mb-1">
+                Default Status (Unmarked)
+              </label>
+              <select
+                value={pasteDefaultStatus}
+                onChange={(e) => setPasteDefaultStatus(e.target.value as DisposalStatus)}
+                className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-950 text-stone-900 dark:text-stone-100"
+              >
+                <option value="Defective">Defective</option>
+                <option value="For Disposal">For Disposal</option>
+                <option value="Keep">Keep</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-stone-600 dark:text-stone-400 mb-1">
+                Turnover Date
+              </label>
+              <input
+                type="date"
+                value={pasteDefaultDate}
+                onChange={(e) => setPasteDefaultDate(e.target.value)}
+                className="w-full px-2.5 py-1.5 text-xs font-mono rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-950 text-stone-900 dark:text-stone-100"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-stone-600 dark:text-stone-400 mb-1">
+                Department
+              </label>
+              <input
+                type="text"
+                value={pasteDefaultDept}
+                onChange={(e) => setPasteDefaultDept(e.target.value)}
+                className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-950 text-stone-900 dark:text-stone-100"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-stone-600 dark:text-stone-400 mb-1">
+                End Branch
+              </label>
+              <input
+                type="text"
+                value={pasteDefaultEndBranch}
+                onChange={(e) => setPasteDefaultEndBranch(e.target.value)}
+                className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-950 text-stone-900 dark:text-stone-100"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-stone-600 dark:text-stone-400 mb-1">
+                Area
+              </label>
+              <input
+                type="text"
+                value={pasteDefaultArea}
+                onChange={(e) => setPasteDefaultArea(e.target.value)}
+                className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-950 text-stone-900 dark:text-stone-100"
+              />
+            </div>
+          </div>
+
+          <div className="border border-stone-200 dark:border-stone-800 rounded-lg overflow-hidden">
+            <div className="px-3 py-2 bg-stone-50 dark:bg-stone-800/60 border-b border-stone-200 dark:border-stone-800 text-[11px] font-semibold text-stone-600 dark:text-stone-300">
+              Preview ({parsedPasteRows.length} item{parsedPasteRows.length === 1 ? '' : 's'} detected)
+            </div>
+            <div className="max-h-52 overflow-y-auto">
+              {parsedPasteRows.length === 0 ? (
+                <div className="p-4 text-center text-xs text-stone-400">
+                  No rows detected yet. Paste your table above.
+                </div>
+              ) : (
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-stone-200 dark:border-stone-800 text-[10px] uppercase text-stone-500">
+                      <th className="px-3 py-1.5">Asset Tag</th>
+                      <th className="px-3 py-1.5">Model / Brand</th>
+                      <th className="px-3 py-1.5">Type</th>
+                      <th className="px-3 py-1.5">Status</th>
+                      <th className="px-3 py-1.5">Notes / Assorted</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-stone-200 dark:divide-stone-800">
+                    {parsedPasteRows.map((row, idx) => (
+                      <tr key={`${row.assetTag}-${idx}`}>
+                        <td className="px-3 py-1.5 font-mono font-semibold whitespace-nowrap">
+                          {row.assetTag}
+                        </td>
+                        <td className="px-3 py-1.5">
+                          <span className="font-medium">{row.model}</span>
+                          {row.brand && (
+                            <span className="ml-1.5 text-[10px] text-stone-500">
+                              ({row.brand})
+                            </span>
+                          )}
+                        </td>
+                        <td className="px-3 py-1.5 whitespace-nowrap">{row.equipmentType}</td>
+                        <td className="px-3 py-1.5 whitespace-nowrap">
+                          <StatusBadge value={row.status} />
+                        </td>
+                        <td className="px-3 py-1.5 text-stone-500 max-w-[220px] truncate">
+                          {row.assortedItem || '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </div>
+
+          <div className="flex items-center justify-end gap-3 pt-2 border-t border-stone-200 dark:border-stone-800">
+            <button
+              type="button"
+              onClick={() => setPasteModalOpen(false)}
+              className="px-4 py-2 text-xs font-medium rounded-lg border border-stone-200 dark:border-stone-700 text-stone-700 dark:text-stone-300"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={parsedPasteRows.length === 0}
+              onClick={() => {
+                if (parsedPasteRows.length === 0) return;
+                const items: DisposalKeepItem[] = parsedPasteRows.map((r) => ({
+                  id: generateUid('dk'),
+                  model: r.model,
+                  brand: r.brand,
+                  status: r.status,
+                  fromBranch: pasteDefaultBranch,
+                  assetTag: r.assetTag,
+                  turnoverDate: pasteDefaultDate || new Date().toISOString().slice(0, 10),
+                  department: pasteDefaultDept,
+                  equipmentType: r.equipmentType,
+                  endBranch: pasteDefaultEndBranch,
+                  assortedItem: r.assortedItem,
+                  qty: 1,
+                  area: pasteDefaultArea,
+                }));
+                onBulkImportDisposalItems(items);
+                setPasteModalOpen(false);
+              }}
+              className="px-4 py-2 text-xs font-medium rounded-lg bg-orange-600 text-white hover:bg-orange-700 disabled:opacity-50"
+            >
+              Import {parsedPasteRows.length} Item{parsedPasteRows.length === 1 ? '' : 's'}
+            </button>
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 };

@@ -277,22 +277,39 @@ function drawScreenBackdrop(
   ctx.fillRect(0, 0, w, 5);
 }
 
-function drawMainOpsWallboard(canvas: HTMLCanvasElement, m: OfficeWallMetrics) {
+function drawMainOpsWallboard(
+  canvas: HTMLCanvasElement,
+  m: OfficeWallMetrics,
+  _nowMs?: number,
+  christmasMode = true
+) {
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
   const w = canvas.width;
   const h = canvas.height;
 
-  drawScreenBackdrop(ctx, w, h, '#0ea5e9');
+  drawScreenBackdrop(ctx, w, h, christmasMode ? '#dc2626' : '#0ea5e9');
 
   // Header
-  ctx.fillStyle = '#38bdf8';
+  ctx.fillStyle = christmasMode ? '#fca5a5' : '#38bdf8';
   ctx.font = '700 16px monospace';
-  ctx.fillText('TRISTELLAR CMMS', 28, 36);
+  ctx.fillText(christmasMode ? 'TRISTELLAR CMMS · ❄ HOLIDAY EDITION' : 'TRISTELLAR CMMS', 28, 36);
 
   ctx.fillStyle = '#f8fafc';
   ctx.font = '700 24px system-ui, -apple-system, sans-serif';
   ctx.fillText('OPERATIONS COMMAND DASHBOARD', 28, 66);
+
+  if (christmasMode) {
+    drawRoundedRect(ctx, w - 350, 24, 158, 34, 8);
+    ctx.fillStyle = 'rgba(220, 38, 38, 0.22)';
+    ctx.fill();
+    ctx.strokeStyle = '#ef4444';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.fillStyle = '#fecaca';
+    ctx.font = '700 13px monospace';
+    ctx.fillText('❄ MERRY XMAS', w - 336, 46);
+  }
 
   const timeLabel = new Date().toLocaleTimeString(undefined, {
     hour: '2-digit',
@@ -699,14 +716,15 @@ function drawTriageAlertsWallboard(canvas: HTMLCanvasElement, m: OfficeWallMetri
 function drawOperationsCalendarWallboard(
   canvas: HTMLCanvasElement,
   m: OfficeWallMetrics,
-  nowMs = performance.now()
+  nowMs = performance.now(),
+  christmasMode = true
 ) {
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
   const w = canvas.width;
   const h = canvas.height;
 
-  drawScreenBackdrop(ctx, w, h, '#6366f1');
+  drawScreenBackdrop(ctx, w, h, christmasMode ? '#dc2626' : '#6366f1');
 
   const now = new Date();
   const year = now.getFullYear();
@@ -749,9 +767,15 @@ function drawOperationsCalendarWallboard(
   }
 
   // Header
-  ctx.fillStyle = '#818cf8';
+  ctx.fillStyle = christmasMode ? '#fca5a5' : '#818cf8';
   ctx.font = '700 15px monospace';
-  ctx.fillText(`SYNCED CMMS TIMELINE · LIVE ${timeWithSec}`, 26, 34);
+  ctx.fillText(
+    christmasMode
+      ? `SYNCED CMMS TIMELINE · ❄ HOLIDAY OPS · ${timeWithSec}`
+      : `SYNCED CMMS TIMELINE · LIVE ${timeWithSec}`,
+    26,
+    34
+  );
 
   ctx.fillStyle = '#f8fafc';
   ctx.font = '700 24px system-ui, -apple-system, sans-serif';
@@ -1536,6 +1560,7 @@ export interface WallDashboardAssembly {
   updateMetrics: (metrics: OfficeWallMetrics) => void;
   animate: (nowMs: number, isSoftwareGl?: boolean) => void;
   setGlowIntensity: (intensity: number) => void;
+  setChristmasMode: (enabled: boolean) => void;
   dispose: () => void;
 }
 
@@ -1549,7 +1574,12 @@ interface WallMonitorScreenSpec {
   rotationY: number;
   accentHex: number;
   animated?: boolean;
-  draw: (canvas: HTMLCanvasElement, metrics: OfficeWallMetrics, nowMs?: number) => void;
+  draw: (
+    canvas: HTMLCanvasElement,
+    metrics: OfficeWallMetrics,
+    nowMs?: number,
+    christmasMode?: boolean
+  ) => void;
 }
 
 export function createWallDashboardAssembly(
@@ -1758,6 +1788,7 @@ export function createWallDashboardAssembly(
 
   let latestMetrics: OfficeWallMetrics | null = null;
   let lastAnimRedrawAt = 0;
+  let christmasMode = true;
 
   return {
     group,
@@ -1765,7 +1796,7 @@ export function createWallDashboardAssembly(
       latestMetrics = metrics;
       const nowMs = performance.now();
       for (const mon of activeMonitors) {
-        mon.spec.draw(mon.canvas, metrics, nowMs);
+        mon.spec.draw(mon.canvas, metrics, nowMs, christmasMode);
         mon.texture.needsUpdate = true;
         if (mon.spec.id === 'west-triage') {
           mon.ledMat.color.setHex(
@@ -1790,13 +1821,24 @@ export function createWallDashboardAssembly(
 
       for (const mon of activeMonitors) {
         if (!mon.spec.animated) continue;
-        mon.spec.draw(mon.canvas, latestMetrics, nowMs);
+        mon.spec.draw(mon.canvas, latestMetrics, nowMs, christmasMode);
         mon.texture.needsUpdate = true;
       }
     },
     setGlowIntensity(intensity: number) {
       for (const mon of activeMonitors) {
         mon.screenMat.emissiveIntensity = intensity;
+      }
+    },
+    setChristmasMode(enabled: boolean) {
+      if (christmasMode === enabled) return;
+      christmasMode = enabled;
+      if (latestMetrics) {
+        const nowMs = performance.now();
+        for (const mon of activeMonitors) {
+          mon.spec.draw(mon.canvas, latestMetrics, nowMs, christmasMode);
+          mon.texture.needsUpdate = true;
+        }
       }
     },
     dispose() {

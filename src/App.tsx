@@ -51,11 +51,17 @@ import {
   DEFAULT_CHECKLIST,
   DEFAULT_GOOGLE_SHEET_LINKS,
   SEED_DATABASE,
+  SEED_MOUSE_DISPOSAL_BATCH,
 } from './data/seedData';
 import { generateUid } from './utils/csv';
 import { fetchSeedHelpdeskTickets } from './utils/helpdeskTickets';
 import { fetchSeedWifiVouchers, mergeWifiVouchers } from './utils/wifiVouchers';
 import { decodeBundleFromQueryParam } from './utils/assetBundles';
+import {
+  applyDefaultPhotoMatchesToAssets,
+  matchHardwarePhotoLocally,
+} from './utils/assetPhotos';
+import { resolveAssetPhotosViaApi } from './services/assetPhotoLookup';
 import {
   loadThemePreference,
   notifyCmmsStateChanged,
@@ -292,6 +298,8 @@ export default function App() {
 
   const HELPDESK_SEED_KEY = 'tristellar_helpdesk_tickets_seeded_v5';
   const WIFI_VOUCHER_SEED_KEY = 'tristellar_wifi_vouchers_seeded_v3';
+  const DISPOSAL_MOUSE_BATCH_SEED_KEY = 'tristellar_disposal_mouse_batch_v2';
+  const ASSET_PHOTO_HYDRATE_KEY = 'tristellar_asset_photos_v1';
 
   const handleReloadInitialVouchers = async () => {
     setReloadingVouchers(true);
@@ -463,6 +471,130 @@ export default function App() {
           }
         } catch {
           // ignore if submissions table is not yet created
+        }
+
+        // One-time idempotent merge of the 9 cataloged defective mouse turnover logs
+        let alreadySeededMouseBatch = false;
+        try {
+          alreadySeededMouseBatch =
+            window.localStorage.getItem(DISPOSAL_MOUSE_BATCH_SEED_KEY) === '1';
+        } catch {
+          alreadySeededMouseBatch = false;
+        }
+        if (!alreadySeededMouseBatch && !cancelled) {
+          const mouseBatchIds = new Set(SEED_MOUSE_DISPOSAL_BATCH.map((m) => m.id));
+          const mouseBatchTags = new Set(
+            SEED_MOUSE_DISPOSAL_BATCH.map((m) =>
+              m.assetTag.replace(/\s+/g, '').toUpperCase()
+            )
+          );
+          updateDb((prev) => {
+            let changed = false;
+            const normalizedExisting = prev.disposalItems.map((d) => {
+              const normTag = d.assetTag.replace(/\s+/g, '').toUpperCase();
+              if (
+                (mouseBatchIds.has(d.id) || mouseBatchTags.has(normTag)) &&
+                d.status !== 'Defective'
+              ) {
+                changed = true;
+                return { ...d, status: 'Defective' as const };
+              }
+              return d;
+            });
+
+            const existingIds = new Set(normalizedExisting.map((d) => d.id));
+            const existingTags = new Set(
+              normalizedExisting.map((d) =>
+                d.assetTag.replace(/\s+/g, '').toUpperCase()
+              )
+            );
+            const missing = SEED_MOUSE_DISPOSAL_BATCH.filter(
+              (item) =>
+                !existingIds.has(item.id) &&
+                !existingTags.has(item.assetTag.replace(/\s+/g, '').toUpperCase())
+            );
+            if (!changed && missing.length === 0) return prev;
+            return {
+              ...prev,
+              disposalItems: [...missing, ...normalizedExisting],
+            };
+          });
+          try {
+            window.localStorage.setItem(DISPOSAL_MOUSE_BATCH_SEED_KEY, '1');
+          } catch {
+            // ignore
+          }
+        }
+
+        // Resolve actual product photos (or explicit 'N/A') for any assets missing photoUrl
+        if (!cancelled) {
+          const initialAssets = Array.isArray(loaded.assets) ? loaded.assets : [];
+          const { changed: needsLocalPhotoHydration } =
+            applyDefaultPhotoMatchesToAssets(initialAssets);
+
+          if (needsLocalPhotoHydration) {
+            updateDb((prev) => {
+              const applied = applyDefaultPhotoMatchesToAssets(prev.assets);
+              if (!applied.changed) return prev;
+              return {
+                ...prev,
+                assets: applied.assets,
+              };
+            });
+          }
+
+          let alreadyHydratedRemotePhotos = false;
+          try {
+            alreadyHydratedRemotePhotos =
+              window.localStorage.getItem(ASSET_PHOTO_HYDRATE_KEY) === '1';
+          } catch {
+            alreadyHydratedRemotePhotos = false;
+          }
+
+          if (!alreadyHydratedRemotePhotos) {
+            const hydratedLocal = applyDefaultPhotoMatchesToAssets(initialAssets).assets;
+            const unresolvedWithDetails = hydratedLocal.filter(
+              (a) =>
+                (!a.photoUrl || a.photoUrl === 'N/A') &&
+                Boolean(a.brand?.trim()) &&
+                Boolean(a.model?.trim())
+            );
+
+            if (unresolvedWithDetails.length > 0) {
+              try {
+                const { data: sessionData } = await getSupabaseClient().auth.getSession();
+                const accessToken = sessionData.session?.access_token;
+                if (accessToken) {
+                  const results = await resolveAssetPhotosViaApi(unresolvedWithDetails, accessToken);
+                  if (results) {
+                    const updatesById = new Map<string, string>();
+                    for (const item of results) {
+                      if (item.id && item.matched && item.photoUrl && item.photoUrl !== 'N/A') {
+                        updatesById.set(item.id, item.photoUrl);
+                      }
+                    }
+                    if (!cancelled && updatesById.size > 0) {
+                      updateDb((prev) => ({
+                        ...prev,
+                        assets: prev.assets.map((asset) => {
+                          const found = updatesById.get(asset.id);
+                          return found ? { ...asset, photoUrl: found } : asset;
+                        }),
+                      }));
+                    }
+                  }
+                }
+              } catch {
+                // Local matcher + explicit N/A already applied; remote lookup is optional
+              }
+            }
+
+            try {
+              window.localStorage.setItem(ASSET_PHOTO_HYDRATE_KEY, '1');
+            } catch {
+              // ignore
+            }
+          }
         }
       })
       .catch(() => {
@@ -1005,10 +1137,35 @@ export default function App() {
   };
 
   const handleSaveAsset = (asset: Asset) => {
+    const resolvedAsset: Asset = {
+      ...asset,
+      photoUrl:
+        asset.photoUrl && asset.photoUrl.trim()
+          ? asset.photoUrl.trim()
+          : matchHardwarePhotoLocally(asset).photoUrl,
+    };
     updateDb((prev) => ({
       ...prev,
-      assets: upsertById(prev.assets, asset),
+      assets: upsertById(prev.assets, resolvedAsset),
     }));
+  };
+
+  const handleBatchUpdateAssetPhotos = (updates: Record<string, string>) => {
+    updateDb((prev) => {
+      let changed = false;
+      const nextAssets = prev.assets.map((asset) => {
+        const nextUrl = updates[asset.id];
+        if (typeof nextUrl !== 'string') return asset;
+        if ((asset.photoUrl || '') === nextUrl) return asset;
+        changed = true;
+        return { ...asset, photoUrl: nextUrl };
+      });
+      if (!changed) return prev;
+      return {
+        ...prev,
+        assets: nextAssets,
+      };
+    });
   };
 
   const handleDeleteAsset = (assetId: string) => {
@@ -1025,7 +1182,14 @@ export default function App() {
     updateDb((prev) => {
       let nextAssets = [...prev.assets];
       for (const item of newAssets) {
-        nextAssets = upsertById(nextAssets, item);
+        const resolvedItem: Asset = {
+          ...item,
+          photoUrl:
+            item.photoUrl && item.photoUrl.trim()
+              ? item.photoUrl.trim()
+              : matchHardwarePhotoLocally(item).photoUrl,
+        };
+        nextAssets = upsertById(nextAssets, resolvedItem);
       }
       const nextTasks =
         newTasks.length > 0
@@ -1726,6 +1890,7 @@ export default function App() {
                   onAddSheetLink={handleOpenAddSheetLink}
                   onEditSheetLink={handleOpenEditSheetLink}
                   onSaveAsset={handleSaveAsset}
+                  onBatchUpdateAssetPhotos={handleBatchUpdateAssetPhotos}
                   onDeleteAsset={handleDeleteAsset}
                   onSaveBundle={handleSaveBundle}
                   onDeleteBundle={handleDeleteBundle}

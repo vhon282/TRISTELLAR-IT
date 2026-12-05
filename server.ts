@@ -25,6 +25,7 @@ import type {
   OnlinePresenceUser,
   TeamChatMessage,
 } from './src/types/cmms.ts';
+import { matchHardwarePhotoLocally } from './src/utils/assetPhotos.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -868,11 +869,16 @@ async function gatherAgentChatContext(
 
   if (agentId === 'all' || agentId === 'parts-disposal') {
     baseContext.urgentAndLowStockParts = urgentPartsList;
-    baseContext.disposalItems = disposalItems.slice(0, 15).map((d) => ({
-      equipment: d.equipment,
-      branch: d.branch,
-      recommendation: d.recommendation,
-      remarks: d.remarks,
+    baseContext.disposalItems = disposalItems.slice(0, 20).map((d) => ({
+      assetTag: d.assetTag,
+      model: d.model,
+      brand: d.brand,
+      status: d.status,
+      fromBranch: d.fromBranch,
+      equipmentType: d.equipmentType,
+      assortedItem: d.assortedItem,
+      qty: d.qty,
+      turnoverDate: d.turnoverDate,
     }));
   }
 
@@ -963,6 +969,19 @@ const AGENT_READ_TOOLS: FunctionDeclaration[] = [
     },
   },
   {
+    name: 'search_disposal_items',
+    description:
+      'Search Disposal / Keep turnover records by asset tag, model, brand, equipmentType, status, or keyword.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: { type: Type.STRING, description: 'Keyword matching assetTag, model, brand, equipmentType, or assortedItem.' },
+        status: { type: Type.STRING, description: 'Optional status filter: Defective, For Disposal, or Keep.' },
+        limit: { type: Type.NUMBER, description: 'Maximum rows to return (default 40).' },
+      },
+    },
+  },
+  {
     name: 'inspect_cmms_health',
     description:
       'Analyze CMMS database, background monitor_state errors, orphaned PM links, date typos, and asset maintenance sync gaps without modifying records.',
@@ -1041,6 +1060,50 @@ const AGENT_WRITE_TOOLS: FunctionDeclaration[] = [
     },
   },
   {
+    name: 'create_asset',
+    description:
+      'Add/register a new hardware asset (e.g., router, access point, switch, computer, printer, UPS, or peripheral) into the live CMMS asset registry. Use this when the operator sends hardware details or a device photo and asks to add/register it.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        equipmentName: {
+          type: Type.STRING,
+          description: 'Descriptive name of the hardware (e.g. "Tenda W15E Enterprise Wi-Fi Router").',
+        },
+        assetCode: {
+          type: Type.STRING,
+          description: 'Optional asset tag/code (auto-generated if omitted).',
+        },
+        serialNumber: {
+          type: Type.STRING,
+          description: 'Serial number (S/N) read from label or provided by operator.',
+        },
+        category: {
+          type: Type.STRING,
+          description: 'Must be Computer, Printer, or Peripherals (use Peripherals for routers/APs/switches/UPS).',
+        },
+        brand: { type: Type.STRING, description: 'Manufacturer brand (e.g. Tenda, Ruijie, HP, Epson).' },
+        model: { type: Type.STRING, description: 'Model number/name (e.g. W15E, EG2100-P).' },
+        specification: {
+          type: Type.STRING,
+          description: 'Key specs, MAC address, speed, power rating, or port details.',
+        },
+        branchLocation: {
+          type: Type.STRING,
+          description: 'Branch name (Main, Conchu, Bacoor, Amaya, Bulacan). Defaults to Main if unspecified.',
+        },
+        assignedTo: { type: Type.STRING, description: 'Custodian or department (defaults to IT Dept.).' },
+        condition: { type: Type.STRING, description: 'GOOD, FAIR, POOR, or BAD (defaults to GOOD).' },
+        operationalStatus: {
+          type: Type.STRING,
+          description: 'OPERATIONAL, DEGRADED, DOWN, MAINTENANCE, or RETIRED (defaults to OPERATIONAL).',
+        },
+        notes: { type: Type.STRING, description: 'Additional notes (e.g. MAC address, installation note).' },
+      },
+      required: ['equipmentName'],
+    },
+  },
+  {
     name: 'update_asset',
     description:
       'Update operationalStatus, condition, assignedTo, lastMaintenanceDate, or notes for a specific CMMS asset.',
@@ -1061,6 +1124,24 @@ const AGENT_WRITE_TOOLS: FunctionDeclaration[] = [
     },
   },
   {
+    name: 'create_spare_part',
+    description:
+      'Add a new spare part or consumable item to the CMMS spare parts inventory.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        item: { type: Type.STRING, description: 'Spare part name.' },
+        type: { type: Type.STRING, description: 'Part category/type (e.g. Network, Power, Printer, Storage).' },
+        description: { type: Type.STRING, description: 'Detailed part specification.' },
+        stockLeft: { type: Type.NUMBER, description: 'Initial stock count on hand (defaults to 1).' },
+        requestQuantity: { type: Type.NUMBER, description: 'Requested reorder quantity (defaults to 0).' },
+        isUrgent: { type: Type.BOOLEAN, description: 'Mark urgent true/false.' },
+        notes: { type: Type.STRING, description: 'Optional notes.' },
+      },
+      required: ['item'],
+    },
+  },
+  {
     name: 'update_spare_part',
     description:
       'Update stockLeft, requestQuantity, isUrgent, or notes for a spare part in CMMS.',
@@ -1074,6 +1155,39 @@ const AGENT_WRITE_TOOLS: FunctionDeclaration[] = [
         isUrgent: { type: Type.BOOLEAN, description: 'Mark urgent true/false.' },
         notes: { type: Type.STRING, description: 'Updated notes.' },
       },
+    },
+  },
+  {
+    name: 'create_disposal_items',
+    description:
+      'Log one or multiple defective, disposal, or keep hardware turnover items (e.g. mice, keyboards, printers, UPS with asset tags like 00070-01) into the Parts & Disposal -> Disposal / Keep tab.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        items: {
+          type: Type.ARRAY,
+          description: 'Array of turnover items to log.',
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              assetTag: { type: Type.STRING, description: 'Asset tag (e.g. 00070-01).' },
+              model: { type: Type.STRING, description: 'Model or device description.' },
+              brand: { type: Type.STRING, description: 'Manufacturer brand (e.g. A4TECH).' },
+              status: { type: Type.STRING, description: 'Defective, For Disposal, or Keep.' },
+              fromBranch: { type: Type.STRING, description: 'Source branch (defaults to Main).' },
+              department: { type: Type.STRING, description: 'Department (defaults to IT).' },
+              equipmentType: { type: Type.STRING, description: 'Equipment type (e.g. Mouse, Keyboard, Printer).' },
+              endBranch: { type: Type.STRING, description: 'Destination branch/storage (defaults to Main IT Storage).' },
+              assortedItem: { type: Type.STRING, description: 'Label notes, secondary code, S/N, accessories, or photo reference.' },
+              qty: { type: Type.NUMBER, description: 'Quantity (defaults to 1).' },
+              area: { type: Type.STRING, description: 'Storage box or area note.' },
+              turnoverDate: { type: Type.STRING, description: 'YYYY-MM-DD date (defaults to today).' },
+            },
+            required: ['model'],
+          },
+        },
+      },
+      required: ['items'],
     },
   },
   {
@@ -1209,8 +1323,11 @@ async function executeAgentTool(params: {
   const writeToolNames = new Set([
     'delete_pm_tasks',
     'update_pm_tasks',
+    'create_asset',
     'update_asset',
+    'create_spare_part',
     'update_spare_part',
+    'create_disposal_items',
     'create_it_note',
     'update_delta_alerts',
     'diagnose_and_repair_cmms',
@@ -1392,6 +1509,32 @@ async function executeAgentTool(params: {
         isUrgent: Boolean(p.isUrgent),
         notes: p.notes,
       })),
+    };
+  }
+
+  if (toolName === 'search_disposal_items') {
+    const payload = await loadCmmsStatePayload(client);
+    const disposals = Array.isArray(payload.disposalItems)
+      ? (payload.disposalItems as Record<string, unknown>[])
+      : [];
+    const query = typeof args.query === 'string' ? args.query.trim().toLowerCase() : '';
+    const statusFilter = typeof args.status === 'string' ? args.status.trim().toLowerCase() : '';
+    const limit = Math.min(80, Math.max(1, Number(args.limit) || 40));
+
+    const matched = disposals.filter((d) => {
+      if (statusFilter && String(d.status || '').toLowerCase() !== statusFilter) return false;
+      if (query) {
+        const hay = [d.assetTag, d.model, d.brand, d.equipmentType, d.fromBranch, d.assortedItem, d.area]
+          .map((v) => String(v || '').toLowerCase())
+          .join(' ');
+        if (!hay.includes(query)) return false;
+      }
+      return true;
+    });
+
+    return {
+      totalMatching: matched.length,
+      disposalItems: matched.slice(0, limit),
     };
   }
 
@@ -1586,142 +1729,426 @@ async function executeAgentTool(params: {
     };
   }
 
-  if (toolName === 'update_asset') {
-    const assetCode =
-      typeof args.assetCode === 'string' ? args.assetCode.trim().toUpperCase() : '';
-    const assetId = typeof args.assetId === 'string' ? args.assetId.trim() : '';
-    if (!assetCode && !assetId) {
-      return { ok: false, error: 'Provide assetCode or assetId to update an asset.' };
+    if (toolName === 'create_asset') {
+      const equipmentName =
+        typeof args.equipmentName === 'string' ? args.equipmentName.trim().slice(0, 140) : '';
+      if (!equipmentName) {
+        return {
+          ok: false,
+          error: 'equipmentName is required to add an asset.',
+          diagnosticHint: 'Provide equipmentName, brand, model, and serialNumber if visible.',
+        };
+      }
+
+      const payload = await loadCmmsStatePayload(client);
+      const assets = Array.isArray(payload.assets)
+        ? (payload.assets as Record<string, unknown>[])
+        : [];
+
+      const serialNumber =
+        typeof args.serialNumber === 'string' ? args.serialNumber.trim().slice(0, 120) : '';
+      const rawCode =
+        typeof args.assetCode === 'string' ? args.assetCode.trim().toUpperCase().slice(0, 60) : '';
+
+      const existingBySerial = serialNumber
+        ? assets.find(
+            (a) => String(a.serialNumber || '').trim().toUpperCase() === serialNumber.toUpperCase()
+          )
+        : undefined;
+      if (existingBySerial) {
+        return {
+          ok: false,
+          error: `An asset with serial number "${serialNumber}" already exists (${String(
+            existingBySerial.assetCode || existingBySerial.equipmentName
+          )}).`,
+          existingAsset: existingBySerial,
+          diagnosticHint: 'Inform the operator or use update_asset instead.',
+        };
+      }
+
+      let assetCode = rawCode;
+      if (!assetCode) {
+        const prefix = /printer/i.test(equipmentName)
+          ? 'TRIS-PRN'
+          : /pc|laptop|desktop|server/i.test(equipmentName)
+            ? 'TRIS-PC'
+            : 'TRIS-NET';
+        let seq = assets.length + 1;
+        const usedCodes = new Set(assets.map((a) => String(a.assetCode || '').trim().toUpperCase()));
+        while (usedCodes.has(`${prefix}-${String(seq).padStart(3, '0')}`)) {
+          seq += 1;
+        }
+        assetCode = `${prefix}-${String(seq).padStart(3, '0')}`;
+      } else {
+        const duplicateCode = assets.find(
+          (a) => String(a.assetCode || '').trim().toUpperCase() === assetCode
+        );
+        if (duplicateCode) {
+          return {
+            ok: false,
+            error: `Asset code "${assetCode}" already exists.`,
+            existingAsset: duplicateCode,
+            diagnosticHint: 'Call create_asset without assetCode to auto-generate a unique tag, or use update_asset.',
+          };
+        }
+      }
+
+      const rawCategory = typeof args.category === 'string' ? args.category.trim().toLowerCase() : '';
+      const category =
+        rawCategory === 'computer'
+          ? 'Computer'
+          : rawCategory === 'printer'
+            ? 'Printer'
+            : 'Peripherals';
+      const validStatuses = new Set(['OPERATIONAL', 'DEGRADED', 'DOWN', 'MAINTENANCE', 'RETIRED']);
+      const rawStatus =
+        typeof args.operationalStatus === 'string' ? args.operationalStatus.trim().toUpperCase() : '';
+      const operationalStatus = validStatuses.has(rawStatus) ? rawStatus : 'OPERATIONAL';
+      const validConditions = new Set(['GOOD', 'FAIR', 'POOR', 'BAD']);
+      const rawCond = typeof args.condition === 'string' ? args.condition.trim().toUpperCase() : '';
+      const condition = validConditions.has(rawCond) ? rawCond : 'GOOD';
+
+      const brand = typeof args.brand === 'string' ? args.brand.trim().slice(0, 80) : '';
+      const model = typeof args.model === 'string' ? args.model.trim().slice(0, 80) : '';
+      const specification =
+        typeof args.specification === 'string' ? args.specification.trim().slice(0, 300) : '';
+      const notes =
+        typeof args.notes === 'string' && args.notes.trim()
+          ? args.notes.trim().slice(0, 400)
+          : `Added by ${operatorName || 'IT Operator'} via AI Agent`;
+      const photoMatch = matchHardwarePhotoLocally({
+        serialNumber,
+        brand,
+        model,
+        equipmentName,
+        specification,
+        category,
+        notes,
+      });
+
+      const newAsset = {
+        id: `ast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        equipmentName,
+        assetCode,
+        serialNumber,
+        category,
+        brand,
+        model,
+        specification,
+        branchLocation:
+          typeof args.branchLocation === 'string' && args.branchLocation.trim()
+            ? args.branchLocation.trim().slice(0, 60)
+            : 'Main',
+        assignedTo:
+          typeof args.assignedTo === 'string' && args.assignedTo.trim()
+            ? args.assignedTo.trim().slice(0, 80)
+            : operatorName || 'IT Dept.',
+        condition,
+        operationalStatus,
+        lastMaintenanceDate: new Date().toISOString().slice(0, 10),
+        notes,
+        photoUrl: photoMatch.photoUrl,
+      };
+
+      payload.assets = [newAsset, ...assets];
+      await saveCmmsStatePayload(client, payload, operatorUserId);
+      executedActions.push({
+        tool: 'create_asset',
+        summary: `Added asset ${assetCode} (${equipmentName})`,
+        affectedCount: 1,
+        items: [assetCode],
+      });
+      return { ok: true, asset: newAsset };
     }
 
-    const payload = await loadCmmsStatePayload(client);
-    const assets = Array.isArray(payload.assets)
-      ? (payload.assets as Record<string, unknown>[])
-      : [];
-    let matchedAssetLabel = '';
+    if (toolName === 'update_asset') {
+      const assetCode =
+        typeof args.assetCode === 'string' ? args.assetCode.trim().toUpperCase() : '';
+      const assetId = typeof args.assetId === 'string' ? args.assetId.trim() : '';
+      if (!assetCode && !assetId) {
+        return { ok: false, error: 'Provide assetCode or assetId to update an asset.' };
+      }
 
-    const validStatuses = new Set(['OPERATIONAL', 'DEGRADED', 'DOWN', 'MAINTENANCE', 'RETIRED']);
-    const validConditions = new Set(['GOOD', 'FAIR', 'POOR', 'BAD']);
+      const payload = await loadCmmsStatePayload(client);
+      const assets = Array.isArray(payload.assets)
+        ? (payload.assets as Record<string, unknown>[])
+        : [];
+      let matchedAssetLabel = '';
 
-    const nextAssets = assets.map((a) => {
-      const code = String(a.assetCode || '').trim().toUpperCase();
-      const id = String(a.id || '').trim();
-      if ((assetCode && code === assetCode) || (assetId && id === assetId)) {
-        const updated = { ...a };
-        if (
-          typeof args.operationalStatus === 'string' &&
-          validStatuses.has(args.operationalStatus.trim().toUpperCase())
-        ) {
-          updated.operationalStatus = args.operationalStatus.trim().toUpperCase();
+      const validStatuses = new Set(['OPERATIONAL', 'DEGRADED', 'DOWN', 'MAINTENANCE', 'RETIRED']);
+      const validConditions = new Set(['GOOD', 'FAIR', 'POOR', 'BAD']);
+
+      const nextAssets = assets.map((a) => {
+        const code = String(a.assetCode || '').trim().toUpperCase();
+        const id = String(a.id || '').trim();
+        if ((assetCode && code === assetCode) || (assetId && id === assetId)) {
+          const updated = { ...a };
+          if (
+            typeof args.operationalStatus === 'string' &&
+            validStatuses.has(args.operationalStatus.trim().toUpperCase())
+          ) {
+            updated.operationalStatus = args.operationalStatus.trim().toUpperCase();
+          }
+          if (
+            typeof args.condition === 'string' &&
+            validConditions.has(args.condition.trim().toUpperCase())
+          ) {
+            updated.condition = args.condition.trim().toUpperCase();
+          }
+          if (typeof args.assignedTo === 'string') {
+            updated.assignedTo = args.assignedTo.trim();
+          }
+          if (typeof args.lastMaintenanceDate === 'string') {
+            updated.lastMaintenanceDate = args.lastMaintenanceDate.trim();
+          }
+          if (typeof args.notes === 'string') {
+            updated.notes = args.notes.trim();
+          }
+          matchedAssetLabel = String(updated.assetCode || updated.equipmentName || updated.id);
+          return updated;
         }
-        if (
-          typeof args.condition === 'string' &&
-          validConditions.has(args.condition.trim().toUpperCase())
-        ) {
-          updated.condition = args.condition.trim().toUpperCase();
+        return a;
+      });
+
+      if (!matchedAssetLabel) {
+        const closestAssets = assets
+          .filter((a) => {
+            const hay = `${String(a.assetCode || '')} ${String(a.equipmentName || '')}`.toLowerCase();
+            return assetCode ? hay.includes(assetCode.toLowerCase().slice(0, 4)) : false;
+          })
+          .slice(0, 6)
+          .map((a) => ({ id: a.id, assetCode: a.assetCode, equipmentName: a.equipmentName }));
+        return {
+          ok: false,
+          error: 'Matching asset not found.',
+          diagnosticHint:
+            'Call search_assets to find the exact assetCode or assetId and retry update_asset.',
+          closestAssets,
+        };
+      }
+
+      payload.assets = nextAssets;
+      await saveCmmsStatePayload(client, payload, operatorUserId);
+      executedActions.push({
+        tool: 'update_asset',
+        summary: `Updated asset ${matchedAssetLabel}`,
+        affectedCount: 1,
+        items: [matchedAssetLabel],
+      });
+      return { ok: true, updatedAsset: matchedAssetLabel };
+    }
+
+    if (toolName === 'create_spare_part') {
+      const item = typeof args.item === 'string' ? args.item.trim().slice(0, 140) : '';
+      if (!item) {
+        return { ok: false, error: 'item name is required to add a spare part.' };
+      }
+      const payload = await loadCmmsStatePayload(client);
+      const parts = Array.isArray(payload.spareParts)
+        ? (payload.spareParts as Record<string, unknown>[])
+        : [];
+      const newPart = {
+        id: `sp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        item,
+        type:
+          typeof args.type === 'string' && args.type.trim()
+            ? args.type.trim().slice(0, 60)
+            : 'Hardware',
+        description:
+          typeof args.description === 'string' && args.description.trim()
+            ? args.description.trim().slice(0, 240)
+            : item,
+        requestQuantity:
+          args.requestQuantity !== undefined && Number.isFinite(Number(args.requestQuantity))
+            ? Math.max(0, Number(args.requestQuantity))
+            : 0,
+        stockLeft:
+          args.stockLeft !== undefined && Number.isFinite(Number(args.stockLeft))
+            ? Math.max(0, Number(args.stockLeft))
+            : 1,
+        isUrgent: args.isUrgent === true,
+        fromJack: false,
+        notes: typeof args.notes === 'string' ? args.notes.trim().slice(0, 300) : '',
+      };
+      payload.spareParts = [newPart, ...parts];
+      await saveCmmsStatePayload(client, payload, operatorUserId);
+      executedActions.push({
+        tool: 'create_spare_part',
+        summary: `Added spare part "${item}" (Stock: ${newPart.stockLeft})`,
+        affectedCount: 1,
+        items: [item],
+      });
+      return { ok: true, part: newPart };
+    }
+
+    if (toolName === 'update_spare_part') {
+      const partId = typeof args.partId === 'string' ? args.partId.trim() : '';
+      const itemName = typeof args.item === 'string' ? args.item.trim().toLowerCase() : '';
+      if (!partId && !itemName) {
+        return { ok: false, error: 'Provide partId or item name to update a spare part.' };
+      }
+
+      const payload = await loadCmmsStatePayload(client);
+      const parts = Array.isArray(payload.spareParts)
+        ? (payload.spareParts as Record<string, unknown>[])
+        : [];
+      let updatedItemLabel = '';
+
+      const nextParts = parts.map((p) => {
+        if (updatedItemLabel) return p;
+        const id = String(p.id || '').trim();
+        const name = String(p.item || '').trim().toLowerCase();
+        const matches =
+          (partId && id === partId) ||
+          (itemName && (name === itemName || name.includes(itemName)));
+        if (!matches) return p;
+
+        const updated = { ...p };
+        if (args.stockLeft !== undefined && Number.isFinite(Number(args.stockLeft))) {
+          updated.stockLeft = Math.max(0, Number(args.stockLeft));
         }
-        if (typeof args.assignedTo === 'string') {
-          updated.assignedTo = args.assignedTo.trim();
+        if (args.requestQuantity !== undefined && Number.isFinite(Number(args.requestQuantity))) {
+          updated.requestQuantity = Math.max(0, Number(args.requestQuantity));
         }
-        if (typeof args.lastMaintenanceDate === 'string') {
-          updated.lastMaintenanceDate = args.lastMaintenanceDate.trim();
+        if (typeof args.isUrgent === 'boolean') {
+          updated.isUrgent = args.isUrgent;
         }
         if (typeof args.notes === 'string') {
           updated.notes = args.notes.trim();
         }
-        matchedAssetLabel = String(updated.assetCode || updated.equipmentName || updated.id);
+        updatedItemLabel = String(updated.item || updated.id);
         return updated;
-      }
-      return a;
-    });
+      });
 
-    if (!matchedAssetLabel) {
-      const closestAssets = assets
-        .filter((a) => {
-          const hay = `${String(a.assetCode || '')} ${String(a.equipmentName || '')}`.toLowerCase();
-          return assetCode ? hay.includes(assetCode.toLowerCase().slice(0, 4)) : false;
-        })
-        .slice(0, 6)
-        .map((a) => ({ id: a.id, assetCode: a.assetCode, equipmentName: a.equipmentName }));
-      return {
-        ok: false,
-        error: 'Matching asset not found.',
-        diagnosticHint:
-          'Call search_assets to find the exact assetCode or assetId and retry update_asset.',
-        closestAssets,
-      };
+      if (!updatedItemLabel) {
+        const sampleParts = parts.slice(0, 8).map((p) => ({ id: p.id, item: p.item }));
+        return {
+          ok: false,
+          error: 'Matching spare part not found.',
+          diagnosticHint:
+            'Call search_spare_parts to get the exact partId or item name and retry update_spare_part.',
+          sampleParts,
+        };
+      }
+
+      payload.spareParts = nextParts;
+      await saveCmmsStatePayload(client, payload, operatorUserId);
+      executedActions.push({
+        tool: 'update_spare_part',
+        summary: `Updated spare part ${updatedItemLabel}`,
+        affectedCount: 1,
+        items: [updatedItemLabel],
+      });
+      return { ok: true, updatedPart: updatedItemLabel };
     }
 
-    payload.assets = nextAssets;
-    await saveCmmsStatePayload(client, payload, operatorUserId);
-    executedActions.push({
-      tool: 'update_asset',
-      summary: `Updated asset ${matchedAssetLabel}`,
-      affectedCount: 1,
-      items: [matchedAssetLabel],
-    });
-    return { ok: true, updatedAsset: matchedAssetLabel };
-  }
-
-  if (toolName === 'update_spare_part') {
-    const partId = typeof args.partId === 'string' ? args.partId.trim() : '';
-    const itemName = typeof args.item === 'string' ? args.item.trim().toLowerCase() : '';
-    if (!partId && !itemName) {
-      return { ok: false, error: 'Provide partId or item name to update a spare part.' };
+  if (toolName === 'create_disposal_items') {
+    const rawItems = Array.isArray(args.items) ? args.items : [];
+    if (rawItems.length === 0) {
+      return { ok: false, error: 'Provide at least one item in items[] to log into Disposal / Keep.' };
     }
 
     const payload = await loadCmmsStatePayload(client);
-    const parts = Array.isArray(payload.spareParts)
-      ? (payload.spareParts as Record<string, unknown>[])
+    const disposals = Array.isArray(payload.disposalItems)
+      ? (payload.disposalItems as Record<string, unknown>[])
       : [];
-    let updatedItemLabel = '';
+    const existingTags = new Set(
+      disposals
+        .map((d) => String(d.assetTag || '').replace(/\s+/g, '').toUpperCase())
+        .filter(Boolean)
+    );
 
-    const nextParts = parts.map((p) => {
-      if (updatedItemLabel) return p;
-      const id = String(p.id || '').trim();
-      const name = String(p.item || '').trim().toLowerCase();
-      const matches =
-        (partId && id === partId) ||
-        (itemName && (name === itemName || name.includes(itemName)));
-      if (!matches) return p;
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const created: Record<string, unknown>[] = [];
+    const skippedDuplicates: string[] = [];
 
-      const updated = { ...p };
-      if (args.stockLeft !== undefined && Number.isFinite(Number(args.stockLeft))) {
-        updated.stockLeft = Math.max(0, Number(args.stockLeft));
+    for (const raw of rawItems.slice(0, 50)) {
+      if (!raw || typeof raw !== 'object') continue;
+      const entry = raw as Record<string, unknown>;
+      const model = typeof entry.model === 'string' ? entry.model.trim().slice(0, 140) : '';
+      if (!model) continue;
+      const assetTag =
+        typeof entry.assetTag === 'string'
+          ? entry.assetTag.trim().replace(/\s*-\s*/g, '-').slice(0, 60)
+          : '';
+      const normTag = assetTag.replace(/\s+/g, '').toUpperCase();
+      if (normTag && existingTags.has(normTag)) {
+        skippedDuplicates.push(assetTag);
+        continue;
       }
-      if (args.requestQuantity !== undefined && Number.isFinite(Number(args.requestQuantity))) {
-        updated.requestQuantity = Math.max(0, Number(args.requestQuantity));
-      }
-      if (typeof args.isUrgent === 'boolean') {
-        updated.isUrgent = args.isUrgent;
-      }
-      if (typeof args.notes === 'string') {
-        updated.notes = args.notes.trim();
-      }
-      updatedItemLabel = String(updated.item || updated.id);
-      return updated;
-    });
+      if (normTag) existingTags.add(normTag);
 
-    if (!updatedItemLabel) {
-      const sampleParts = parts.slice(0, 8).map((p) => ({ id: p.id, item: p.item }));
+      const rawStatus = typeof entry.status === 'string' ? entry.status.trim().toLowerCase() : '';
+      const status = rawStatus.includes('keep')
+        ? 'Keep'
+        : rawStatus.includes('disposal')
+          ? 'For Disposal'
+          : 'Defective';
+
+      created.push({
+        id: `dk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        model,
+        brand: typeof entry.brand === 'string' ? entry.brand.trim().slice(0, 80) : '',
+        status,
+        fromBranch:
+          typeof entry.fromBranch === 'string' && entry.fromBranch.trim()
+            ? entry.fromBranch.trim().slice(0, 60)
+            : 'Main',
+        assetTag,
+        turnoverDate:
+          typeof entry.turnoverDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(entry.turnoverDate.trim())
+            ? entry.turnoverDate.trim()
+            : todayIso,
+        department:
+          typeof entry.department === 'string' && entry.department.trim()
+            ? entry.department.trim().slice(0, 60)
+            : 'IT',
+        equipmentType:
+          typeof entry.equipmentType === 'string' && entry.equipmentType.trim()
+            ? entry.equipmentType.trim().slice(0, 60)
+            : 'Peripheral',
+        endBranch:
+          typeof entry.endBranch === 'string' && entry.endBranch.trim()
+            ? entry.endBranch.trim().slice(0, 80)
+            : 'Main IT Storage',
+        assortedItem:
+          typeof entry.assortedItem === 'string' ? entry.assortedItem.trim().slice(0, 260) : '',
+        qty:
+          entry.qty !== undefined && Number.isFinite(Number(entry.qty))
+            ? Math.max(1, Number(entry.qty))
+            : 1,
+        area:
+          typeof entry.area === 'string' && entry.area.trim()
+            ? entry.area.trim().slice(0, 80)
+            : 'IT Peripherals Box',
+      });
+    }
+
+    if (created.length === 0) {
       return {
         ok: false,
-        error: 'Matching spare part not found.',
-        diagnosticHint:
-          'Call search_spare_parts to get the exact partId or item name and retry update_spare_part.',
-        sampleParts,
+        error:
+          skippedDuplicates.length > 0
+            ? `All provided asset tags already exist in Disposal / Keep (${skippedDuplicates.join(', ')}).`
+            : 'No valid disposal/keep items could be parsed.',
       };
     }
 
-    payload.spareParts = nextParts;
+    payload.disposalItems = [...created, ...disposals];
     await saveCmmsStatePayload(client, payload, operatorUserId);
+    const labels = created.map((c) => `${String(c.assetTag || c.model)} (${String(c.status)})`);
     executedActions.push({
-      tool: 'update_spare_part',
-      summary: `Updated spare part ${updatedItemLabel}`,
-      affectedCount: 1,
-      items: [updatedItemLabel],
+      tool: 'create_disposal_items',
+      summary: `Logged ${created.length} item(s) into Disposal / Keep`,
+      affectedCount: created.length,
+      items: labels.slice(0, 12),
     });
-    return { ok: true, updatedPart: updatedItemLabel };
+    return {
+      ok: true,
+      createdCount: created.length,
+      skippedDuplicates,
+      items: created,
+    };
   }
 
   if (toolName === 'create_it_note') {
@@ -2943,6 +3370,187 @@ async function startServer(): Promise<void> {
     }
   });
 
+  const commonsPhotoCache = new Map<string, { photoUrl: string; matched: boolean; matchedBy: string }>();
+  const COMMONS_REJECT_TITLE_RX =
+    /crossing|building|headquarters|\bhq\b|\bvan\b|\btruck\b|\bcar\b|\bstreet\b|\bvillage\b|\broute\b|\broad\b|\bmap\b|waveform|diagram|schematic|chart|\blogo\b|\bicon\b|stamp|envelope|\bdisc\b|\bcd\b|manual|\bbox\b|motherboard|\bpcb\b|disassembly|wikipedia|wikibooks|\.pdf|\.svg|\.ogg/i;
+  const COMMONS_HARDWARE_NOUN_RX =
+    /printer|laptop|notebook|desktop|computer|monitor|scanner|switch|router|\bups\b|server|mouse|keyboard|access\s*point|webcam|projector|nas|workstation|thinkpad|optiplex|prodesk|laserjet|proliant/i;
+
+  async function lookupCommonsHardwarePhoto(input: {
+    brand: string;
+    model: string;
+    equipmentName: string;
+  }): Promise<{ photoUrl: string; matched: boolean; matchedBy: string }> {
+    const brand = input.brand.trim();
+    const model = input.model.trim();
+    const cacheKey = `${brand.toLowerCase()}|${model.toLowerCase()}`;
+    const cached = commonsPhotoCache.get(cacheKey);
+    if (cached) return cached;
+
+    if (brand.length < 2 || model.length < 2) {
+      return { photoUrl: 'N/A', matched: false, matchedBy: 'Insufficient brand/model details' };
+    }
+
+    const modelTokens = model
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter((t) => t.length >= 3);
+    const brandToken = brand.toLowerCase().split(/[^a-z0-9]+/).find((t) => t.length >= 2) || '';
+    if (!brandToken || modelTokens.length === 0) {
+      return { photoUrl: 'N/A', matched: false, matchedBy: 'Insufficient model tokens' };
+    }
+
+    try {
+      const searchQuery = `intitle:"${brand}" ${modelTokens.slice(0, 2).join(' ')}`;
+      const apiUrl = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrlimit=6&gsrsearch=${encodeURIComponent(
+        searchQuery
+      )}&prop=imageinfo&iiprop=url|mime&iiurlwidth=500&format=json`;
+      const resp = await fetch(apiUrl, {
+        headers: { 'User-Agent': 'TRISTELLAR-CMMS/1.0 (https://tristellar.local)' },
+        signal: AbortSignal.timeout(4000),
+      });
+      if (!resp.ok) {
+        return { photoUrl: 'N/A', matched: false, matchedBy: 'No verified external photo' };
+      }
+      const data = (await resp.json()) as {
+        query?: {
+          pages?: Record<
+            string,
+            { title?: string; imageinfo?: Array<{ mime?: string; thumburl?: string; url?: string }> }
+          >;
+        };
+      };
+      const pages = Object.values(data.query?.pages || {});
+      for (const page of pages) {
+        const title = String(page.title || '');
+        const lowerTitle = title.toLowerCase();
+        const info = page.imageinfo?.[0];
+        const mime = String(info?.mime || '').toLowerCase();
+        const candidateUrl = String(info?.thumburl || info?.url || '');
+
+        if (mime !== 'image/jpeg' && mime !== 'image/png' && mime !== 'image/webp') continue;
+        if (
+          !candidateUrl.startsWith('https://thumb.wikimedia.org/') &&
+          !candidateUrl.startsWith('https://upload.wikimedia.org/')
+        ) {
+          continue;
+        }
+        if (COMMONS_REJECT_TITLE_RX.test(lowerTitle)) continue;
+        if (!lowerTitle.includes(brandToken)) continue;
+        const hasModelMatch = modelTokens.some((tok) => lowerTitle.includes(tok));
+        const hasHardwareNoun = COMMONS_HARDWARE_NOUN_RX.test(lowerTitle);
+        if (!hasModelMatch && !hasHardwareNoun) continue;
+
+        const cleanThumbUrl = candidateUrl.split('?')[0];
+        const resolved = {
+          photoUrl: cleanThumbUrl,
+          matched: true,
+          matchedBy: `Verified catalog (${brand} ${model})`,
+        };
+        if (commonsPhotoCache.size < 300) {
+          commonsPhotoCache.set(cacheKey, resolved);
+        }
+        return resolved;
+      }
+    } catch {
+      // Fallback to explicit N/A on timeout or network error
+    }
+
+    const miss = { photoUrl: 'N/A', matched: false, matchedBy: 'No verified product photo' };
+    if (commonsPhotoCache.size < 300) {
+      commonsPhotoCache.set(cacheKey, miss);
+    }
+    return miss;
+  }
+
+  app.post(
+    ['/api/asset-photo/resolve', '/TRISTELLAR-IT/api/asset-photo/resolve'],
+    async (req: Request, res: Response) => {
+      try {
+        const authHeader = String(req.headers.authorization || '').trim();
+        const bearerToken = authHeader.toLowerCase().startsWith('bearer ')
+          ? authHeader.slice(7).trim()
+          : '';
+        const headerSecret = String(req.headers['x-monitor-secret'] || '').trim();
+        const isWorkerSecret =
+          Boolean(MONITOR_SYNC_SECRET) &&
+          (constantTimeMatch(MONITOR_SYNC_SECRET, headerSecret) ||
+            constantTimeMatch(MONITOR_SYNC_SECRET, bearerToken));
+
+        if (!isWorkerSecret) {
+          if (!isValidSupabaseUrl || !SUPABASE_CLIENT_KEY || !serverSupabase || !bearerToken) {
+            return res.status(401).json({ error: 'Unauthorized: sign in to resolve asset photos.' });
+          }
+          const { data: userData, error: authError } = await serverSupabase.auth.getUser(
+            bearerToken
+          );
+          if (authError || !userData.user) {
+            return res.status(401).json({ error: 'Unauthorized: invalid session token.' });
+          }
+        }
+
+        const bodyObj = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+          assets?: unknown;
+        };
+        const rawList = Array.isArray(bodyObj.assets) ? bodyObj.assets.slice(0, 50) : [];
+        if (rawList.length === 0) {
+          return res.json({ ok: true, results: [] });
+        }
+
+        let remoteQueriesUsed = 0;
+        const results: Array<{ id?: string; photoUrl: string; matched: boolean; matchedBy: string }> =
+          [];
+
+        for (const raw of rawList) {
+          const item = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+          const id = typeof item.id === 'string' ? item.id.slice(0, 80) : undefined;
+          const serialNumber =
+            typeof item.serialNumber === 'string' ? item.serialNumber.trim().slice(0, 120) : '';
+          const brand = typeof item.brand === 'string' ? item.brand.trim().slice(0, 80) : '';
+          const model = typeof item.model === 'string' ? item.model.trim().slice(0, 80) : '';
+          const equipmentName =
+            typeof item.equipmentName === 'string' ? item.equipmentName.trim().slice(0, 140) : '';
+          const specification =
+            typeof item.specification === 'string' ? item.specification.trim().slice(0, 300) : '';
+          const category =
+            typeof item.category === 'string' ? item.category.trim().slice(0, 60) : '';
+          const notes = typeof item.notes === 'string' ? item.notes.trim().slice(0, 300) : '';
+
+          const local = matchHardwarePhotoLocally({
+            serialNumber,
+            brand,
+            model,
+            equipmentName,
+            specification,
+            category,
+            notes,
+          });
+          if (local.matched) {
+            results.push({ id, ...local });
+            continue;
+          }
+
+          if (remoteQueriesUsed < 6 && brand.length >= 2 && model.length >= 2) {
+            remoteQueriesUsed += 1;
+            const remote = await lookupCommonsHardwarePhoto({ brand, model, equipmentName });
+            results.push({ id, ...remote });
+            if (remoteQueriesUsed < 6) {
+              await new Promise((r) => setTimeout(r, 200));
+            }
+          } else {
+            results.push({ id, photoUrl: 'N/A', matched: false, matchedBy: 'No verified product photo' });
+          }
+        }
+
+        return res.json({ ok: true, results });
+      } catch (err) {
+        return res.status(500).json({
+          error: err instanceof Error ? err.message : 'Failed to resolve asset photos.',
+        });
+      }
+    }
+  );
+
   app.post(
     ['/api/agent/chat', '/TRISTELLAR-IT/api/agent/chat'],
     async (req: Request, res: Response) => {
@@ -3095,7 +3703,8 @@ async function startServer(): Promise<void> {
         const authorizationInstruction = allowWriteActions
           ? [
               `Operator Write Authorization: GRANTED for signed-in operator "${operatorName}".`,
-              'You HAVE live function-calling tools to search, diagnose, repair, modify CMMS records, and message Telegram (delete_pm_tasks, update_pm_tasks, update_asset, update_spare_part, create_it_note, update_delta_alerts, diagnose_and_repair_cmms, send_telegram_message, plus inspect_cmms_health, check_telegram_bot, search_pm_tasks, search_assets, search_spare_parts).',
+              'You HAVE live function-calling tools to search, create, diagnose, repair, modify CMMS records, and message Telegram (create_asset, update_asset, create_spare_part, update_spare_part, create_disposal_items, delete_pm_tasks, update_pm_tasks, create_it_note, update_delta_alerts, diagnose_and_repair_cmms, send_telegram_message, plus inspect_cmms_health, check_telegram_bot, search_pm_tasks, search_assets, search_spare_parts, search_disposal_items).',
+              'PHOTO & HARDWARE LABEL WORKFLOW: When an operator uploads photos or pastes a hardware table and asks to add/log/register them: (1) use create_disposal_items for defective, keep, or disposal turnover batches (including mice/peripherals/assets marked DEFECT, KEEP, FOR DISPOSAL, or Unmarked turnover boxes with asset tags like 00070-01); (2) use create_asset for active routers/APs/switches/PCs/printers entering Asset Registry; (3) use create_spare_part for consumables/spare parts. Default branchLocation/fromBranch to "Main" if unspecified, then report all saved fields clearly.',
               'You CAN communicate with the Telegram bot using check_telegram_bot and send_telegram_message whenever asked about Telegram or asked to send an update to Telegram.',
               'Never claim you are read-only or lack permissions when Write Authorization is GRANTED.',
               'SELF-REPAIR PROTOCOL: If any tool returns ok: false, an error, or 0 matches, NEVER stop or apologize immediately. Analyze the error and diagnosticHint, call search_pm_tasks / search_assets / search_spare_parts / inspect_cmms_health to inspect the real data, adjust your arguments or run diagnose_and_repair_cmms, and retry automatically. Clearly state the root cause found and the fix applied.',
@@ -3105,7 +3714,7 @@ async function startServer(): Promise<void> {
           : [
               'Operator Write Authorization: READ-ONLY MODE (toggled off by the operator).',
               'You still have read/diagnostic tools (search_pm_tasks, search_assets, search_spare_parts, inspect_cmms_health, check_telegram_bot) to analyze errors and inspect full records.',
-              'If the operator asks you to repair, modify CMMS records, or send Telegram messages, explain that Write Authorization is toggled off — they can click "Edits Authorized" in the top bar of this chat modal.',
+              'If the operator asks you to repair, add/modify CMMS records, or send Telegram messages, explain that Write Authorization is toggled off — they can click "Edits Authorized" in the top bar of this chat modal.',
             ].join('\n');
 
         const systemInstruction = [
@@ -3214,22 +3823,128 @@ async function startServer(): Promise<void> {
 
           if (functionCalls.length === 0) {
             finalResponseText = (stepResponse.text || '').trim();
-            if (!finalResponseText && step === 0) {
-              modelUsed = 'gemini-3.1-flash-lite';
-              const fallbackRes = await ai.models.generateContent({
-                model: 'gemini-3.1-flash-lite',
-                contents: [{ role: 'user', parts: userParts }],
-                config: { systemInstruction },
-              });
-              finalResponseText = (fallbackRes.text || '').trim();
-              if (finalResponseText) {
+            if (!finalResponseText) {
+              const altModel =
+                modelUsed === 'gemini-3.1-flash-lite'
+                  ? 'gemini-4-hydrogen'
+                  : 'gemini-3.1-flash-lite';
+
+              // If step === 0 produced empty text (e.g., MALFORMED_FUNCTION_CALL on lite model),
+              // first retry WITH tools on the alternate model so tool calls like create_asset still execute.
+              if (step === 0) {
+                try {
+                  modelUsed = altModel;
+                  const altToolRes = await ai.models.generateContent({
+                    model: altModel,
+                    contents,
+                    config: {
+                      systemInstruction,
+                      tools: activeTools,
+                      ...(altModel === 'gemini-4-hydrogen'
+                        ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                        : {}),
+                    },
+                  });
+                  const altCalls = altToolRes.functionCalls ?? [];
+                  if (altCalls.length > 0) {
+                    const altContent = altToolRes.candidates?.[0]?.content;
+                    if (altContent) contents.push(altContent);
+                    const altResponseParts = [];
+                    for (const call of altCalls) {
+                      const callName = call.name || '';
+                      const callArgs =
+                        call.args && typeof call.args === 'object'
+                          ? (call.args as Record<string, unknown>)
+                          : {};
+                      let toolOutput: Record<string, unknown>;
+                      try {
+                        toolOutput = await executeAgentTool({
+                          client: dbClient,
+                          operatorUserId,
+                          operatorName,
+                          allowWriteActions,
+                          toolName: callName,
+                          args: callArgs,
+                          executedActions,
+                        });
+                      } catch (toolErr) {
+                        toolOutput = {
+                          ok: false,
+                          error:
+                            toolErr instanceof Error ? toolErr.message : 'Tool execution failed.',
+                        };
+                      }
+                      altResponseParts.push({
+                        functionResponse: {
+                          id: call.id,
+                          name: callName,
+                          response: toolOutput,
+                        },
+                      });
+                    }
+                    contents.push({ role: 'user', parts: altResponseParts });
+                    serverSelfRepair = {
+                      repaired: true,
+                      errorCategory: 'transient_model',
+                      originalError: 'Primary model returned an empty response.',
+                      diagnosis: 'Empty/malformed response detected on initial turn.',
+                      fixApplied: `Switched to ${altModel} to complete tool execution.`,
+                      checksRun: [`Retried turn with ${altModel} and executed ${altCalls.length} tool(s)`],
+                    };
+                    continue;
+                  }
+                  finalResponseText = (altToolRes.text || '').trim();
+                } catch {
+                  // Fall through to tool-free direct completion
+                }
+              }
+
+              // Tool-free direct completion across alternate & primary models
+              if (!finalResponseText) {
+                const directPromptContents: Content[] = [
+                  ...contents,
+                  ...(step > 0
+                    ? [
+                        {
+                          role: 'user' as const,
+                          parts: [
+                            {
+                              text: 'Provide a clear, concise final response answering the operator using the photo, CMMS snapshot, and any completed tool results above.',
+                            },
+                          ],
+                        },
+                      ]
+                    : []),
+                ];
+                for (const candidateModel of [altModel, selectedModel]) {
+                  try {
+                    modelUsed = candidateModel;
+                    const fallbackRes = await ai.models.generateContent({
+                      model: candidateModel,
+                      contents: directPromptContents,
+                      config: {
+                        systemInstruction,
+                        ...(candidateModel === 'gemini-4-hydrogen'
+                          ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                          : {}),
+                      },
+                    });
+                    finalResponseText = (fallbackRes.text || '').trim();
+                    if (finalResponseText) break;
+                  } catch {
+                    // try next candidate
+                  }
+                }
+              }
+
+              if (finalResponseText && !serverSelfRepair) {
                 serverSelfRepair = {
                   repaired: true,
                   errorCategory: 'transient_model',
                   originalError: 'Primary model returned an empty response.',
-                  diagnosis: 'Empty response detected on primary turn.',
-                  fixApplied: 'Re-queried gemini-3.1-flash-lite cleanly to complete reply.',
-                  checksRun: ['Verified empty response and retried on fallback model'],
+                  diagnosis: 'Empty response detected on model turn.',
+                  fixApplied: `Completed reply using ${modelUsed}.`,
+                  checksRun: [`Verified empty response and completed reply on ${modelUsed}`],
                 };
               }
             }
@@ -3285,6 +4000,39 @@ async function startServer(): Promise<void> {
           });
         }
         const llmMs = Date.now() - llmStartedAt;
+
+        // Guarantee a text summary if the loop ended right after tool calls
+        if (!finalResponseText.trim() && stepsExecuted >= 6) {
+          for (const candidateModel of ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'] as const) {
+            try {
+              modelUsed = candidateModel;
+              const wrapUpRes = await ai.models.generateContent({
+                model: candidateModel,
+                contents: [
+                  ...contents,
+                  {
+                    role: 'user',
+                    parts: [
+                      {
+                        text: 'Summarize your findings and the completed actions clearly for the operator.',
+                      },
+                    ],
+                  },
+                ],
+                config: {
+                  systemInstruction,
+                  ...(candidateModel === 'gemini-4-hydrogen'
+                    ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                    : {}),
+                },
+              });
+              finalResponseText = (wrapUpRes.text || '').trim();
+              if (finalResponseText) break;
+            } catch {
+              // ignore
+            }
+          }
+        }
 
         replyText = finalResponseText.trim();
         if (!replyText && executedActions.length > 0) {

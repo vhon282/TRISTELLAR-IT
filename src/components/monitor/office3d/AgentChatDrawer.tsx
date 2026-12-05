@@ -212,6 +212,12 @@ export const AgentChatDrawer: React.FC<AgentChatDrawerProps> = ({
   const [chatError, setChatError] = useState<string | null>(null);
   const [repairStatusText, setRepairStatusText] = useState<string | null>(null);
   const [repairReport, setRepairReport] = useState<AgentSelfRepairReport | null>(null);
+  const [lastFailedTurn, setLastFailedTurn] = useState<{
+    agentId: AgentChatId;
+    text: string;
+    attachments: AgentChatAttachment[];
+    priorHistory: AgentChatMessage[];
+  } | null>(null);
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -242,6 +248,7 @@ export const AgentChatDrawer: React.FC<AgentChatDrawerProps> = ({
       setChatError(null);
       setRepairStatusText(null);
       setRepairReport(null);
+      setLastFailedTurn(null);
       const timer = setTimeout(() => {
         inputRef.current?.focus();
       }, 120);
@@ -337,6 +344,7 @@ export const AgentChatDrawer: React.FC<AgentChatDrawerProps> = ({
     setChatError(null);
     setRepairStatusText(null);
     setRepairReport(null);
+    setLastFailedTurn(null);
     setThreads((prev) => ({
       ...prev,
       [targetAgent]: [...(prev[targetAgent] ?? []), userMsg],
@@ -370,6 +378,78 @@ export const AgentChatDrawer: React.FC<AgentChatDrawerProps> = ({
           ...prev,
           [targetAgent]: [...(prev[targetAgent] ?? []), replyMsg],
         }));
+        onReplyCompleted?.(targetAgent);
+        if (response.actions && response.actions.length > 0) {
+          void onDataMutated?.();
+        }
+      } else {
+        const report = repairResult?.report ?? null;
+        setRepairReport(report);
+        setChatError(
+          repairResult?.finalError ||
+            report?.diagnosis ||
+            'Unable to reach agent chat right now.'
+        );
+        setLastFailedTurn({
+          agentId: targetAgent,
+          text,
+          attachments: attachmentsToSend,
+          priorHistory,
+        });
+      }
+    } catch (err) {
+      setChatError(
+        err instanceof Error ? err.message : 'Unable to reach agent chat right now.'
+      );
+      setLastFailedTurn({
+        agentId: targetAgent,
+        text,
+        attachments: attachmentsToSend,
+        priorHistory,
+      });
+    } finally {
+      setRepairStatusText(null);
+      setSending(false);
+      onTypingStateChange?.(targetAgent, false);
+    }
+  };
+
+  const handleRetry = async () => {
+    if (!lastFailedTurn || sending) return;
+    const { agentId: targetAgent, text, attachments, priorHistory } = lastFailedTurn;
+    setChatError(null);
+    setRepairStatusText(null);
+    setRepairReport(null);
+    setSending(true);
+    onTypingStateChange?.(targetAgent, true);
+
+    try {
+      const { response, repairResult } = await sendAgentChatMessageWithSelfRepair({
+        agentId: targetAgent,
+        message: text,
+        attachments,
+        history: priorHistory,
+        allowWriteActions,
+        model: selectedModel,
+        onRepairProgress: (statusText) => setRepairStatusText(statusText),
+      });
+
+      if (response) {
+        const replyMsg: AgentChatMessage = {
+          id: `m-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          role: 'model',
+          text: response.reply,
+          timestamp: response.answeredAt || new Date().toISOString(),
+          agentId: targetAgent,
+          actions: response.actions,
+          selfRepair: response.selfRepair,
+          timing: response.timing,
+        };
+        setThreads((prev) => ({
+          ...prev,
+          [targetAgent]: [...(prev[targetAgent] ?? []), replyMsg],
+        }));
+        setLastFailedTurn(null);
         onReplyCompleted?.(targetAgent);
         if (response.actions && response.actions.length > 0) {
           void onDataMutated?.();
@@ -665,14 +745,27 @@ export const AgentChatDrawer: React.FC<AgentChatDrawerProps> = ({
             )}
 
             {chatError && (
-              <div className="rounded-lg border border-rose-800 bg-rose-950/70 px-3 py-2 text-[11px] text-rose-200 flex items-start gap-2">
-                <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
-                <div className="space-y-1">
-                  <div>{chatError}</div>
-                  {repairReport?.fixApplied && (
-                    <div className="text-rose-300">Repair: {repairReport.fixApplied}</div>
-                  )}
+              <div className="rounded-lg border border-rose-800 bg-rose-950/70 px-3 py-2 text-[11px] text-rose-200 space-y-2">
+                <div className="flex items-start gap-2">
+                  <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
+                  <div className="space-y-1 flex-1 min-w-0">
+                    <div>{chatError}</div>
+                    {repairReport?.fixApplied && (
+                      <div className="text-rose-300">Repair: {repairReport.fixApplied}</div>
+                    )}
+                  </div>
                 </div>
+                {lastFailedTurn?.agentId === agentId && (
+                  <button
+                    type="button"
+                    disabled={sending}
+                    onClick={() => void handleRetry()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[10px] font-semibold rounded border border-rose-700 bg-rose-900/60 text-rose-100 hover:bg-rose-800/70 disabled:opacity-50 transition-colors"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${sending ? 'animate-spin' : ''}`} />
+                    <span>Retry</span>
+                  </button>
+                )}
               </div>
             )}
             <div ref={messagesEndRef} />

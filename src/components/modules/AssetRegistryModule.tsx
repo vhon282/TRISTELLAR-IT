@@ -11,6 +11,11 @@ import {
   Layers,
   Package,
   Smartphone,
+  Image as ImageIcon,
+  Sparkles,
+  UploadCloud,
+  X,
+  Loader2,
 } from 'lucide-react';
 import {
   Asset,
@@ -42,6 +47,13 @@ import { BundleLabelModal } from '../modals/BundleLabelModal';
 import { CsvImportModal } from '../modals/CsvImportModal';
 import { exportToCsv, generateUid, pickField } from '../../utils/csv';
 import { countBundleTotalItems } from '../../utils/assetBundles';
+import {
+  matchHardwarePhotoLocally,
+  normalizeAssetPhotoValue,
+  resolveAssetPhotoDisplayUrl,
+} from '../../utils/assetPhotos';
+import { resolveAssetPhotosViaApi } from '../../services/assetPhotoLookup';
+import { getSupabaseClient } from '../../services/supabaseClient';
 
 interface AssetRegistryModuleProps {
   assets: Asset[];
@@ -54,6 +66,7 @@ interface AssetRegistryModuleProps {
   onAddSheetLink: (defaultTarget: GoogleSheetTargetModule) => void;
   onEditSheetLink: (link: GoogleSheetLink) => void;
   onSaveAsset: (asset: Asset) => void;
+  onBatchUpdateAssetPhotos?: (updates: Record<string, string>) => void;
   onDeleteAsset: (assetId: string) => void;
   onSaveBundle: (bundle: AssetBundle) => void;
   onDeleteBundle: (bundleId: string) => void;
@@ -79,7 +92,38 @@ const EMPTY_ASSET: Omit<Asset, 'id'> = {
   operationalStatus: 'OPERATIONAL',
   lastMaintenanceDate: '',
   notes: '',
+  photoUrl: '',
 };
+
+function resizeAssetImageFile(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Failed to read selected image file.'));
+    reader.onload = () => {
+      const dataUrl = String(reader.result || '');
+      const img = new Image();
+      img.onload = () => {
+        const maxSide = 480;
+        const scale = Math.min(1, maxSide / Math.max(img.width || 1, img.height || 1));
+        const width = Math.max(1, Math.round(img.width * scale));
+        const height = Math.max(1, Math.round(img.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(dataUrl);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, width, height);
+        resolve(canvas.toDataURL('image/jpeg', 0.82));
+      };
+      img.onerror = () => reject(new Error('Invalid image format.'));
+      img.src = dataUrl;
+    };
+    reader.readAsDataURL(file);
+  });
+}
 
 export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
   assets,
@@ -92,6 +136,7 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
   onAddSheetLink,
   onEditSheetLink,
   onSaveAsset,
+  onBatchUpdateAssetPhotos,
   onDeleteAsset,
   onSaveBundle,
   onDeleteBundle,
@@ -117,9 +162,16 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
   const [conditionFilter, setConditionFilter] = useState('ALL');
 
   const [labelAsset, setLabelAsset] = useState<Asset | null>(null);
+  const [photoPreviewAsset, setPhotoPreviewAsset] = useState<Asset | null>(null);
+  const [brokenPhotoIds, setBrokenPhotoIds] = useState<Record<string, boolean>>({});
+  const [resolvingAllPhotos, setResolvingAllPhotos] = useState(false);
+  const [photoSyncNotice, setPhotoSyncNotice] = useState<string | null>(null);
   const [editingAsset, setEditingAsset] = useState<Asset | null>(null);
   const [isAddOpen, setIsAddOpen] = useState(false);
   const [formState, setFormState] = useState<Omit<Asset, 'id'>>(EMPTY_ASSET);
+  const [resolvingFormPhoto, setResolvingFormPhoto] = useState(false);
+  const [formPhotoNote, setFormPhotoNote] = useState<string | null>(null);
+  const photoFileInputRef = React.useRef<HTMLInputElement | null>(null);
   const [isCsvOpen, setIsCsvOpen] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
@@ -217,25 +269,172 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
   const openAddModal = () => {
     setEditingAsset(null);
     setFormState(EMPTY_ASSET);
+    setFormPhotoNote(null);
     setIsAddOpen(true);
   };
 
   const openEditModal = (asset: Asset) => {
     setEditingAsset(asset);
     const { id: _ignored, ...rest } = asset;
-    setFormState(rest);
+    setFormState({ ...rest, photoUrl: rest.photoUrl || 'N/A' });
+    setFormPhotoNote(null);
     setIsAddOpen(true);
+  };
+
+  const handleLookupFormPhoto = async () => {
+    setResolvingFormPhoto(true);
+    setFormPhotoNote(null);
+    try {
+      const local = matchHardwarePhotoLocally(formState);
+      if (local.matched) {
+        setFormState((prev) => ({ ...prev, photoUrl: local.photoUrl }));
+        setFormPhotoNote(`Matched via ${local.matchedBy}`);
+        return;
+      }
+
+      const { data: sessionData } = await getSupabaseClient().auth.getSession();
+      const accessToken = sessionData.session?.access_token;
+      if (accessToken) {
+        const results = await resolveAssetPhotosViaApi(
+          [
+            {
+              id: editingAsset?.id || 'draft',
+              serialNumber: formState.serialNumber,
+              brand: formState.brand,
+              model: formState.model,
+              equipmentName: formState.equipmentName,
+              specification: formState.specification,
+              category: formState.category,
+              notes: formState.notes,
+            },
+          ],
+          accessToken
+        );
+        const first = results?.[0];
+        if (first?.matched && first.photoUrl && first.photoUrl !== 'N/A') {
+          setFormState((prev) => ({ ...prev, photoUrl: first.photoUrl }));
+          setFormPhotoNote(first.matchedBy || 'Matched verified product photo');
+          return;
+        }
+      }
+
+      setFormState((prev) => ({ ...prev, photoUrl: 'N/A' }));
+      setFormPhotoNote('No verified photo found for serial/description — set to N/A.');
+    } catch {
+      const local = matchHardwarePhotoLocally(formState);
+      setFormState((prev) => ({ ...prev, photoUrl: local.photoUrl }));
+      setFormPhotoNote(
+        local.matched
+          ? `Matched via ${local.matchedBy}`
+          : 'No verified photo found — set to N/A.'
+      );
+    } finally {
+      setResolvingFormPhoto(false);
+    }
+  };
+
+  const handleUploadFormPhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const dataUrl = await resizeAssetImageFile(file);
+      setFormState((prev) => ({ ...prev, photoUrl: dataUrl }));
+      setFormPhotoNote(`Uploaded photo (${file.name})`);
+    } catch (err) {
+      setFormPhotoNote(err instanceof Error ? err.message : 'Unable to load image file.');
+    }
+  };
+
+  const handleAutoMatchAllPhotos = async () => {
+    if (assets.length === 0) return;
+    setResolvingAllPhotos(true);
+    setPhotoSyncNotice(null);
+    const updates: Record<string, string> = {};
+    const unresolvedForBackend: Asset[] = [];
+
+    try {
+      for (const asset of assets) {
+        const current = normalizeAssetPhotoValue(asset.photoUrl);
+        const isManualCustom =
+          current !== 'N/A' &&
+          !current.startsWith('/assets/hardware/') &&
+          !brokenPhotoIds[asset.id];
+        if (isManualCustom) {
+          updates[asset.id] = current;
+          continue;
+        }
+
+        const local = matchHardwarePhotoLocally(asset);
+        if (local.matched) {
+          updates[asset.id] = local.photoUrl;
+        } else {
+          updates[asset.id] = 'N/A';
+          if (asset.brand?.trim() && asset.model?.trim()) {
+            unresolvedForBackend.push(asset);
+          }
+        }
+      }
+
+      if (unresolvedForBackend.length > 0) {
+        try {
+          const { data: sessionData } = await getSupabaseClient().auth.getSession();
+          const accessToken = sessionData.session?.access_token;
+          if (accessToken) {
+            for (let i = 0; i < unresolvedForBackend.length; i += 50) {
+              const chunk = unresolvedForBackend.slice(i, i + 50);
+              const results = await resolveAssetPhotosViaApi(chunk, accessToken);
+              for (const r of results || []) {
+                if (r.id && r.matched && r.photoUrl && r.photoUrl !== 'N/A') {
+                  updates[r.id] = r.photoUrl;
+                }
+              }
+            }
+          }
+        } catch {
+          // Offline / static fallback: keep local matches and explicit N/A
+        }
+      }
+
+      setBrokenPhotoIds({});
+      if (onBatchUpdateAssetPhotos) {
+        onBatchUpdateAssetPhotos(updates);
+      } else {
+        for (const asset of assets) {
+          const nextUrl = updates[asset.id] ?? 'N/A';
+          if ((asset.photoUrl || '') !== nextUrl) {
+            onSaveAsset({ ...asset, photoUrl: nextUrl });
+          }
+        }
+      }
+
+      const matchedCount = Object.values(updates).filter((u) => u !== 'N/A').length;
+      const naCount = assets.length - matchedCount;
+      setPhotoSyncNotice(
+        `Photo scan complete across ${assets.length} assets: ${matchedCount} matched with hardware photos, ${naCount} set to N/A.`
+      );
+    } finally {
+      setResolvingAllPhotos(false);
+    }
   };
 
   const handleSaveForm = (e: React.FormEvent) => {
     e.preventDefault();
     if (!formState.equipmentName.trim() || !formState.assetCode.trim()) return;
+    const cleanedPhotoInput = String(formState.photoUrl || '').trim();
+    const resolvedPhoto =
+      cleanedPhotoInput && cleanedPhotoInput.toUpperCase() !== 'N/A'
+        ? normalizeAssetPhotoValue(cleanedPhotoInput)
+        : cleanedPhotoInput.toUpperCase() === 'N/A'
+          ? 'N/A'
+          : matchHardwarePhotoLocally(formState).photoUrl;
     const saved: Asset = {
       id: editingAsset ? editingAsset.id : generateUid('ast'),
       ...formState,
       equipmentName: formState.equipmentName.trim(),
       assetCode: formState.assetCode.trim(),
       serialNumber: formState.serialNumber.trim(),
+      photoUrl: resolvedPhoto,
     };
     onSaveAsset(saved);
     setIsAddOpen(false);
@@ -258,8 +457,12 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
         { key: 'operationalStatus', label: 'Operational Status' },
         { key: 'lastMaintenanceDate', label: 'Last Maintenance Date' },
         { key: 'notes', label: 'Notes / Remarks' },
+        { key: 'photoUrl', label: 'Photo URL' },
       ],
-      filteredAssets
+      filteredAssets.map((a) => ({
+        ...a,
+        photoUrl: a.photoUrl && a.photoUrl.trim() ? a.photoUrl : 'N/A',
+      }))
     );
   };
 
@@ -327,6 +530,7 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
         'Actual Date',
       ]);
       const notes = pickField(row, ['Notes / Remarks', 'Notes', 'Remarks']);
+      const rawPhoto = pickField(row, ['Photo URL', 'Photo', 'Image URL']);
 
       // Match ONLY on unique Asset Code or Serial Number, NEVER on duplicate Equipment Name
       const matched =
@@ -334,21 +538,37 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
         (serialNumber ? existingBySerial.get(serialNumber.toLowerCase()) : undefined);
 
       const assetId = matched ? matched.id : generateUid('ast');
-      const assetRecord: Asset = {
-        id: assetId,
+      const baseRecord = {
         equipmentName,
-        assetCode,
         serialNumber: serialNumber || matched?.serialNumber || '',
         category: matched && !rawCat ? matched.category : category,
         brand: brand || matched?.brand || '',
         model: model || matched?.model || '',
         specification: specification || matched?.specification || '',
+        notes: notes || matched?.notes || '',
+      };
+      const resolvedPhotoUrl = rawPhoto
+        ? normalizeAssetPhotoValue(rawPhoto)
+        : matched?.photoUrl && matched.photoUrl.trim()
+          ? matched.photoUrl
+          : matchHardwarePhotoLocally(baseRecord).photoUrl;
+
+      const assetRecord: Asset = {
+        id: assetId,
+        equipmentName,
+        assetCode,
+        serialNumber: baseRecord.serialNumber,
+        category: baseRecord.category,
+        brand: baseRecord.brand,
+        model: baseRecord.model,
+        specification: baseRecord.specification,
         branchLocation: branchLocation || matched?.branchLocation || 'Main',
         assignedTo: assignedTo || matched?.assignedTo || '',
         condition,
         operationalStatus,
         lastMaintenanceDate: lastMaintenanceDate || matched?.lastMaintenanceDate || '',
-        notes: notes || matched?.notes || '',
+        notes: baseRecord.notes,
+        photoUrl: resolvedPhotoUrl,
       };
 
       assetsToUpsert.push(assetRecord);
@@ -476,6 +696,21 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
             <>
               <button
                 type="button"
+                onClick={handleAutoMatchAllPhotos}
+                disabled={resolvingAllPhotos || assets.length === 0}
+                title="Match real hardware photos across all assets by serial number or description (or set N/A)"
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200 hover:bg-stone-50 dark:hover:bg-stone-800 transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
+              >
+                {resolvingAllPhotos ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-orange-600" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5 text-orange-600" />
+                )}
+                <span>{resolvingAllPhotos ? 'Matching Photos...' : 'Auto-Match Photos'}</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setIsCsvOpen(true)}
                 className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200 hover:bg-stone-50 dark:hover:bg-stone-800 transition-colors whitespace-nowrap shrink-0"
               >
@@ -511,6 +746,23 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
           />
         </div>
       </div>
+
+      {photoSyncNotice && (
+        <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-stone-900 text-xs text-stone-700 dark:text-stone-200">
+          <div className="flex items-center gap-2 min-w-0">
+            <ImageIcon className="w-4 h-4 text-orange-600 shrink-0" />
+            <span className="truncate">{photoSyncNotice}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setPhotoSyncNotice(null)}
+            aria-label="Dismiss photo scan notice"
+            className="p-1 rounded-md text-stone-400 hover:text-stone-700 dark:hover:text-stone-200"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Multi-column filter bar */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 p-3.5 rounded-xl bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800">
@@ -790,6 +1042,7 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
               <table className="w-full text-left border-collapse">
                 <thead>
                   <tr className="border-b border-stone-200 dark:border-stone-800 bg-stone-50 dark:bg-stone-800/50 text-[11px] font-semibold uppercase tracking-wider text-stone-500 dark:text-stone-400">
+                    <th className="px-4 py-3 whitespace-nowrap">Photo</th>
                     <th className="px-4 py-3 whitespace-nowrap">Asset Code</th>
                     <th className="px-4 py-3 whitespace-nowrap">Equipment &amp; Spec</th>
                     <th className="px-4 py-3 whitespace-nowrap">Category / Brand</th>
@@ -801,11 +1054,45 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-stone-200 dark:divide-stone-800 text-xs">
-                  {filteredAssets.map((asset) => (
+                  {filteredAssets.map((asset) => {
+                    const resolvedUrl = !brokenPhotoIds[asset.id]
+                      ? resolveAssetPhotoDisplayUrl(asset.photoUrl)
+                      : null;
+                    return (
                     <tr
                       key={asset.id}
                       className="hover:bg-stone-50/80 dark:hover:bg-stone-800/40 transition-colors"
                     >
+                      <td className="px-4 py-3 align-top whitespace-nowrap">
+                        {resolvedUrl ? (
+                          <button
+                            type="button"
+                            onClick={() => setPhotoPreviewAsset(asset)}
+                            title={`View photo for ${asset.equipmentName}`}
+                            className="group relative block w-12 h-10 rounded-lg overflow-hidden border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-950 focus:outline-none focus:ring-2 focus:ring-orange-500/40"
+                          >
+                            <img
+                              src={resolvedUrl}
+                              alt={`${asset.brand || ''} ${asset.model || asset.equipmentName}`.trim()}
+                              loading="lazy"
+                              referrerPolicy="no-referrer"
+                              onError={() =>
+                                setBrokenPhotoIds((prev) => ({ ...prev, [asset.id]: true }))
+                              }
+                              className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-150"
+                            />
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => openEditModal(asset)}
+                            title="No verified photo available (N/A) — click to add or lookup"
+                            className="inline-flex items-center justify-center w-12 h-10 rounded-lg border border-dashed border-stone-200 dark:border-stone-700 bg-stone-50/70 dark:bg-stone-950/70 font-mono text-[10px] font-semibold tracking-wider text-stone-400 dark:text-stone-500 hover:border-stone-300 dark:hover:border-stone-600 hover:text-stone-600 dark:hover:text-stone-300 transition-colors"
+                          >
+                            N/A
+                          </button>
+                        )}
+                      </td>
                       <td className="px-4 py-3 align-top whitespace-nowrap">
                         <div className="font-mono font-semibold tabular-nums text-stone-900 dark:text-stone-100">
                           {asset.assetCode}
@@ -814,7 +1101,7 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
                           SN: {asset.serialNumber || '—'}
                         </div>
                       </td>
-                      <td className="px-4 py-3 align-top min-w-[230px] max-w-[300px]">
+                      <td className="px-4 py-3 align-top min-w-[220px] max-w-[300px]">
                         <div className="font-semibold text-stone-900 dark:text-stone-100">
                           {asset.equipmentName}
                         </div>
@@ -894,7 +1181,8 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
                         </div>
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             ) : (
@@ -1185,6 +1473,90 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
             </div>
           </div>
 
+          <div className="rounded-xl border border-stone-200 dark:border-stone-800 bg-stone-50/60 dark:bg-stone-950/60 p-3.5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <p className="text-xs font-semibold text-stone-800 dark:text-stone-200">
+                  Actual Hardware Photo (Serial / Description)
+                </p>
+                <p className="text-[11px] text-stone-500 dark:text-stone-400">
+                  Matches product photo by serial number or brand/model; displays N/A if unavailable.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={handleLookupFormPhoto}
+                  disabled={resolvingFormPhoto}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors disabled:opacity-60"
+                >
+                  {resolvingFormPhoto ? (
+                    <Loader2 className="w-3 h-3 animate-spin text-orange-600" />
+                  ) : (
+                    <Sparkles className="w-3 h-3 text-orange-600" />
+                  )}
+                  <span>Lookup Photo</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => photoFileInputRef.current?.click()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors"
+                >
+                  <UploadCloud className="w-3 h-3" />
+                  <span>Upload</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFormState((prev) => ({ ...prev, photoUrl: 'N/A' }));
+                    setFormPhotoNote('Set to N/A');
+                  }}
+                  className="px-2.5 py-1.5 text-[11px] font-medium rounded-lg border border-stone-200 dark:border-stone-700 text-stone-600 dark:text-stone-400 hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors"
+                >
+                  Set N/A
+                </button>
+                <input
+                  ref={photoFileInputRef}
+                  type="file"
+                  accept="image/*"
+                  onChange={handleUploadFormPhoto}
+                  className="hidden"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center gap-3">
+              {resolveAssetPhotoDisplayUrl(formState.photoUrl) ? (
+                <img
+                  src={resolveAssetPhotoDisplayUrl(formState.photoUrl) || undefined}
+                  alt={formState.equipmentName || 'Asset hardware preview'}
+                  referrerPolicy="no-referrer"
+                  className="w-16 h-14 rounded-lg object-cover border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 shrink-0"
+                />
+              ) : (
+                <div className="w-16 h-14 rounded-lg border border-dashed border-stone-300 dark:border-stone-700 bg-white dark:bg-stone-900 flex items-center justify-center font-mono text-xs font-semibold text-stone-400 shrink-0">
+                  N/A
+                </div>
+              )}
+              <div className="flex-1 min-w-0 space-y-1">
+                <input
+                  type="text"
+                  value={formState.photoUrl ?? ''}
+                  onChange={(e) =>
+                    setFormState({ ...formState, photoUrl: e.target.value })
+                  }
+                  placeholder="N/A or /assets/hardware/... or https://..."
+                  className="w-full px-3 py-1.5 text-xs font-mono rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-900 dark:text-stone-100"
+                />
+                {formPhotoNote && (
+                  <p className="text-[11px] text-stone-500 dark:text-stone-400">
+                    {formPhotoNote}
+                  </p>
+                )}
+              </div>
+            </div>
+          </div>
+
           <div>
             <label className="block text-xs font-medium text-stone-700 dark:text-stone-300 mb-1">
               Notes / Remarks
@@ -1213,6 +1585,95 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
             </button>
           </div>
         </form>
+      </Modal>
+
+      <Modal
+        isOpen={Boolean(photoPreviewAsset)}
+        onClose={() => setPhotoPreviewAsset(null)}
+        title={
+          photoPreviewAsset
+            ? `${photoPreviewAsset.assetCode} · ${photoPreviewAsset.equipmentName}`
+            : 'Asset Photo'
+        }
+        subtitle={
+          photoPreviewAsset
+            ? [
+                photoPreviewAsset.brand,
+                photoPreviewAsset.model,
+                photoPreviewAsset.serialNumber
+                  ? `SN: ${photoPreviewAsset.serialNumber}`
+                  : '',
+              ]
+                .filter(Boolean)
+                .join(' · ')
+            : undefined
+        }
+        maxWidthClass="max-w-xl"
+        footer={
+          photoPreviewAsset ? (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = photoPreviewAsset;
+                  setPhotoPreviewAsset(null);
+                  openEditModal(target);
+                }}
+                className="px-4 py-2 text-xs font-medium rounded-lg border border-stone-200 dark:border-stone-700 text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors"
+              >
+                Change Photo
+              </button>
+              <button
+                type="button"
+                onClick={() => setPhotoPreviewAsset(null)}
+                className="px-4 py-2 text-xs font-medium rounded-lg bg-orange-600 text-white hover:bg-orange-700 transition-colors"
+              >
+                Close
+              </button>
+            </>
+          ) : undefined
+        }
+      >
+        {photoPreviewAsset && (
+          <div className="space-y-3">
+            {resolveAssetPhotoDisplayUrl(photoPreviewAsset.photoUrl) ? (
+              <div className="rounded-xl overflow-hidden border border-stone-200 dark:border-stone-800 bg-stone-50 dark:bg-stone-950 flex items-center justify-center max-h-[380px]">
+                <img
+                  src={resolveAssetPhotoDisplayUrl(photoPreviewAsset.photoUrl) || undefined}
+                  alt={`${photoPreviewAsset.brand || ''} ${photoPreviewAsset.model || photoPreviewAsset.equipmentName}`.trim()}
+                  referrerPolicy="no-referrer"
+                  className="max-h-[360px] w-auto object-contain"
+                />
+              </div>
+            ) : (
+              <div className="h-48 rounded-xl border border-dashed border-stone-200 dark:border-stone-800 flex items-center justify-center font-mono text-sm font-semibold text-stone-400">
+                N/A
+              </div>
+            )}
+            <div className="grid grid-cols-2 gap-3 text-xs bg-stone-50 dark:bg-stone-950/70 rounded-lg p-3 border border-stone-200/80 dark:border-stone-800">
+              <div>
+                <p className="text-[11px] text-stone-500 dark:text-stone-400">Serial Number</p>
+                <p className="font-mono font-semibold text-stone-900 dark:text-stone-100">
+                  {photoPreviewAsset.serialNumber || 'N/A'}
+                </p>
+              </div>
+              <div>
+                <p className="text-[11px] text-stone-500 dark:text-stone-400">Branch / Assignee</p>
+                <p className="font-medium text-stone-900 dark:text-stone-100">
+                  {photoPreviewAsset.branchLocation} · {photoPreviewAsset.assignedTo || 'Unassigned'}
+                </p>
+              </div>
+              {photoPreviewAsset.specification && (
+                <div className="col-span-2">
+                  <p className="text-[11px] text-stone-500 dark:text-stone-400">Specification</p>
+                  <p className="text-stone-700 dark:text-stone-300">
+                    {photoPreviewAsset.specification}
+                  </p>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
       </Modal>
 
       <AssetLabelModal asset={labelAsset} onClose={() => setLabelAsset(null)} />
@@ -1254,6 +1715,7 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
           'Operational Status',
           'Last Maintenance Date',
           'Notes / Remarks',
+          'Photo URL',
         ]}
         sampleRow={[
           'Dispatch Laser Printer',
@@ -1269,6 +1731,7 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
           'OPERATIONAL',
           '2026-11-10',
           'New backup printer unit',
+          '/assets/hardware/hp-laserjet.jpg',
         ]}
         onImportRows={handleImportCsvRows}
       />

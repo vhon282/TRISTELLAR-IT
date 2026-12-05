@@ -22,17 +22,37 @@ export function analyzeAgentError(rawError: string): AnalyzedAgentError {
   const lower = msg.toLowerCase();
 
   if (
-    lower.includes('gemini_api_key') ||
+    lower.includes('empty response') ||
+    lower.includes('empty reply') ||
+    lower.includes('503') ||
+    lower.includes('502') ||
+    lower.includes('high demand') ||
+    lower.includes('overloaded') ||
+    lower.includes('timeout')
+  ) {
+    return {
+      category: 'transient_model',
+      diagnosis:
+        'The AI model experienced temporary high demand or returned an incomplete response.',
+      fixHint:
+        'Switch to an alternate model, compact conversation history, and retry automatically.',
+    };
+  }
+
+  if (
+    lower.includes('gemini_api_key is missing') ||
     lower.includes('api key not valid') ||
+    lower.includes('api_key_invalid') ||
     lower.includes('secret is not configured') ||
-    lower.includes('supabase is not configured')
+    lower.includes('supabase is not configured') ||
+    lower.includes('gemini api authentication failed')
   ) {
     return {
       category: 'configuration',
       diagnosis:
         'The backend or Edge Function is missing a valid GEMINI_API_KEY configuration.',
       fixHint:
-        'Check GEMINI_API_KEY in AI Studio Secrets (for the hosted server) or Supabase Edge Function Secrets (for agent-chat).',
+        'Check GEMINI_API_KEY in Settings > Secrets (for the hosted server) or Supabase Edge Function Secrets (for agent-chat).',
     };
   }
 
@@ -82,23 +102,6 @@ export function analyzeAgentError(rawError: string): AnalyzedAgentError {
         'The chat transport endpoint (/api/agent/chat or Edge Function agent-chat) could not be reached from this host.',
       fixHint:
         'Deploy the Supabase "agent-chat" Edge Function, open the hosted server URL, or connect a Hosted Backend Server URL.',
-    };
-  }
-
-  if (
-    lower.includes('503') ||
-    lower.includes('502') ||
-    lower.includes('high demand') ||
-    lower.includes('empty response') ||
-    lower.includes('overloaded') ||
-    lower.includes('timeout')
-  ) {
-    return {
-      category: 'transient_model',
-      diagnosis:
-        'The AI model experienced temporary high demand or returned an incomplete response.',
-      fixHint:
-        'Switch to fallback model / compact conversation history and retry automatically.',
     };
   }
 
@@ -156,10 +159,14 @@ export interface SelfRepairResult {
 
 export async function runAgentSelfRepair(params: {
   rawError: string;
+  currentModel?: string;
   onProgress?: (statusText: string) => void;
-  retryOperation: (opts?: { compactHistoryLimit?: number }) => Promise<AgentChatResponse>;
+  retryOperation: (opts?: {
+    compactHistoryLimit?: number;
+    overrideModel?: 'gemini-4-hydrogen' | 'gemini-3.1-flash-lite';
+  }) => Promise<AgentChatResponse>;
 }): Promise<SelfRepairResult> {
-  const { rawError, onProgress, retryOperation } = params;
+  const { rawError, currentModel, onProgress, retryOperation } = params;
   const analysis = analyzeAgentError(rawError);
   const checksRun: string[] = [`Classified error as ${analysis.category}`];
 
@@ -275,20 +282,28 @@ export async function runAgentSelfRepair(params: {
     }
   }
 
-  // Strategy 3: Transient model demand / empty response -> backoff + compact history + retry
+  // Strategy 3: Transient model demand / empty response -> switch model + backoff + compact history + retry
   if (analysis.category === 'transient_model' || analysis.category === 'tool_execution') {
-    onProgress?.('Waiting briefly and retrying with compacted conversation context...');
-    await new Promise((resolve) => window.setTimeout(resolve, 1100));
-    checksRun.push('Applied 1.1s backoff and compacted history to last 4 turns');
+    const alternateModel =
+      currentModel === 'gemini-4-hydrogen' ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen';
+    onProgress?.(
+      `Retrying with ${alternateModel} and compacted conversation context...`
+    );
+    await new Promise((resolve) => window.setTimeout(resolve, 900));
+    checksRun.push(
+      `Switched to ${alternateModel}, applied 0.9s backoff, and compacted history to last 4 turns`
+    );
     try {
-      const response = await retryOperation({ compactHistoryLimit: 4 });
+      const response = await retryOperation({
+        compactHistoryLimit: 4,
+        overrideModel: alternateModel,
+      });
       const report: AgentSelfRepairReport = {
         repaired: true,
         errorCategory: analysis.category,
         originalError: rawError,
         diagnosis: analysis.diagnosis,
-        fixApplied:
-          'Applied transient demand backoff, compacted chat history, and completed request.',
+        fixApplied: `Switched to ${alternateModel} with compacted history and completed request.`,
         checksRun,
       };
       return {
@@ -298,7 +313,7 @@ export async function runAgentSelfRepair(params: {
       };
     } catch (retryErr) {
       checksRun.push(
-        `Retry with compact context failed: ${
+        `Retry with ${alternateModel} failed: ${
           retryErr instanceof Error ? retryErr.message : 'Unknown error'
         }`
       );

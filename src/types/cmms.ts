@@ -27,6 +27,7 @@ export interface Asset {
   operationalStatus: OperationalStatus;
   lastMaintenanceDate: string;
   notes: string;
+  photoUrl?: string;
 }
 
 export type ChecklistSection =
