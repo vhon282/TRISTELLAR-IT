@@ -458,42 +458,88 @@ function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+const DEFAULT_FAST_MODEL = 'gemini-3.5-flash-lite';
+const MODEL_FALLBACK_ORDER = [
+  'gemini-3.5-flash-lite',
+  'gemini-2.5-flash',
+  'gemini-4-hydrogen',
+] as const;
+
+function getModelThinkingConfig(model: string): Record<string, unknown> {
+  if (model === 'gemini-3.5-flash-lite') {
+    return { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } };
+  }
+  if (model === 'gemini-4-hydrogen') {
+    return { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } };
+  }
+  return {};
+}
+
+function createScopedTimeoutSignal(
+  timeoutMs: number,
+  parentSignal?: AbortSignal
+): { signal: AbortSignal; cleanup: () => void } {
+  const controller = new AbortController();
+  const clampedMs = Math.max(1500, timeoutMs);
+  const timer = setTimeout(() => {
+    controller.abort(new Error(`Gemini request timed out after ${Math.round(clampedMs / 1000)}s.`));
+  }, clampedMs);
+
+  const onParentAbort = () => {
+    controller.abort(parentSignal?.reason ?? new Error('Client disconnected.'));
+  };
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      onParentAbort();
+    } else {
+      parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    }
+  }
+
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (parentSignal) {
+        parentSignal.removeEventListener('abort', onParentAbort);
+      }
+    },
+  };
+}
+
 async function runGeminiWithRetryAndFallback<T>(
   primaryModel: string,
-  invoke: (model: string) => Promise<T>
+  invoke: (model: string) => Promise<T>,
+  shouldStop?: () => boolean
 ): Promise<T> {
   const now = Date.now();
-  const fallbackModel = 'gemini-3.1-flash-lite';
-  const primaryInCooldown =
-    primaryModel !== fallbackModel &&
-    (modelCooldownUntil.get(primaryModel) ?? 0) > now;
+  const normalizedPrimary =
+    primaryModel === 'gemini-3.1-flash-lite' ? DEFAULT_FAST_MODEL : primaryModel;
+  const uniqueOrder = Array.from(new Set([normalizedPrimary, ...MODEL_FALLBACK_ORDER]));
+  const healthy = uniqueOrder.filter((m) => (modelCooldownUntil.get(m) ?? 0) <= now);
+  const cooled = uniqueOrder.filter((m) => (modelCooldownUntil.get(m) ?? 0) > now);
+  // Prefer healthy models first; if all are in cooldown, try once in priority order
+  const orderedModels = healthy.length > 0 ? healthy : uniqueOrder.slice(0, 2);
+  const primaryInCooldown = cooled.includes(normalizedPrimary);
 
-  const attempts: Array<{ model: string; delayBeforeMs: number }> = primaryInCooldown
-    ? [
-        { model: fallbackModel, delayBeforeMs: 0 },
-        { model: fallbackModel, delayBeforeMs: 250 },
-      ]
-    : primaryModel !== fallbackModel
-      ? [
-          { model: primaryModel, delayBeforeMs: 0 },
-          { model: fallbackModel, delayBeforeMs: 200 },
-          { model: fallbackModel, delayBeforeMs: 400 },
-        ]
-      : [
-          { model: primaryModel, delayBeforeMs: 0 },
-          { model: primaryModel, delayBeforeMs: 400 },
-        ];
+  const attempts = orderedModels.map((model, idx) => ({
+    model,
+    delayBeforeMs: idx === 0 ? 0 : 150,
+  }));
 
   let lastErr: unknown;
   for (let i = 0; i < attempts.length; i++) {
+    if (shouldStop?.()) {
+      throw lastErr ?? new Error('Agent request cancelled or timed out.');
+    }
     const { model, delayBeforeMs } = attempts[i];
     if (delayBeforeMs > 0) {
       await sleepMs(delayBeforeMs);
     }
     try {
       const result = await invoke(model);
-      if (model === primaryModel && primaryInCooldown) {
-        modelCooldownUntil.delete(primaryModel);
+      if (model === normalizedPrimary && primaryInCooldown) {
+        modelCooldownUntil.delete(normalizedPrimary);
       }
       return result;
     } catch (err) {
@@ -3709,16 +3755,20 @@ async function startServer(): Promise<void> {
         const allowWriteActions = bodyObj.allowWriteActions !== false;
 
         const ALLOWED_CHAT_MODELS = [
-          'gemini-4-hydrogen',
-          'gemini-3.1-flash-lite',
+          'gemini-3.5-flash-lite',
           'gemini-2.5-flash',
+          'gemini-4-hydrogen',
         ] as const;
         const requestedModelRaw = typeof bodyObj.model === 'string' ? bodyObj.model.trim() : '';
+        const mappedModelRaw =
+          requestedModelRaw === 'gemini-3.1-flash-lite'
+            ? DEFAULT_FAST_MODEL
+            : requestedModelRaw;
         const selectedModel = ALLOWED_CHAT_MODELS.includes(
-          requestedModelRaw as (typeof ALLOWED_CHAT_MODELS)[number]
+          mappedModelRaw as (typeof ALLOWED_CHAT_MODELS)[number]
         )
-          ? requestedModelRaw
-          : 'gemini-3.1-flash-lite';
+          ? mappedModelRaw
+          : DEFAULT_FAST_MODEL;
 
         const rawAgentId = String(bodyObj.agentId || 'all').trim() as AgentChatId;
         const agentId: AgentChatId = Object.prototype.hasOwnProperty.call(
@@ -3798,6 +3848,7 @@ async function startServer(): Promise<void> {
               'Never claim you are read-only or lack permissions when Write Authorization is GRANTED.',
               'SELF-REPAIR PROTOCOL: If any tool returns ok: false, an error, or 0 matches, NEVER stop or apologize immediately. Analyze the error and diagnosticHint, call search_pm_tasks / search_assets / search_spare_parts / inspect_cmms_health to inspect the real data, adjust your arguments or run diagnose_and_repair_cmms, and retry automatically. Clearly state the root cause found and the fix applied.',
               'When the operator asks you to check/fix errors or self-repair, call diagnose_and_repair_cmms directly.',
+              'DIRECTIVE & SPEED RULE: For broad policy goals or status directives (e.g. "there should be no down assets this year"), summarize the current down/attention items straight from the live snapshot and give a concrete action plan (or save one IT note only if asked). Do NOT fire dozens of individual update_asset calls without explicit confirmation of specific asset codes and new statuses.',
               'Only ask for clarification if a destructive request is ambiguous (e.g. "delete all tasks" without a year, status, or sequence list).',
             ].join('\n')
           : [
@@ -3854,274 +3905,330 @@ async function startServer(): Promise<void> {
           checksRun: string[];
         } | undefined;
 
+        const reqAbortController = new AbortController();
+        const handleClientClose = () => {
+          if (!res.writableEnded) {
+            reqAbortController.abort(new Error('Client cancelled agent chat request.'));
+          }
+        };
+        res.on('close', handleClientClose);
+
+        const TURN_DEADLINE_MS = 38_000;
+        const STEP_CALL_TIMEOUT_MS = 14_000;
+        const FALLBACK_CALL_TIMEOUT_MS = 10_000;
+        const MAX_AGENT_STEPS = 5;
+        const MAX_TOOL_CALLS_PER_STEP = 8;
         const llmStartedAt = Date.now();
-        for (let step = 0; step < 6; step++) {
-          stepsExecuted = step + 1;
-          let stepResponse;
+        const remainingBudgetMs = () => TURN_DEADLINE_MS - (Date.now() - llmStartedAt);
+
+        const callModelWithTimeout = async (
+          model: string,
+          callContents: Content[],
+          includeTools: boolean,
+          capMs = STEP_CALL_TIMEOUT_MS
+        ) => {
+          const budget = remainingBudgetMs();
+          if (reqAbortController.signal.aborted) {
+            throw new Error('Request cancelled.');
+          }
+          if (budget <= 1500) {
+            throw new Error('Agent response timed out while waiting for the AI model.');
+          }
+          const { signal, cleanup } = createScopedTimeoutSignal(
+            Math.min(capMs, budget),
+            reqAbortController.signal
+          );
           try {
-            stepResponse = await runGeminiWithRetryAndFallback(
-              selectedModel,
-              (model) => {
-                modelUsed = model;
-                return ai.models.generateContent({
-                  model,
-                  contents,
-                  config: {
-                    systemInstruction,
-                    tools: activeTools,
-                    ...(model !== 'gemini-3.1-flash-lite'
-                      ? { abortSignal: AbortSignal.timeout(15000) }
-                      : {}),
-                    ...(model === 'gemini-4-hydrogen'
-                      ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-                      : {}),
-                  },
-                });
-              }
-            );
-          } catch (stepErr) {
-            if (isGeminiAuthFailure(stepErr) || isGeminiQuotaExceeded(stepErr)) {
-              throw stepErr;
-            }
-            const errMsg =
-              sanitizeGeminiErrorDetail(stepErr) ||
-              (stepErr instanceof Error ? stepErr.message : 'Model step failed');
-            // Self-repair: trim older history turns and retry on fallback model
-            const trimmedContents = contents.slice(-2);
-            modelUsed = 'gemini-3.1-flash-lite';
-            stepResponse = await ai.models.generateContent({
-              model: 'gemini-3.1-flash-lite',
-              contents: trimmedContents,
+            modelUsed = model;
+            return await ai.models.generateContent({
+              model,
+              contents: callContents,
               config: {
                 systemInstruction,
-                tools: activeTools,
+                ...(includeTools ? { tools: activeTools } : {}),
+                abortSignal: signal,
+                ...getModelThinkingConfig(model),
               },
             });
-            serverSelfRepair = {
-              repaired: true,
-              errorCategory: 'transient_model',
-              originalError: errMsg,
-              diagnosis: 'Primary model turn failed; analyzed prompt/model state.',
-              fixApplied: 'Switched to gemini-3.1-flash-lite with compacted turn context.',
-              checksRun: ['Retried Gemini turn on fallback model with trimmed context'],
-            };
+          } finally {
+            cleanup();
           }
+        };
 
-          const modelContent = stepResponse.candidates?.[0]?.content;
-          const functionCalls = stepResponse.functionCalls ?? [];
-
-          if (functionCalls.length === 0) {
-            finalResponseText = (stepResponse.text || '').trim();
-            if (!finalResponseText) {
-              const altModel =
-                modelUsed === 'gemini-3.1-flash-lite'
-                  ? 'gemini-4-hydrogen'
-                  : 'gemini-3.1-flash-lite';
-
-              // If step === 0 produced empty text (e.g., MALFORMED_FUNCTION_CALL on lite model),
-              // first retry WITH tools on the alternate model so tool calls like create_asset still execute.
-              if (step === 0) {
-                try {
-                  modelUsed = altModel;
-                  const altToolRes = await ai.models.generateContent({
-                    model: altModel,
-                    contents,
-                    config: {
-                      systemInstruction,
-                      tools: activeTools,
-                      ...(altModel === 'gemini-4-hydrogen'
-                        ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-                        : {}),
-                    },
-                  });
-                  const altCalls = altToolRes.functionCalls ?? [];
-                  if (altCalls.length > 0) {
-                    const altContent = altToolRes.candidates?.[0]?.content;
-                    if (altContent) contents.push(altContent);
-                    const altResponseParts = [];
-                    for (const call of altCalls) {
-                      const callName = call.name || '';
-                      const callArgs =
-                        call.args && typeof call.args === 'object'
-                          ? (call.args as Record<string, unknown>)
-                          : {};
-                      let toolOutput: Record<string, unknown>;
-                      try {
-                        toolOutput = await executeAgentTool({
-                          client: dbClient,
-                          operatorUserId,
-                          operatorName,
-                          allowWriteActions,
-                          toolName: callName,
-                          args: callArgs,
-                          executedActions,
-                        });
-                      } catch (toolErr) {
-                        toolOutput = {
-                          ok: false,
-                          error:
-                            toolErr instanceof Error ? toolErr.message : 'Tool execution failed.',
-                        };
-                      }
-                      altResponseParts.push({
-                        functionResponse: {
-                          id: call.id,
-                          name: callName,
-                          response: toolOutput,
-                        },
-                      });
-                    }
-                    contents.push({ role: 'user', parts: altResponseParts });
-                    serverSelfRepair = {
-                      repaired: true,
-                      errorCategory: 'transient_model',
-                      originalError: 'Primary model returned an empty response.',
-                      diagnosis: 'Empty/malformed response detected on initial turn.',
-                      fixApplied: `Switched to ${altModel} to complete tool execution.`,
-                      checksRun: [`Retried turn with ${altModel} and executed ${altCalls.length} tool(s)`],
-                    };
-                    continue;
-                  }
-                  finalResponseText = (altToolRes.text || '').trim();
-                } catch {
-                  // Fall through to tool-free direct completion
-                }
-              }
-
-              // Tool-free direct completion across alternate & primary models
-              if (!finalResponseText) {
-                const directPromptContents: Content[] = [
-                  ...contents,
-                  ...(step > 0
-                    ? [
-                        {
-                          role: 'user' as const,
-                          parts: [
-                            {
-                              text: 'Provide a clear, concise final response answering the operator using the photo, CMMS snapshot, and any completed tool results above.',
-                            },
-                          ],
-                        },
-                      ]
-                    : []),
-                ];
-                for (const candidateModel of [altModel, selectedModel]) {
-                  try {
-                    modelUsed = candidateModel;
-                    const fallbackRes = await ai.models.generateContent({
-                      model: candidateModel,
-                      contents: directPromptContents,
-                      config: {
-                        systemInstruction,
-                        ...(candidateModel === 'gemini-4-hydrogen'
-                          ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-                          : {}),
-                      },
-                    });
-                    finalResponseText = (fallbackRes.text || '').trim();
-                    if (finalResponseText) break;
-                  } catch {
-                    // try next candidate
-                  }
-                }
-              }
-
-              if (finalResponseText && !serverSelfRepair) {
-                serverSelfRepair = {
-                  repaired: true,
-                  errorCategory: 'transient_model',
-                  originalError: 'Primary model returned an empty response.',
-                  diagnosis: 'Empty response detected on model turn.',
-                  fixApplied: `Completed reply using ${modelUsed}.`,
-                  checksRun: [`Verified empty response and completed reply on ${modelUsed}`],
-                };
-              }
+        try {
+          for (let step = 0; step < MAX_AGENT_STEPS; step++) {
+            if (reqAbortController.signal.aborted || remainingBudgetMs() <= 2000) {
+              break;
             }
-            break;
-          }
-
-          if (modelContent) {
-            contents.push(modelContent);
-          }
-
-          const responseParts = [];
-          for (const call of functionCalls) {
-            const callName = call.name || '';
-            const callArgs =
-              call.args && typeof call.args === 'object'
-                ? (call.args as Record<string, unknown>)
-                : {};
-            let toolOutput: Record<string, unknown>;
+            stepsExecuted = step + 1;
+            let stepResponse;
             try {
-              toolOutput = await executeAgentTool({
-                client: dbClient,
-                operatorUserId,
-                operatorName,
-                allowWriteActions,
-                toolName: callName,
-                args: callArgs,
-                executedActions,
-              });
-            } catch (toolErr) {
-              toolOutput = {
-                ok: false,
-                error:
-                  toolErr instanceof Error
-                    ? toolErr.message
-                    : 'Tool execution failed.',
-                diagnosticHint:
-                  'Analyze this tool error, adjust arguments or run inspect_cmms_health / search tools, and retry.',
+              stepResponse = await runGeminiWithRetryAndFallback(
+                selectedModel,
+                (model) => callModelWithTimeout(model, contents, true, STEP_CALL_TIMEOUT_MS),
+                () => reqAbortController.signal.aborted || remainingBudgetMs() <= 2000
+              );
+            } catch (stepErr) {
+              if (
+                reqAbortController.signal.aborted ||
+                isGeminiAuthFailure(stepErr) ||
+                isGeminiQuotaExceeded(stepErr)
+              ) {
+                throw stepErr;
+              }
+              if (executedActions.length > 0 || remainingBudgetMs() <= 4000) {
+                if (executedActions.length > 0) break;
+                throw stepErr;
+              }
+              const errMsg =
+                sanitizeGeminiErrorDetail(stepErr) ||
+                (stepErr instanceof Error ? stepErr.message : 'Model step failed');
+              const fallbackCandidate =
+                MODEL_FALLBACK_ORDER.find((m) => m !== modelUsed) || DEFAULT_FAST_MODEL;
+              const trimmedContents = contents.slice(-2);
+              stepResponse = await callModelWithTimeout(
+                fallbackCandidate,
+                trimmedContents,
+                false,
+                FALLBACK_CALL_TIMEOUT_MS
+              );
+              serverSelfRepair = {
+                repaired: true,
+                errorCategory: 'transient_model',
+                originalError: errMsg,
+                diagnosis: 'Primary model turn was slow or unavailable.',
+                fixApplied: `Switched to ${fallbackCandidate} with compacted turn context.`,
+                checksRun: [`Retried Gemini turn on ${fallbackCandidate} with trimmed context`],
               };
             }
 
-            responseParts.push({
-              functionResponse: {
-                id: call.id,
-                name: callName,
-                response: toolOutput,
-              },
+            const modelContent = stepResponse.candidates?.[0]?.content;
+            const functionCalls = stepResponse.functionCalls ?? [];
+
+            if (functionCalls.length === 0) {
+              finalResponseText = (stepResponse.text || '').trim();
+              if (!finalResponseText && remainingBudgetMs() > 3500) {
+                const altModel =
+                  MODEL_FALLBACK_ORDER.find((m) => m !== modelUsed) || 'gemini-2.5-flash';
+
+                // If step === 0 produced empty text (e.g., malformed function call), retry once WITH tools on alternate model.
+                if (step === 0) {
+                  try {
+                    const altToolRes = await callModelWithTimeout(
+                      altModel,
+                      contents,
+                      true,
+                      FALLBACK_CALL_TIMEOUT_MS
+                    );
+                    const altCalls = (altToolRes.functionCalls ?? []).slice(0, MAX_TOOL_CALLS_PER_STEP);
+                    if (altCalls.length > 0) {
+                      const altContent = altToolRes.candidates?.[0]?.content;
+                      if (altContent) contents.push(altContent);
+                      const altResponseParts = [];
+                      for (const call of altCalls) {
+                        const callName = call.name || '';
+                        const callArgs =
+                          call.args && typeof call.args === 'object'
+                            ? (call.args as Record<string, unknown>)
+                            : {};
+                        let toolOutput: Record<string, unknown>;
+                        try {
+                          toolOutput = await executeAgentTool({
+                            client: dbClient,
+                            operatorUserId,
+                            operatorName,
+                            allowWriteActions,
+                            toolName: callName,
+                            args: callArgs,
+                            executedActions,
+                          });
+                        } catch (toolErr) {
+                          toolOutput = {
+                            ok: false,
+                            error:
+                              toolErr instanceof Error ? toolErr.message : 'Tool execution failed.',
+                          };
+                        }
+                        altResponseParts.push({
+                          functionResponse: {
+                            id: call.id,
+                            name: callName,
+                            response: toolOutput,
+                          },
+                        });
+                      }
+                      contents.push({ role: 'user', parts: altResponseParts });
+                      serverSelfRepair = {
+                        repaired: true,
+                        errorCategory: 'transient_model',
+                        originalError: 'Primary model returned an empty response.',
+                        diagnosis: 'Empty/malformed response detected on initial turn.',
+                        fixApplied: `Switched to ${altModel} to complete tool execution.`,
+                        checksRun: [`Retried turn with ${altModel} and executed ${altCalls.length} tool(s)`],
+                      };
+                      continue;
+                    }
+                    finalResponseText = (altToolRes.text || '').trim();
+                  } catch {
+                    // Fall through to tool-free direct completion
+                  }
+                }
+
+                // Tool-free direct completion if budget permits
+                if (!finalResponseText && remainingBudgetMs() > 3000) {
+                  const directPromptContents: Content[] = [
+                    ...contents,
+                    ...(step > 0
+                      ? [
+                          {
+                            role: 'user' as const,
+                            parts: [
+                              {
+                                text: 'Provide a clear, concise final response answering the operator using the photo, CMMS snapshot, and any completed tool results above.',
+                              },
+                            ],
+                          },
+                        ]
+                      : []),
+                  ];
+                  try {
+                    const fallbackRes = await callModelWithTimeout(
+                      altModel,
+                      directPromptContents,
+                      false,
+                      FALLBACK_CALL_TIMEOUT_MS
+                    );
+                    finalResponseText = (fallbackRes.text || '').trim();
+                  } catch {
+                    // ignore
+                  }
+                }
+
+                if (finalResponseText && !serverSelfRepair) {
+                  serverSelfRepair = {
+                    repaired: true,
+                    errorCategory: 'transient_model',
+                    originalError: 'Primary model returned an empty response.',
+                    diagnosis: 'Empty response detected on model turn.',
+                    fixApplied: `Completed reply using ${modelUsed}.`,
+                    checksRun: [`Verified empty response and completed reply on ${modelUsed}`],
+                  };
+                }
+              }
+              break;
+            }
+
+            if (modelContent) {
+              contents.push(modelContent);
+            }
+
+            const cappedCalls = functionCalls.slice(0, MAX_TOOL_CALLS_PER_STEP);
+            const responseParts = [];
+            for (const call of cappedCalls) {
+              if (reqAbortController.signal.aborted || remainingBudgetMs() <= 1500) {
+                responseParts.push({
+                  functionResponse: {
+                    id: call.id,
+                    name: call.name || '',
+                    response: {
+                      ok: false,
+                      error: 'Skipped remaining tool call due to response time budget. Summarize completed actions so far.',
+                    },
+                  },
+                });
+                continue;
+              }
+              const callName = call.name || '';
+              const callArgs =
+                call.args && typeof call.args === 'object'
+                  ? (call.args as Record<string, unknown>)
+                  : {};
+              let toolOutput: Record<string, unknown>;
+              try {
+                toolOutput = await executeAgentTool({
+                  client: dbClient,
+                  operatorUserId,
+                  operatorName,
+                  allowWriteActions,
+                  toolName: callName,
+                  args: callArgs,
+                  executedActions,
+                });
+              } catch (toolErr) {
+                toolOutput = {
+                  ok: false,
+                  error:
+                    toolErr instanceof Error
+                      ? toolErr.message
+                      : 'Tool execution failed.',
+                  diagnosticHint:
+                    'Analyze this tool error, adjust arguments or run inspect_cmms_health / search tools, and retry.',
+                };
+              }
+
+              responseParts.push({
+                functionResponse: {
+                  id: call.id,
+                  name: callName,
+                  response: toolOutput,
+                },
+              });
+            }
+
+            for (const skipped of functionCalls.slice(MAX_TOOL_CALLS_PER_STEP)) {
+              responseParts.push({
+                functionResponse: {
+                  id: skipped.id,
+                  name: skipped.name || '',
+                  response: {
+                    ok: false,
+                    error: `Tool batch limit (${MAX_TOOL_CALLS_PER_STEP} per step) reached. Summarize progress and confirm with the operator before making additional bulk edits.`,
+                  },
+                },
+              });
+            }
+
+            contents.push({
+              role: 'user',
+              parts: responseParts,
             });
           }
 
-          contents.push({
-            role: 'user',
-            parts: responseParts,
-          });
-        }
-        const llmMs = Date.now() - llmStartedAt;
-
-        // Guarantee a text summary if the loop ended right after tool calls
-        if (!finalResponseText.trim() && stepsExecuted >= 6) {
-          for (const candidateModel of ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'] as const) {
+          // Quick text wrap-up if loop exited right after tool calls and time remains
+          if (!finalResponseText.trim() && executedActions.length > 0 && remainingBudgetMs() > 3500) {
+            const summaryModel =
+              MODEL_FALLBACK_ORDER.find((m) => (modelCooldownUntil.get(m) ?? 0) <= Date.now()) ||
+              DEFAULT_FAST_MODEL;
             try {
-              modelUsed = candidateModel;
-              const wrapUpRes = await ai.models.generateContent({
-                model: candidateModel,
-                contents: [
+              const wrapUpRes = await callModelWithTimeout(
+                summaryModel,
+                [
                   ...contents,
                   {
                     role: 'user',
                     parts: [
                       {
-                        text: 'Summarize your findings and the completed actions clearly for the operator.',
+                        text: 'Summarize your findings and the completed actions concisely for the operator.',
                       },
                     ],
                   },
                 ],
-                config: {
-                  systemInstruction,
-                  ...(candidateModel === 'gemini-4-hydrogen'
-                    ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-                    : {}),
-                },
-              });
+                false,
+                Math.min(8_000, remainingBudgetMs())
+              );
               finalResponseText = (wrapUpRes.text || '').trim();
-              if (finalResponseText) break;
             } catch {
-              // ignore
+              // Fall back to formatted executedActions list below
             }
           }
+        } finally {
+          res.off('close', handleClientClose);
         }
+
+        if (reqAbortController.signal.aborted || res.writableEnded) {
+          return;
+        }
+        const llmMs = Date.now() - llmStartedAt;
 
         replyText = finalResponseText.trim();
         if (!replyText && executedActions.length > 0) {
@@ -4154,6 +4261,9 @@ async function startServer(): Promise<void> {
           ...(serverSelfRepair ? { selfRepair: serverSelfRepair } : {}),
         });
       } catch (err) {
+        if (res.headersSent || res.writableEnded || res.destroyed) {
+          return;
+        }
         if (err instanceof GeminiAuthError) {
           return res.status(401).json({ error: err.message });
         }

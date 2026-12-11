@@ -13,6 +13,7 @@ import {
   Crosshair,
   Expand,
   LayoutDashboard,
+  ListChecks,
   Maximize2,
   Minimize2,
   MessageSquare,
@@ -2445,6 +2446,7 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
               cameraMode === 'wallmain' ||
               cameraMode === 'wallinfra' ||
               cameraMode === 'wallnetwork' ||
+              cameraMode === 'wallpriority' ||
               cameraMode === 'walltriage' ||
               cameraMode === 'wallcalendar') && (() => {
               const activeIdx = WALLBOARD_VIEWS.findIndex((v) => v.presetId === cameraMode);
@@ -2489,7 +2491,7 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
                         : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900'
                     }`}
                   >
-                    All 5
+                    All {WALLBOARD_VIEWS.length}
                   </button>
 
                   {WALLBOARD_VIEWS.map((view) => {
@@ -2572,6 +2574,7 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
                   'wallmain',
                   'wallinfra',
                   'wallnetwork',
+                  'wallpriority',
                   'walltriage',
                   'wallcalendar',
                   'wallboard',
@@ -2616,6 +2619,7 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
                         <LayoutDashboard className="w-3 h-3 text-cyan-400" />
                       )}
                       {presetKey === 'wallnetwork' && <Network className="w-3 h-3 text-emerald-400" />}
+                      {presetKey === 'wallpriority' && <ListChecks className="w-3 h-3 text-amber-400" />}
                       {presetKey === 'wallcalendar' && <CalendarDays className="w-3 h-3 text-indigo-400" />}
                       <span>{preset.label}</span>
                     </button>

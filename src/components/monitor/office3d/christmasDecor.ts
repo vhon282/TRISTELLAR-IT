@@ -500,9 +500,9 @@ export function createChristmasDecorAssembly(): ChristmasDecorAssembly {
     group.add(wreath);
   };
 
-  // Server Glass Door Header + West Wall above Filing Cabinet
+  // Server Glass Door Header + West Wall south of Ops Calendar
   createWreath([3.73, 2.66, -2.2], Math.PI / 2);
-  createWreath([-9.93, 2.58, -4.35], Math.PI / 2);
+  createWreath([-9.93, 2.35, 6.3], Math.PI / 2);
 
   // ---------------------------------------------------------------------------
   // 4. GENTLE FALLING SNOW PARTICLES (100% Procedural CanvasTexture)

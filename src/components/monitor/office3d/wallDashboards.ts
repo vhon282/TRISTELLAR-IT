@@ -57,6 +57,29 @@ export interface OfficeWallMetrics {
   syncStatus: string;
   snapshots: MonitorStationSnapshot[];
   calendarEvents: UnifiedCalendarEvent[];
+  monthlyPriorities: MonthlyPrioritySummary;
+}
+
+export interface MonthlyPriorityEntry {
+  title: string;
+  meta: string;
+  tag: string;
+  accent: string;
+}
+
+export interface MonthlyPrioritySummary {
+  monthLabel: string;
+  quarterLabel: string;
+  daysRemaining: number;
+  urgentTotal: number;
+  urgentItems: MonthlyPriorityEntry[];
+  pmDueTotal: number;
+  pmScopeLabel: string;
+  monthPmDone: number;
+  monthPmTotal: number;
+  pmItems: MonthlyPriorityEntry[];
+  notesAndTicketsTotal: number;
+  ticketAndNoteItems: MonthlyPriorityEntry[];
 }
 
 const EMPTY_CMMS_FALLBACK: CmmsDatabase = {
@@ -180,6 +203,189 @@ export function computeOfficeWallMetrics(
     cmmsDeltas: deltas,
   });
 
+  // Build live Monthly Priority Wall data strictly from current CMMS records
+  const now = new Date();
+  const curYear = now.getFullYear();
+  const curMonthIdx = now.getMonth();
+  const curMonthPrefix = `${curYear}-${String(curMonthIdx + 1).padStart(2, '0')}`;
+  const todayIso = getLocalIsoDate(now);
+  const fullMonthName = now.toLocaleString('en-US', { month: 'long' });
+  const shortMonthName = now.toLocaleString('en-US', { month: 'short' });
+  const monthRegex = new RegExp(`\\b(${fullMonthName}|${shortMonthName})\\b`, 'i');
+  const currentQuarter = `Q${Math.floor(curMonthIdx / 3) + 1}`;
+  const daysInMonth = new Date(curYear, curMonthIdx + 1, 0).getDate();
+  const daysRemaining = Math.max(0, daysInMonth - now.getDate());
+
+  const severityRank: Record<string, number> = { critical: 0, warning: 1, info: 2 };
+  const urgentPool: MonthlyPriorityEntry[] = [];
+
+  for (const d of [...unackDeltas].sort(
+    (a, b) => (severityRank[a.severity] ?? 3) - (severityRank[b.severity] ?? 3)
+  )) {
+    if (d.severity !== 'critical' && d.severity !== 'warning') continue;
+    const isCrit = d.severity === 'critical';
+    urgentPool.push({
+      title: d.title || 'Unacknowledged Alert',
+      meta: `${(d.category || d.sourceTable || 'CMMS').replace(/[_-]+/g, ' ')} · Pending review`,
+      tag: isCrit ? 'CRIT' : 'ALERT',
+      accent: isCrit ? '#f87171' : '#fb923c',
+    });
+  }
+
+  const assetStatusRank: Record<string, number> = { DOWN: 0, MAINTENANCE: 1, DEGRADED: 2 };
+  const flaggedAssets = assets
+    .filter((a) => a.operationalStatus && a.operationalStatus !== 'OPERATIONAL' && a.operationalStatus !== 'RETIRED')
+    .sort(
+      (a, b) =>
+        (assetStatusRank[a.operationalStatus] ?? 9) -
+        (assetStatusRank[b.operationalStatus] ?? 9)
+    );
+  for (const a of flaggedAssets) {
+    const isDown = a.operationalStatus === 'DOWN';
+    const isMaint = a.operationalStatus === 'MAINTENANCE';
+    urgentPool.push({
+      title: (a.equipmentName || a.model || a.assetCode || 'Unnamed Asset').trim(),
+      meta: `${a.assetCode || 'No code'} · ${(a.branchLocation || 'Unassigned').trim()}${
+        a.assignedTo ? ` · ${a.assignedTo.trim()}` : ''
+      }`,
+      tag: isDown ? 'DOWN' : isMaint ? 'MAINT' : 'DEGR',
+      accent: isDown ? '#f87171' : isMaint ? '#fbbf24' : '#fb923c',
+    });
+  }
+
+  const lowParts = parts
+    .filter((p) => Boolean(p.isUrgent) || Number(p.stockLeft ?? 0) <= 2)
+    .sort((a, b) => Number(b.isUrgent) - Number(a.isUrgent) || (a.stockLeft ?? 0) - (b.stockLeft ?? 0));
+  for (const p of lowParts) {
+    const out = Number(p.stockLeft ?? 0) <= 0;
+    urgentPool.push({
+      title: (p.item || p.description || 'Spare Part').trim(),
+      meta: `Stock ${p.stockLeft ?? 0} · Req ${p.requestQuantity ?? 1}${p.type ? ` · ${p.type}` : ''}`,
+      tag: out ? 'OUT' : 'PART',
+      accent: out ? '#f87171' : '#fbbf24',
+    });
+  }
+
+  const isDateInMonth = (val?: string) => Boolean(val && val.trim().startsWith(curMonthPrefix));
+  const isOverdueDate = (val?: string) =>
+    Boolean(val && /^\d{4}-\d{2}-\d{2}/.test(val.trim()) && val.trim().slice(0, 10) < todayIso);
+
+  const pendingTasks = tasks
+    .filter((t) => t.status !== 'Done')
+    .sort((a, b) => {
+      const rank = (t: typeof a) => {
+        if (isOverdueDate(t.scheduledDate)) return 0;
+        if (isDateInMonth(t.scheduledDate)) return 1;
+        if (t.quarter === currentQuarter && (!t.year || t.year === curYear)) return 2;
+        return 3;
+      };
+      const rDiff = rank(a) - rank(b);
+      if (rDiff !== 0) return rDiff;
+      return (a.scheduledDate || '9999-99-99').localeCompare(b.scheduledDate || '9999-99-99');
+    });
+
+  const pmPool: MonthlyPriorityEntry[] = pendingTasks.map((t) => {
+    const overdue = isOverdueDate(t.scheduledDate);
+    const inMonth = isDateInMonth(t.scheduledDate);
+    return {
+      title: (t.equipmentName || t.assetCode || 'Scheduled PM').trim(),
+      meta: `${(t.branchLocation || 'Unassigned').trim()} · ${
+        t.scheduledDate ? t.scheduledDate.slice(0, 10) : `${t.quarter} ${t.year || curYear}`
+      } · ${t.technician || 'IT'}`,
+      tag: overdue ? 'LATE' : inMonth ? 'DUE' : t.quarter || 'PM',
+      accent: overdue ? '#f87171' : inMonth ? '#fbbf24' : '#38bdf8',
+    };
+  });
+
+  const monthScopedTasks = tasks.filter(
+    (t) => isDateInMonth(t.scheduledDate) || isDateInMonth(t.actualDate)
+  );
+  const quarterScopedTasks = tasks.filter(
+    (t) => t.quarter === currentQuarter && (!t.year || t.year === curYear)
+  );
+  let pmScopeLabel = 'MONTH';
+  let scopedTasks = monthScopedTasks;
+  if (monthScopedTasks.length === 0 && quarterScopedTasks.length > 0) {
+    pmScopeLabel = currentQuarter;
+    scopedTasks = quarterScopedTasks;
+  } else if (monthScopedTasks.length === 0) {
+    pmScopeLabel = 'OVERALL';
+    scopedTasks = tasks;
+  }
+  const monthPmTotal = scopedTasks.length;
+  const monthPmDone = scopedTasks.filter((t) => t.status === 'Done').length;
+  const monthOrOverduePending = pendingTasks.filter(
+    (t) => isOverdueDate(t.scheduledDate) || isDateInMonth(t.scheduledDate)
+  ).length;
+  const pmDueTotal =
+    monthOrOverduePending > 0
+      ? monthOrOverduePending
+      : Math.max(0, monthPmTotal - monthPmDone) || pendingTasks.length;
+
+  const sortedNotes = [...itNotes].sort((a, b) => {
+    const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+    if (pinDiff !== 0) return pinDiff;
+    const aMonthHit = monthRegex.test(`${a.title} ${a.content}`) ? 1 : 0;
+    const bMonthHit = monthRegex.test(`${b.title} ${b.content}`) ? 1 : 0;
+    if (bMonthHit !== aMonthHit) return bMonthHit - aMonthHit;
+    const aCur = isDateInMonth(a.updatedAt) || isDateInMonth(a.createdAt) ? 1 : 0;
+    const bCur = isDateInMonth(b.updatedAt) || isDateInMonth(b.createdAt) ? 1 : 0;
+    if (bCur !== aCur) return bCur - aCur;
+    return (b.updatedAt || b.createdAt || '').localeCompare(a.updatedAt || a.createdAt || '');
+  });
+
+  const noteEntries: MonthlyPriorityEntry[] = sortedNotes.map((n) => {
+    const mentionsMonth = monthRegex.test(`${n.title} ${n.content}`);
+    return {
+      title: (n.title || n.content || 'IT Note').trim(),
+      meta: `${(n.branchLocation || 'All Branches').trim()} · ${n.category}${
+        n.author ? ` · ${n.author}` : ''
+      }`,
+      tag: n.pinned ? 'PIN' : mentionsMonth ? shortMonthName.toUpperCase() : 'NOTE',
+      accent: n.pinned ? '#fbbf24' : mentionsMonth ? '#34d399' : '#c084fc',
+    };
+  });
+
+  const openTicketEntries: MonthlyPriorityEntry[] = tickets
+    .filter((tk) => {
+      const st = String(tk.status || '').toLowerCase();
+      return st !== 'done' && st !== 'resolved' && st !== 'closed';
+    })
+    .sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.ticketNo ?? 0) - (a.ticketNo ?? 0))
+    .map((tk) => ({
+      title: (tk.description || tk.natureOfWork || `Ticket #${tk.ticketNo}`).trim(),
+      meta: `#${tk.ticketNo} · ${(tk.branchLocation || 'Unassigned').trim()} · ${
+        tk.attendedBy || tk.status || 'Open'
+      }`,
+      tag: 'TKT',
+      accent: '#38bdf8',
+    }));
+
+  // Surface top pinned/monthly notes alongside active open tickets
+  const primaryNotes = noteEntries.slice(0, 3);
+  const primaryTickets = openTicketEntries.slice(0, 3);
+  const combinedNotesTickets = [
+    ...primaryNotes,
+    ...primaryTickets,
+    ...noteEntries.slice(3),
+    ...openTicketEntries.slice(3),
+  ].slice(0, 5);
+
+  const monthlyPriorities: MonthlyPrioritySummary = {
+    monthLabel: `${fullMonthName.toUpperCase()} ${curYear}`,
+    quarterLabel: `${currentQuarter} ${curYear}`,
+    daysRemaining,
+    urgentTotal: urgentPool.length,
+    urgentItems: urgentPool.slice(0, 5),
+    pmDueTotal,
+    pmScopeLabel,
+    monthPmDone,
+    monthPmTotal,
+    pmItems: pmPool.slice(0, 5),
+    notesAndTicketsTotal: noteEntries.length + openTicketEntries.length,
+    ticketAndNoteItems: combinedNotesTickets,
+  };
+
   return {
     hasDb,
     totalAssets: assets.length,
@@ -211,6 +417,7 @@ export function computeOfficeWallMetrics(
     syncStatus: monitorState?.lastSyncStatus ?? 'idle',
     snapshots,
     calendarEvents,
+    monthlyPriorities,
   };
 }
 
@@ -1578,10 +1785,258 @@ function drawNetworkTopologyWallboard(
   );
 }
 
+function drawMonthlyPriorityWallboard(
+  canvas: HTMLCanvasElement,
+  m: OfficeWallMetrics
+) {
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  const w = canvas.width;
+  const h = canvas.height;
+  const mp = m.monthlyPriorities;
+  const headerAccent = mp.urgentTotal > 0 ? '#f59e0b' : '#10b981';
+
+  drawScreenBackdrop(ctx, w, h, headerAccent);
+
+  // Header band
+  ctx.textBaseline = 'alphabetic';
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#fbbf24';
+  ctx.font = '700 11px monospace';
+  ctx.fillText('TRISTELLAR IT OPS · MONTHLY PRIORITY WALL', 28, 38);
+
+  ctx.fillStyle = '#f8fafc';
+  ctx.font = '800 28px system-ui, -apple-system, sans-serif';
+  ctx.fillText(mp.monthLabel, 28, 70);
+  const monthWidth = ctx.measureText(mp.monthLabel).width;
+
+  ctx.fillStyle = '#94a3b8';
+  ctx.font = '600 13px monospace';
+  ctx.fillText(
+    `·  ${mp.quarterLabel}  ·  ${mp.daysRemaining}D LEFT`,
+    40 + monthWidth,
+    68
+  );
+
+  // Unboxed right-aligned KPI summary with subtle hairline separators
+  const stats = [
+    {
+      label: 'URGENT',
+      value: String(mp.urgentTotal),
+      color: mp.urgentTotal > 0 ? '#f87171' : '#34d399',
+      x: w - 270,
+    },
+    {
+      label: 'PM OPEN',
+      value: String(mp.pmDueTotal),
+      color: mp.pmDueTotal > 0 ? '#fbbf24' : '#34d399',
+      x: w - 166,
+    },
+    {
+      label: 'NOTES & TKTS',
+      value: String(mp.notesAndTicketsTotal),
+      color: '#38bdf8',
+      x: w - 28,
+    },
+  ];
+  for (let i = 0; i < stats.length; i += 1) {
+    const s = stats[i];
+    ctx.textAlign = 'right';
+    ctx.fillStyle = s.color;
+    ctx.font = '800 24px monospace';
+    ctx.fillText(s.value, s.x, 58);
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '700 10px monospace';
+    ctx.fillText(s.label, s.x, 73);
+    if (i < stats.length - 1) {
+      ctx.fillStyle = 'rgba(71, 85, 105, 0.55)';
+      ctx.fillRect(s.x + 16, 36, 1, 38);
+    }
+  }
+  ctx.textAlign = 'left';
+
+  // Header divider hairline
+  ctx.fillStyle = 'rgba(71, 85, 105, 0.7)';
+  ctx.fillRect(26, 88, w - 52, 1);
+
+  // Three equal priority columns
+  const cols: Array<{
+    index: string;
+    title: string;
+    total: number;
+    accent: string;
+    items: MonthlyPriorityEntry[];
+    emptyText: string;
+  }> = [
+    {
+      index: '01',
+      title: 'URGENT & BLOCKERS',
+      total: mp.urgentTotal,
+      accent: mp.urgentTotal > 0 ? '#f87171' : '#34d399',
+      items: mp.urgentItems,
+      emptyText: 'All clear — no urgent outages or low stock',
+    },
+    {
+      index: '02',
+      title: 'MONTHLY PM & AUDITS',
+      total: mp.pmDueTotal,
+      accent: '#fbbf24',
+      items: mp.pmItems,
+      emptyText: 'All scheduled maintenance completed',
+    },
+    {
+      index: '03',
+      title: 'NOTES & OPEN TICKETS',
+      total: mp.notesAndTicketsTotal,
+      accent: '#38bdf8',
+      items: mp.ticketAndNoteItems,
+      emptyText: 'No pinned IT notes or open tickets',
+    },
+  ];
+
+  const padX = 26;
+  const colGap = 16;
+  const colW = (w - padX * 2 - colGap * 2) / 3;
+  const colY = 104;
+  const colH = 400;
+  const headerH = 44;
+
+  cols.forEach((col, cIdx) => {
+    const cx = padX + cIdx * (colW + colGap);
+
+    drawRoundedRect(ctx, cx, colY, colW, colH, 10);
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.8)';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(51, 65, 85, 0.85)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    // Fine top edge indicator inside column
+    ctx.fillStyle = col.accent;
+    ctx.fillRect(cx + 12, colY, colW - 24, 2);
+
+    // Column heading
+    ctx.fillStyle = col.accent;
+    ctx.font = '800 12px monospace';
+    ctx.fillText(col.index, cx + 14, colY + 28);
+
+    ctx.fillStyle = '#f1f5f9';
+    ctx.font = '700 12px monospace';
+    ctx.fillText(col.title, cx + 38, colY + 28);
+
+    ctx.textAlign = 'right';
+    ctx.fillStyle = col.total > 0 ? col.accent : '#64748b';
+    ctx.font = '700 13px monospace';
+    ctx.fillText(String(col.total), cx + colW - 14, colY + 28);
+    ctx.textAlign = 'left';
+
+    ctx.fillStyle = 'rgba(51, 65, 85, 0.75)';
+    ctx.fillRect(cx + 12, colY + headerH, colW - 24, 1);
+
+    if (col.items.length === 0) {
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#64748b';
+      ctx.font = '500 12px system-ui, -apple-system, sans-serif';
+      ctx.fillText(fitText(ctx, col.emptyText, colW - 36), cx + colW / 2, colY + headerH + 150);
+      ctx.textAlign = 'left';
+      return;
+    }
+
+    const rowH = 65;
+    col.items.forEach((item, rIdx) => {
+      const ry = colY + headerH + 8 + rIdx * rowH;
+
+      // Right-aligned inline priority tag
+      ctx.font = '700 10px monospace';
+      const tagW = ctx.measureText(item.tag).width;
+      ctx.textAlign = 'right';
+      ctx.fillStyle = item.accent;
+      ctx.fillText(item.tag, cx + colW - 14, ry + 21);
+      ctx.textAlign = 'left';
+
+      // Item title
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = '600 13px system-ui, -apple-system, sans-serif';
+      const maxTitleW = colW - 36 - tagW;
+      ctx.fillText(fitText(ctx, item.title, maxTitleW), cx + 14, ry + 22);
+
+      // Quiet metadata line
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '400 11px system-ui, -apple-system, sans-serif';
+      ctx.fillText(fitText(ctx, item.meta, colW - 28), cx + 14, ry + 42);
+
+      if (rIdx < col.items.length - 1) {
+        ctx.fillStyle = 'rgba(51, 65, 85, 0.45)';
+        ctx.fillRect(cx + 14, ry + rowH - 3, colW - 28, 1);
+      }
+    });
+
+    if (col.total > col.items.length) {
+      ctx.fillStyle = '#64748b';
+      ctx.font = '600 10px monospace';
+      ctx.fillText(
+        `+${col.total - col.items.length} MORE IN CMMS`,
+        cx + 14,
+        colY + colH - 12
+      );
+    }
+  });
+
+  // Footer progress strip
+  const footY = 518;
+  const footH = 34;
+  drawRoundedRect(ctx, padX, footY, w - padX * 2, footH, 7);
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(51, 65, 85, 0.85)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  const pmPct =
+    mp.monthPmTotal > 0 ? Math.round((mp.monthPmDone / mp.monthPmTotal) * 100) : 0;
+
+  ctx.fillStyle = '#e2e8f0';
+  ctx.font = '700 11px monospace';
+  ctx.fillText(
+    `${mp.pmScopeLabel} PM PROGRESS  ${pmPct}%  (${mp.monthPmDone}/${mp.monthPmTotal})`,
+    padX + 14,
+    footY + 21
+  );
+
+  const barX = 326;
+  const barY = footY + 13;
+  const barW = 310;
+  const barH = 8;
+  drawRoundedRect(ctx, barX, barY, barW, barH, 4);
+  ctx.fillStyle = 'rgba(30, 41, 59, 0.95)';
+  ctx.fill();
+
+  const fillW = Math.round((barW * Math.min(100, Math.max(0, pmPct))) / 100);
+  if (fillW > 0) {
+    drawRoundedRect(ctx, barX, barY, Math.max(8, fillW), barH, 4);
+    const barGrad = ctx.createLinearGradient(barX, 0, barX + barW, 0);
+    barGrad.addColorStop(0, '#f59e0b');
+    barGrad.addColorStop(1, '#10b981');
+    ctx.fillStyle = barGrad;
+    ctx.fill();
+  }
+
+  ctx.textAlign = 'right';
+  ctx.fillStyle = '#94a3b8';
+  ctx.font = '600 10px monospace';
+  ctx.fillText(
+    'CLICK TO INSPECT · PIN IT NOTES TO FEATURE HERE',
+    w - padX - 14,
+    footY + 21
+  );
+  ctx.textAlign = 'left';
+}
+
 export type WallboardScreenId =
   | 'north-main'
   | 'north-infra'
   | 'north-topology'
+  | 'west-priority'
   | 'west-triage'
   | 'west-calendar';
 
@@ -1589,6 +2044,7 @@ export type WallboardCameraPresetId =
   | 'wallmain'
   | 'wallinfra'
   | 'wallnetwork'
+  | 'wallpriority'
   | 'walltriage'
   | 'wallcalendar';
 
@@ -1638,6 +2094,16 @@ export const WALLBOARD_VIEWS: WallboardViewMeta[] = [
     moduleSubTab: 'wifi',
   },
   {
+    id: 'west-priority',
+    presetId: 'wallpriority',
+    shortLabel: 'Priority Wall',
+    title: 'Monthly Priority Wall',
+    subtitle: 'Urgent blockers, pending monthly PM tasks, pinned IT notes, and open tickets',
+    canvasWidth: 1024,
+    canvasHeight: 576,
+    moduleTarget: 'calendar',
+  },
+  {
     id: 'west-triage',
     presetId: 'walltriage',
     shortLabel: 'Triage Alerts',
@@ -1672,6 +2138,8 @@ export function renderWallboardCanvas(
     drawInfraWifiWallboard(canvas, metrics);
   } else if (id === 'north-topology') {
     drawNetworkTopologyWallboard(canvas, metrics, nowMs);
+  } else if (id === 'west-priority') {
+    drawMonthlyPriorityWallboard(canvas, metrics);
   } else if (id === 'west-triage') {
     drawTriageAlertsWallboard(canvas, metrics);
   } else {
@@ -1746,6 +2214,17 @@ export function createWallDashboardAssembly(
       accentHex: 0x10b981,
       animated: true,
       draw: drawNetworkTopologyWallboard,
+    },
+    {
+      id: 'west-priority',
+      width: 2.94,
+      height: 1.66,
+      canvasWidth: 1024,
+      canvasHeight: 576,
+      position: [-9.92, 2.34, -5.12],
+      rotationY: Math.PI / 2,
+      accentHex: 0xf59e0b,
+      draw: drawMonthlyPriorityWallboard,
     },
     {
       id: 'west-triage',
@@ -1925,6 +2404,15 @@ export function createWallDashboardAssembly(
         if (mon.spec.id === 'west-triage') {
           mon.ledMat.color.setHex(
             metrics.unacknowledgedAlerts > 0 ? 0xf97316 : 0x10b981
+          );
+        } else if (mon.spec.id === 'west-priority') {
+          const mp = metrics.monthlyPriorities;
+          mon.ledMat.color.setHex(
+            mp.urgentTotal > 0
+              ? 0xef4444
+              : mp.pmDueTotal > 0 || mp.notesAndTicketsTotal > 0
+              ? 0xf59e0b
+              : 0x10b981
           );
         }
       }

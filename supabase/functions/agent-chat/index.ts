@@ -1571,17 +1571,21 @@ Deno.serve(async (req: Request) => {
       attachments?: unknown;
     };
 
-    const ALLOWED_CHAT_MODELS = [
-      'gemini-4-hydrogen',
-      'gemini-3.1-flash-lite',
+    const DEFAULT_FAST_MODEL = 'gemini-3.5-flash-lite';
+    const FALLBACK_MODELS = [
+      'gemini-3.5-flash-lite',
       'gemini-2.5-flash',
+      'gemini-4-hydrogen',
     ] as const;
+    const ALLOWED_CHAT_MODELS = [...FALLBACK_MODELS] as const;
     const requestedModelRaw = typeof body.model === 'string' ? body.model.trim() : '';
+    const mappedModelRaw =
+      requestedModelRaw === 'gemini-3.1-flash-lite' ? DEFAULT_FAST_MODEL : requestedModelRaw;
     const selectedModel = ALLOWED_CHAT_MODELS.includes(
-      requestedModelRaw as (typeof ALLOWED_CHAT_MODELS)[number]
+      mappedModelRaw as (typeof ALLOWED_CHAT_MODELS)[number]
     )
-      ? requestedModelRaw
-      : 'gemini-3.1-flash-lite';
+      ? mappedModelRaw
+      : DEFAULT_FAST_MODEL;
 
     const rawAgent = String(body.agentId || body.agent || 'all').trim() as AgentChatId;
     const agentId: AgentChatId = Object.prototype.hasOwnProperty.call(AGENT_PERSONAS, rawAgent)
@@ -1777,70 +1781,83 @@ Deno.serve(async (req: Request) => {
       checksRun: string[];
     } | undefined;
 
+    const TURN_DEADLINE_MS = 38_000;
+    const STEP_TIMEOUT_MS = 14_000;
     const llmStartedAt = Date.now();
-    for (let step = 0; step < 6; step++) {
+    const remainingBudgetMs = () => TURN_DEADLINE_MS - (Date.now() - llmStartedAt);
+    const thinkingFor = (m: string) =>
+      m === 'gemini-3.5-flash-lite'
+        ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
+        : m === 'gemini-4-hydrogen'
+        ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+        : {};
+    const callEdgeModel = (
+      m: string,
+      callContents: Content[],
+      includeTools: boolean,
+      capMs = STEP_TIMEOUT_MS
+    ) => {
+      const budget = Math.max(2000, Math.min(capMs, remainingBudgetMs()));
+      modelUsed = m;
+      return ai.models.generateContent({
+        model: m,
+        contents: callContents,
+        config: {
+          systemInstruction,
+          ...(includeTools ? { tools: activeTools } : {}),
+          abortSignal: AbortSignal.timeout(budget),
+          ...thinkingFor(m),
+        },
+      });
+    };
+
+    for (let step = 0; step < 5; step++) {
+      if (remainingBudgetMs() <= 2000) break;
       stepsExecuted = step + 1;
       const useFastFallbackDirectly =
         selectedModel === 'gemini-4-hydrogen' && Date.now() < primaryModelCooldownUntil;
-      const targetModel = useFastFallbackDirectly ? 'gemini-3.1-flash-lite' : selectedModel;
-      modelUsed = targetModel;
+      const firstModel = useFastFallbackDirectly ? DEFAULT_FAST_MODEL : selectedModel;
+      const candidateChain = Array.from(new Set([firstModel, ...FALLBACK_MODELS]));
+
       let stepResponse;
-      if (targetModel !== 'gemini-4-hydrogen') {
+      let lastStepErr: unknown;
+      for (let ci = 0; ci < candidateChain.length; ci++) {
+        const candidate = candidateChain[ci];
+        if (remainingBudgetMs() <= 2000) break;
         try {
-          stepResponse = await ai.models.generateContent({
-            model: targetModel,
-            contents,
-            config: { systemInstruction, tools: activeTools },
-          });
-        } catch (explicitErr) {
-          if (targetModel === 'gemini-3.1-flash-lite') throw explicitErr;
-          const errMsg = explicitErr instanceof Error ? explicitErr.message : 'Selected model failed.';
+          stepResponse = await callEdgeModel(
+            candidate,
+            ci === 0 ? contents : contents.slice(-4),
+            true,
+            STEP_TIMEOUT_MS
+          );
+          if (ci > 0 && !serverSelfRepair) {
+            const origMsg = lastStepErr instanceof Error ? lastStepErr.message : 'Primary model slow or unavailable.';
+            serverSelfRepair = {
+              repaired: true,
+              errorCategory: 'transient_model',
+              originalError: origMsg,
+              diagnosis: 'Primary model turn timed out or was under high demand.',
+              fixApplied: `Switched to ${candidate} for a faster response.`,
+              checksRun: [`Routed turn to ${candidate}`],
+            };
+          }
+          break;
+        } catch (err) {
+          lastStepErr = err;
+          const errMsg = err instanceof Error ? err.message : 'Model step failed.';
           const lower = errMsg.toLowerCase();
           if (lower.includes('429') || lower.includes('quota') || lower.includes('resource_exhausted') || lower.includes('api key')) {
-            throw explicitErr;
+            throw err;
           }
-          modelUsed = 'gemini-3.1-flash-lite';
-          stepResponse = await ai.models.generateContent({
-            model: 'gemini-3.1-flash-lite',
-            contents: contents.slice(-4),
-            config: { systemInstruction, tools: activeTools },
-          });
-        }
-      } else {
-        try {
-          stepResponse = await ai.models.generateContent({
-            model: 'gemini-4-hydrogen',
-            contents,
-            config: {
-              systemInstruction,
-              tools: activeTools,
-              abortSignal: AbortSignal.timeout(15000),
-              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            },
-          });
-        } catch (primaryErr) {
-          const primaryMsg = primaryErr instanceof Error ? primaryErr.message : 'Primary model step failed.';
-          const lowerPrimary = primaryMsg.toLowerCase();
-          if (lowerPrimary.includes('429') || lowerPrimary.includes('quota') || lowerPrimary.includes('resource_exhausted') || lowerPrimary.includes('api key')) {
-            throw primaryErr;
+          if (candidate === 'gemini-4-hydrogen') {
+            primaryModelCooldownUntil = Date.now() + PRIMARY_MODEL_COOLDOWN_MS;
           }
-          primaryModelCooldownUntil = Date.now() + PRIMARY_MODEL_COOLDOWN_MS;
-          const trimmedContents = contents.slice(-4);
-          modelUsed = 'gemini-3.1-flash-lite';
-          stepResponse = await ai.models.generateContent({
-            model: 'gemini-3.1-flash-lite',
-            contents: trimmedContents,
-            config: { systemInstruction, tools: activeTools },
-          });
-          serverSelfRepair = {
-            repaired: true,
-            errorCategory: 'transient_model',
-            originalError: primaryMsg,
-            diagnosis: 'Primary model turn unavailable; switched this worker to gemini-3.1-flash-lite.',
-            fixApplied: 'Switched to gemini-3.1-flash-lite and cached fast routing for subsequent turns.',
-            checksRun: ['Routed to gemini-3.1-flash-lite with fast cooldown cache'],
-          };
         }
+      }
+      if (!stepResponse) {
+        if (executedActions.length > 0) break;
+        throw lastStepErr ?? new Error('Agent timed out waiting for AI model.');
       }
 
       const modelContent = stepResponse.candidates?.[0]?.content;
@@ -1848,26 +1865,13 @@ Deno.serve(async (req: Request) => {
 
       if (functionCalls.length === 0) {
         finalResponseText = (stepResponse.text || '').trim();
-        if (!finalResponseText) {
+        if (!finalResponseText && remainingBudgetMs() > 3500) {
           const altModel =
-            modelUsed === 'gemini-3.1-flash-lite'
-              ? 'gemini-4-hydrogen'
-              : 'gemini-3.1-flash-lite';
+            FALLBACK_MODELS.find((m) => m !== modelUsed) || 'gemini-2.5-flash';
 
           if (step === 0) {
             try {
-              modelUsed = altModel;
-              const altToolRes = await ai.models.generateContent({
-                model: altModel,
-                contents,
-                config: {
-                  systemInstruction,
-                  tools: activeTools,
-                  ...(altModel === 'gemini-4-hydrogen'
-                    ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-                    : {}),
-                },
-              });
+              const altToolRes = await callEdgeModel(altModel, contents, true, 10_000);
               const altCalls = altToolRes.functionCalls ?? [];
               if (altCalls.length > 0) {
                 const altContent = altToolRes.candidates?.[0]?.content;
@@ -1934,23 +1938,12 @@ Deno.serve(async (req: Request) => {
                   ]
                 : []),
             ];
-            for (const candidateModel of [altModel, selectedModel]) {
+            if (remainingBudgetMs() > 3000) {
               try {
-                modelUsed = candidateModel;
-                const fallbackRes = await ai.models.generateContent({
-                  model: candidateModel,
-                  contents: directPromptContents,
-                  config: {
-                    systemInstruction,
-                    ...(candidateModel === 'gemini-4-hydrogen'
-                      ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-                      : {}),
-                  },
-                });
+                const fallbackRes = await callEdgeModel(altModel, directPromptContents, false, 10_000);
                 finalResponseText = (fallbackRes.text || '').trim();
-                if (finalResponseText) break;
               } catch {
-                // ignore and try next
+                // ignore
               }
             }
           }
@@ -2007,31 +2000,23 @@ Deno.serve(async (req: Request) => {
     }
     const llmMs = Date.now() - llmStartedAt;
 
-    if (!finalResponseText.trim() && stepsExecuted >= 6) {
-      for (const candidateModel of ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'] as const) {
-        try {
-          modelUsed = candidateModel;
-          const wrapUpRes = await ai.models.generateContent({
-            model: candidateModel,
-            contents: [
-              ...contents,
-              {
-                role: 'user',
-                parts: [{ text: 'Summarize your findings and completed actions clearly for the operator.' }],
-              },
-            ],
-            config: {
-              systemInstruction,
-              ...(candidateModel === 'gemini-4-hydrogen'
-                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-                : {}),
+    if (!finalResponseText.trim() && executedActions.length > 0 && remainingBudgetMs() > 3500) {
+      try {
+        const wrapUpRes = await callEdgeModel(
+          DEFAULT_FAST_MODEL,
+          [
+            ...contents,
+            {
+              role: 'user',
+              parts: [{ text: 'Summarize your findings and completed actions concisely for the operator.' }],
             },
-          });
-          finalResponseText = (wrapUpRes.text || '').trim();
-          if (finalResponseText) break;
-        } catch {
-          // ignore
-        }
+          ],
+          false,
+          8_000
+        );
+        finalResponseText = (wrapUpRes.text || '').trim();
+      } catch {
+        // ignore and fall back to executedActions bullet list
       }
     }
 

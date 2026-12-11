@@ -205,7 +205,7 @@ export const AgentChatDrawer: React.FC<AgentChatDrawerProps> = ({
   onReplyCompleted,
   onWaveMascot,
 }) => {
-  const [selectedModel, setSelectedModel] = useState<AgentModelId>('gemini-3.1-flash-lite');
+  const [selectedModel, setSelectedModel] = useState<AgentModelId>('gemini-3.5-flash-lite');
   const [allowWriteActions, setAllowWriteActions] = useState(true);
   const [threads, setThreads] = useState<Partial<Record<AgentChatId, AgentChatMessage[]>>>({});
   const [draft, setDraft] = useState('');
@@ -230,6 +230,17 @@ export const AgentChatDrawer: React.FC<AgentChatDrawerProps> = ({
   const mascotVideoRef = useRef<HTMLVideoElement | null>(null);
   const mascotWaveTimerRef = useRef<number | null>(null);
   const lastHandledAutoIdRef = useRef<number>(0);
+  const requestAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      requestAbortRef.current?.abort();
+    };
+  }, []);
+
+  const handleCancelSend = () => {
+    requestAbortRef.current?.abort();
+  };
 
   const triggerMascotWave = (durationMs = 4500, notifyOffice = false) => {
     setMascotWaving(true);
@@ -392,6 +403,10 @@ export const AgentChatDrawer: React.FC<AgentChatDrawerProps> = ({
     setSending(true);
     onTypingStateChange?.(targetAgent, true);
 
+    requestAbortRef.current?.abort();
+    const controller = new AbortController();
+    requestAbortRef.current = controller;
+
     try {
       const { response, repairResult } = await sendAgentChatMessageWithSelfRepair({
         agentId: targetAgent,
@@ -400,6 +415,7 @@ export const AgentChatDrawer: React.FC<AgentChatDrawerProps> = ({
         history: priorHistory,
         allowWriteActions,
         model: selectedModel,
+        signal: controller.signal,
         onRepairProgress: (statusText) => setRepairStatusText(statusText),
       });
 
@@ -449,6 +465,9 @@ export const AgentChatDrawer: React.FC<AgentChatDrawerProps> = ({
         priorHistory,
       });
     } finally {
+      if (requestAbortRef.current === controller) {
+        requestAbortRef.current = null;
+      }
       setRepairStatusText(null);
       setSending(false);
       onTypingStateChange?.(targetAgent, false);
@@ -830,11 +849,20 @@ export const AgentChatDrawer: React.FC<AgentChatDrawerProps> = ({
                     {repairStatusText || `${activeProfile.shortName} is thinking...`}
                   </span>
                 </div>
-                {elapsedMs > 0 && (
-                  <span className="font-mono tabular-nums text-[11px] text-slate-400 shrink-0">
-                    {(elapsedMs / 1000).toFixed(1)}s
-                  </span>
-                )}
+                <div className="flex items-center gap-2 shrink-0">
+                  {elapsedMs > 0 && (
+                    <span className="font-mono tabular-nums text-[11px] text-slate-400">
+                      {(elapsedMs / 1000).toFixed(1)}s
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleCancelSend}
+                    className="px-2 py-0.5 rounded border border-slate-700 bg-slate-800 hover:bg-slate-700 text-[10px] font-medium text-slate-200 transition-colors"
+                  >
+                    Stop
+                  </button>
+                </div>
               </div>
             )}
 

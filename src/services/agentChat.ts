@@ -128,19 +128,35 @@ export const AGENT_CHAT_PROFILES: AgentChatProfile[] = [
 ];
 
 export type AgentModelId =
-  | 'gemini-4-hydrogen'
-  | 'gemini-3.1-flash-lite'
-  | 'gemini-2.5-flash';
+  | 'gemini-3.5-flash-lite'
+  | 'gemini-2.5-flash'
+  | 'gemini-4-hydrogen';
 
 export const AGENT_MODEL_OPTIONS: Array<{
   id: AgentModelId;
   label: string;
   hint: string;
 }> = [
-  { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash Lite', hint: 'Fast' },
-  { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', hint: 'Reasoning' },
+  { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite', hint: 'Fast' },
   { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', hint: 'Standard' },
+  { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', hint: 'Reasoning' },
 ];
+
+const AGENT_REQUEST_TIMEOUT_MS = 45_000;
+
+export class AgentRequestCancelledError extends Error {
+  constructor() {
+    super('Request cancelled.');
+    this.name = 'AgentRequestCancelledError';
+  }
+}
+
+class AgentRequestTimeoutError extends Error {
+  constructor(seconds: number) {
+    super(`Agent took longer than ${seconds}s to respond. Please retry or switch models.`);
+    this.name = 'AgentRequestTimeoutError';
+  }
+}
 
 export function getAgentChatProfile(agentId: AgentChatId): AgentChatProfile {
   return (
@@ -190,10 +206,14 @@ async function invokeAgentChatEdgeFunction(params: {
   allowWriteActions: boolean;
   model?: AgentModelId;
   attachments?: Array<{ name: string; mimeType: string; dataBase64: string }>;
+  signal?: AbortSignal;
 }): Promise<AgentChatResponse> {
+  if (params.signal?.aborted) throw new AgentRequestCancelledError();
   const edgeStartedAt = performance.now();
   const supabase = getSupabaseClient();
-  const { data, error } = await supabase.functions.invoke('agent-chat', {
+  let timerId: number | null = null;
+  let onAbort: (() => void) | null = null;
+  const invokePromise = supabase.functions.invoke('agent-chat', {
     body: {
       agentId: params.agentId,
       agent: params.agentId,
@@ -206,6 +226,23 @@ async function invokeAgentChatEdgeFunction(params: {
         : {}),
     },
   });
+  const guardPromise = new Promise<never>((_, reject) => {
+    timerId = window.setTimeout(() => {
+      reject(new AgentRequestTimeoutError(Math.round(AGENT_REQUEST_TIMEOUT_MS / 1000)));
+    }, AGENT_REQUEST_TIMEOUT_MS);
+    onAbort = () => reject(new AgentRequestCancelledError());
+    params.signal?.addEventListener('abort', onAbort, { once: true });
+  });
+  let data: unknown;
+  let error: unknown;
+  try {
+    const result = await Promise.race([invokePromise, guardPromise]);
+    data = result.data;
+    error = result.error;
+  } finally {
+    if (timerId !== null) window.clearTimeout(timerId);
+    if (onAbort && params.signal) params.signal.removeEventListener('abort', onAbort);
+  }
 
   if (error) {
     const detail = await extractEdgeFunctionErrorMessage(error);
@@ -254,6 +291,7 @@ export async function sendAgentChatMessage(params: {
   compactHistoryLimit?: number;
   model?: AgentModelId;
   attachments?: AgentChatAttachment[];
+  signal?: AbortSignal;
 }): Promise<AgentChatResponse> {
   const startedAt = performance.now();
   const supabase = getSupabaseClient();
@@ -294,9 +332,14 @@ export async function sendAgentChatMessage(params: {
         allowWriteActions,
         model: params.model,
         attachments: wireAttachments,
+        signal: params.signal,
       });
     } catch (edgeErr) {
-      if (edgeErr instanceof EdgeFunctionApplicationError) {
+      if (
+        edgeErr instanceof AgentRequestCancelledError ||
+        edgeErr instanceof AgentRequestTimeoutError ||
+        edgeErr instanceof EdgeFunctionApplicationError
+      ) {
         throw edgeErr;
       }
       const edgeMsg =
@@ -313,9 +356,19 @@ export async function sendAgentChatMessage(params: {
 
   let res: Response | null = null;
   for (const endpoint of candidates) {
+    if (params.signal?.aborted) throw new AgentRequestCancelledError();
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, AGENT_REQUEST_TIMEOUT_MS);
+    const onParentAbort = () => controller.abort();
+    params.signal?.addEventListener('abort', onParentAbort, { once: true });
     try {
       const attempt = await fetch(endpoint, {
         method: 'POST',
+        signal: controller.signal,
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${accessToken}`,
@@ -336,7 +389,16 @@ export async function sendAgentChatMessage(params: {
       }
       res = attempt;
     } catch {
+      if (params.signal?.aborted) {
+        throw new AgentRequestCancelledError();
+      }
+      if (timedOut) {
+        throw new AgentRequestTimeoutError(Math.round(AGENT_REQUEST_TIMEOUT_MS / 1000));
+      }
       // Network error; try next endpoint candidate
+    } finally {
+      window.clearTimeout(timer);
+      params.signal?.removeEventListener('abort', onParentAbort);
     }
   }
 
@@ -351,9 +413,14 @@ export async function sendAgentChatMessage(params: {
         allowWriteActions,
         model: params.model,
         attachments: wireAttachments,
+        signal: params.signal,
       });
     } catch (edgeErr) {
-      if (edgeErr instanceof EdgeFunctionApplicationError) {
+      if (
+        edgeErr instanceof AgentRequestCancelledError ||
+        edgeErr instanceof AgentRequestTimeoutError ||
+        edgeErr instanceof EdgeFunctionApplicationError
+      ) {
         throw edgeErr;
       }
       if (res && res.status >= 500) {
@@ -392,6 +459,7 @@ export async function sendAgentChatMessageWithSelfRepair(params: {
   allowWriteActions?: boolean;
   model?: AgentModelId;
   attachments?: AgentChatAttachment[];
+  signal?: AbortSignal;
   onRepairProgress?: (statusText: string) => void;
 }): Promise<{ response?: AgentChatResponse; repairResult?: SelfRepairResult }> {
   const overallStartedAt = performance.now();
@@ -399,6 +467,12 @@ export async function sendAgentChatMessageWithSelfRepair(params: {
     const response = await sendAgentChatMessage(params);
     return { response };
   } catch (err) {
+    if (err instanceof AgentRequestCancelledError || params.signal?.aborted) {
+      throw new AgentRequestCancelledError();
+    }
+    if (err instanceof AgentRequestTimeoutError) {
+      throw err;
+    }
     const rawError =
       err instanceof Error ? err.message : 'Unable to reach agent chat right now.';
     const repairResult = await runAgentSelfRepair({
@@ -410,6 +484,7 @@ export async function sendAgentChatMessageWithSelfRepair(params: {
           ...params,
           model: opts?.overrideModel ?? params.model,
           compactHistoryLimit: opts?.compactHistoryLimit,
+          signal: params.signal,
         }),
     });
     if (repairResult.repaired && repairResult.response) {

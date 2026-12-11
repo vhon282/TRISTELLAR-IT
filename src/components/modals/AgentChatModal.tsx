@@ -200,7 +200,7 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
   onDataMutated,
 }) => {
   const [selectedAgentId, setSelectedAgentId] = useState<AgentChatId>(initialAgentId);
-  const [selectedModel, setSelectedModel] = useState<AgentModelId>('gemini-3.1-flash-lite');
+  const [selectedModel, setSelectedModel] = useState<AgentModelId>('gemini-3.5-flash-lite');
   const [threads, setThreads] = useState<Partial<Record<AgentChatId, AgentChatMessage[]>>>(
     {}
   );

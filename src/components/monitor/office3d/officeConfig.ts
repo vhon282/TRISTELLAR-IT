@@ -13,7 +13,8 @@ export type CameraPresetId =
   | 'wallinfra'
   | 'walltriage'
   | 'wallcalendar'
-  | 'wallnetwork';
+  | 'wallnetwork'
+  | 'wallpriority';
 
 export type AgentActivityStatus =
   | 'Idle'
@@ -541,6 +542,12 @@ export const CAMERA_PRESETS: Record<Exclude<CameraPresetId, 'follow'>, CameraPre
     label: 'Network Wall',
     position: [1.72, 1.78, -2.42],
     target: [1.72, 1.62, -6.92],
+  },
+  wallpriority: {
+    id: 'wallpriority',
+    label: 'Priority Wall',
+    position: [-5.85, 2.32, -5.12],
+    target: [-9.92, 2.3, -5.12],
   },
 };
 

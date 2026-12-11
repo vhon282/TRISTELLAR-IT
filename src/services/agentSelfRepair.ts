@@ -163,7 +163,7 @@ export async function runAgentSelfRepair(params: {
   onProgress?: (statusText: string) => void;
   retryOperation: (opts?: {
     compactHistoryLimit?: number;
-    overrideModel?: 'gemini-4-hydrogen' | 'gemini-3.1-flash-lite';
+    overrideModel?: 'gemini-3.5-flash-lite' | 'gemini-2.5-flash' | 'gemini-4-hydrogen';
   }) => Promise<AgentChatResponse>;
 }): Promise<SelfRepairResult> {
   const { rawError, currentModel, onProgress, retryOperation } = params;
@@ -285,13 +285,15 @@ export async function runAgentSelfRepair(params: {
   // Strategy 3: Transient model demand / empty response -> switch model + backoff + compact history + retry
   if (analysis.category === 'transient_model' || analysis.category === 'tool_execution') {
     const alternateModel =
-      currentModel === 'gemini-4-hydrogen' ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen';
+      currentModel === 'gemini-3.5-flash-lite'
+        ? 'gemini-2.5-flash'
+        : 'gemini-3.5-flash-lite';
     onProgress?.(
       `Retrying with ${alternateModel} and compacted conversation context...`
     );
-    await new Promise((resolve) => window.setTimeout(resolve, 900));
+    await new Promise((resolve) => window.setTimeout(resolve, 300));
     checksRun.push(
-      `Switched to ${alternateModel}, applied 0.9s backoff, and compacted history to last 4 turns`
+      `Switched to ${alternateModel} and compacted history to last 4 turns`
     );
     try {
       const response = await retryOperation({
