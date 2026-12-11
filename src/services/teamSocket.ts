@@ -101,6 +101,36 @@ export function mergeItNote(prev: ItNote[], incoming: ItNote): ItNote[] {
   });
 }
 
+export function mergeItNoteLists(
+  base: ItNote[],
+  incoming: ItNote[],
+  excludedIds?: Set<string>
+): ItNote[] {
+  const byId = new Map<string, ItNote>();
+  const insert = (note: ItNote) => {
+    if (!note || !note.id || excludedIds?.has(note.id)) return;
+    const prev = byId.get(note.id);
+    if (!prev) {
+      byId.set(note.id, note);
+      return;
+    }
+    const prevMs = Date.parse(prev.updatedAt || prev.createdAt || '') || 0;
+    const nextMs = Date.parse(note.updatedAt || note.createdAt || '') || 0;
+    if (nextMs >= prevMs) {
+      byId.set(note.id, note);
+    }
+  };
+  base.forEach(insert);
+  incoming.forEach(insert);
+  return Array.from(byId.values()).sort((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    return (
+      (Date.parse(b.updatedAt || b.createdAt || '') || 0) -
+      (Date.parse(a.updatedAt || a.createdAt || '') || 0)
+    );
+  });
+}
+
 const CLIENT_ID_KEY = 'tristellar_team_client_id';
 const LOCAL_COLLAB_KEY = 'tristellar_team_collab_cache_v1';
 const TEAM_REALTIME_CHANNEL = 'tristellar-team-collab';
@@ -391,16 +421,23 @@ class TeamRealtimeClient {
           .order('updated_at', { ascending: false }),
       ]);
 
-      if (chatRes.error || noteRes.error) {
-        throw chatRes.error || noteRes.error;
+      const fallback = loadLocalTeamCache();
+      if (chatRes.error) {
+        console.warn('Unable to load team_chat_messages from Supabase; using cached chat:', chatRes.error.message);
       }
-
-      const messages = (chatRes.data ?? []).map((row) =>
-        mapRowToChatMessage(row as Record<string, unknown>)
-      );
-      const notes = (noteRes.data ?? []).map((row) =>
-        mapRowToItNote(row as Record<string, unknown>)
-      );
+      if (noteRes.error) {
+        console.warn('Unable to load it_notes from Supabase; using cached/snapshot notes:', noteRes.error.message);
+      }
+      const messages = chatRes.error
+        ? fallback.messages
+        : (chatRes.data ?? []).map((row) =>
+            mapRowToChatMessage(row as Record<string, unknown>)
+          );
+      const notes = noteRes.error
+        ? fallback.notes
+        : (noteRes.data ?? []).map((row) =>
+            mapRowToItNote(row as Record<string, unknown>)
+          );
       const result: LocalCollabCache = { messages, notes };
       saveLocalTeamCache(result);
       this.emitEvent({ type: 'team:init', messages, notes });

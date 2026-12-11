@@ -140,23 +140,29 @@ const HARDWARE_PHOTO_CATALOG: CatalogRule[] = [
     textPatterns: [/\bdell\b.*\b(monitor|e2\d{3}h|p2\d{3}h|u2\d{3}|lcd|ips)\b/i, /\be2222h\b/i],
   },
   {
-    id: 'a4tech-mouse',
-    photoPath: '/assets/hardware/a4tech-mouse.jpg',
-    label: 'A4Tech Wired Optical Mouse',
-    serialPatterns: [/J16576/i, /^OP-?720/i],
-    textPatterns: [/\ba4tech\b/i, /\bop-?720\b/i],
-  },
-  {
-    id: 'logitech-mouse',
-    photoPath: '/assets/hardware/logitech-mouse.jpg',
-    label: 'Logitech Optical Mouse',
-    textPatterns: [/\blogitech\b.*\bmouse\b/i, /\bb100\b/i, /\bm90\b/i],
+    id: 'hp-monitor',
+    photoPath: '/assets/hardware/hp-monitor.jpg',
+    label: 'HP LCD Monitor',
+    textPatterns: [/\bhp\b.*\b(monitor|p231|p22|elitedisplay|prodisplay|lcd)\b/i],
   },
   {
     id: 'wireless-mouse',
     photoPath: '/assets/hardware/wireless-mouse.jpg',
     label: 'Wireless Optical Mouse',
     textPatterns: [/\bwireless\b.*\bmouse\b/i],
+  },
+  {
+    id: 'a4tech-mouse',
+    photoPath: '/assets/hardware/a4tech-mouse.jpg',
+    label: 'A4Tech Wired Optical Mouse',
+    serialPatterns: [/J16576/i, /^OP-?720/i, /^OP-?330/i],
+    textPatterns: [/\ba4tech\b.*\b(mouse|op-?\d+)\b/i, /\bop-?720\b/i, /\bop-?330\b/i],
+  },
+  {
+    id: 'logitech-mouse',
+    photoPath: '/assets/hardware/logitech-mouse.jpg',
+    label: 'Logitech Optical Mouse',
+    textPatterns: [/\blogitech\b.*\bmouse\b/i, /\bb100\b/i, /\bm90\b/i],
   },
 ];
 

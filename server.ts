@@ -107,6 +107,22 @@ function isMissingRelationError(error: { code?: string; message?: string } | nul
   );
 }
 
+function normalizeAgentNoteCategory(raw: unknown): NoteCategory {
+  const key = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  switch (key) {
+    case 'runbook':
+      return 'Runbook';
+    case 'incident':
+      return 'Incident';
+    case 'maintenance':
+      return 'Maintenance';
+    case 'config':
+      return 'Config';
+    default:
+      return 'Handover';
+  }
+}
+
 function summarizeCmmsStateRow(row: Record<string, unknown>, changedAt: string): RawDeltaCandidate {
   const payload = (row.payload && typeof row.payload === 'object'
     ? row.payload
@@ -896,7 +912,27 @@ async function gatherAgentChatContext(
   }
 
   if (needComms) {
-    baseContext.teamHandoverNotes = Array.isArray(notesRes.data) ? notesRes.data : [];
+    const tableNotes = Array.isArray(notesRes.data) ? notesRes.data : [];
+    const snapshotNotes = Array.isArray(payload.itNotes)
+      ? (payload.itNotes as Record<string, unknown>[]).map((n) => ({
+          title: n.title,
+          category: n.category,
+          branch_location: n.branchLocation,
+          author: n.author,
+          pinned: Boolean(n.pinned),
+          updated_at: n.updatedAt || n.createdAt,
+        }))
+      : [];
+    const seenNoteKeys = new Set<string>();
+    const mergedNotes: Record<string, unknown>[] = [];
+    for (const note of [...tableNotes, ...snapshotNotes]) {
+      const k = `${String(note.title || '').toLowerCase()}::${String(note.updated_at || '')}`;
+      if (seenNoteKeys.has(k)) continue;
+      seenNoteKeys.add(k);
+      mergedNotes.push(note);
+      if (mergedNotes.length >= 16) break;
+    }
+    baseContext.teamHandoverNotes = mergedNotes;
     baseContext.recentTeamMessages = Array.isArray(chatRes.data) ? chatRes.data : [];
     baseContext.sampleAnydesk = anydeskEntries.slice(0, 10);
     baseContext.sampleCctv = cctvEntries.slice(0, 10);
@@ -2157,31 +2193,75 @@ async function executeAgentTool(params: {
     if (!title || !content) {
       return { ok: false, error: 'Both title and content are required to create an IT note.' };
     }
-    const category = VALID_NOTE_CATEGORIES.has(args.category as NoteCategory)
-      ? (args.category as NoteCategory)
-      : 'Handover';
+    const category = normalizeAgentNoteCategory(args.category);
     const branchLocation =
       typeof args.branchLocation === 'string' && args.branchLocation.trim()
-        ? args.branchLocation.trim()
+        ? args.branchLocation.trim().slice(0, 100)
         : 'All Branches';
+    const assetCode =
+      typeof args.assetCode === 'string' && args.assetCode.trim()
+        ? args.assetCode.trim().slice(0, 60)
+        : null;
     const pinned = args.pinned === true;
     const nowIso = new Date().toISOString();
     const noteId = `note-agent-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const author = operatorName || 'IT Operator';
 
-    const { error } = await client.from('it_notes').insert({
+    const noteRow = {
       id: noteId,
       title,
       content,
       category,
       branch_location: branchLocation,
-      asset_code: null,
-      author: operatorName || 'IT Operator',
+      asset_code: assetCode,
+      author,
       pinned,
       created_at: nowIso,
       updated_at: nowIso,
-    });
+    };
+
+    let storageTarget: 'it_notes' | 'cmms_state' = 'it_notes';
+    let { error } = await client.from('it_notes').insert(noteRow);
+
+    if (error && serviceRoleSupabase) {
+      // Operator session/worker auth was already verified before entering executeAgentTool.
+      const adminRes = await serviceRoleSupabase.from('it_notes').insert(noteRow);
+      error = adminRes.error;
+    }
+
     if (error) {
-      return { ok: false, error: `Failed to save IT note: ${error.message}` };
+      const primaryErrorMsg = error.message;
+      try {
+        const payload = await loadCmmsStatePayload(client);
+        const existingNotes = Array.isArray(payload.itNotes)
+          ? (payload.itNotes as Record<string, unknown>[])
+          : [];
+        const snapshotNote: ItNote = {
+          id: noteId,
+          title,
+          content,
+          category,
+          branchLocation,
+          ...(assetCode ? { assetCode } : {}),
+          author,
+          pinned,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        payload.itNotes = [
+          snapshotNote,
+          ...existingNotes.filter((n) => String(n?.id || '') !== noteId),
+        ];
+        await saveCmmsStatePayload(client, payload, operatorUserId);
+        storageTarget = 'cmms_state';
+        error = null;
+      } catch (fallbackErr) {
+        const fbMsg = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
+        return {
+          ok: false,
+          error: `Failed to save IT note (${primaryErrorMsg}; shared snapshot fallback failed: ${fbMsg}).`,
+        };
+      }
     }
 
     executedActions.push({
@@ -2190,7 +2270,16 @@ async function executeAgentTool(params: {
       affectedCount: 1,
       items: [title],
     });
-    return { ok: true, id: noteId, title, category, branchLocation };
+    return {
+      ok: true,
+      id: noteId,
+      title,
+      category,
+      branchLocation,
+      pinned,
+      author,
+      storage: storageTarget,
+    };
   }
 
   if (toolName === 'update_delta_alerts') {
@@ -3704,8 +3793,8 @@ async function startServer(): Promise<void> {
           ? [
               `Operator Write Authorization: GRANTED for signed-in operator "${operatorName}".`,
               'You HAVE live function-calling tools to search, create, diagnose, repair, modify CMMS records, and message Telegram (create_asset, update_asset, create_spare_part, update_spare_part, create_disposal_items, delete_pm_tasks, update_pm_tasks, create_it_note, update_delta_alerts, diagnose_and_repair_cmms, send_telegram_message, plus inspect_cmms_health, check_telegram_bot, search_pm_tasks, search_assets, search_spare_parts, search_disposal_items).',
-              'PHOTO & HARDWARE LABEL WORKFLOW: When an operator uploads photos or pastes a hardware table and asks to add/log/register them: (1) use create_disposal_items for defective, keep, or disposal turnover batches (including mice/peripherals/assets marked DEFECT, KEEP, FOR DISPOSAL, or Unmarked turnover boxes with asset tags like 00070-01); (2) use create_asset for active routers/APs/switches/PCs/printers entering Asset Registry; (3) use create_spare_part for consumables/spare parts. Default branchLocation/fromBranch to "Main" if unspecified, then report all saved fields clearly.',
-              'You CAN communicate with the Telegram bot using check_telegram_bot and send_telegram_message whenever asked about Telegram or asked to send an update to Telegram.',
+              'PHOTO & HARDWARE LABEL WORKFLOW: When an operator uploads photos or pastes a hardware table and asks to add/log/register them: (1) use create_it_note if they ask to add a note/reminder/request or upload a chat/message screenshot to save as a note (available from ANY agent persona); (2) use create_disposal_items for defective, keep, or disposal turnover batches (including mice/peripherals/assets marked DEFECT, KEEP, FOR DISPOSAL, or Unmarked turnover boxes with asset tags like 00070-01); (3) use create_asset for active routers/APs/switches/PCs/printers entering Asset Registry; (4) use create_spare_part for consumables/spare parts. Default branchLocation/fromBranch to "Main" if unspecified, then report all saved fields clearly.',
+              'TELEGRAM RULE: ONLY call check_telegram_bot or send_telegram_message when the operator explicitly asks about Telegram or asks to message/notify Telegram. NEVER attempt to relay to Telegram as a fallback when another tool fails or when a screenshot simply contains chat text like "Reply IT".',
               'Never claim you are read-only or lack permissions when Write Authorization is GRANTED.',
               'SELF-REPAIR PROTOCOL: If any tool returns ok: false, an error, or 0 matches, NEVER stop or apologize immediately. Analyze the error and diagnosticHint, call search_pm_tasks / search_assets / search_spare_parts / inspect_cmms_health to inspect the real data, adjust your arguments or run diagnose_and_repair_cmms, and retry automatically. Clearly state the root cause found and the fix applied.',
               'When the operator asks you to check/fix errors or self-repair, call diagnose_and_repair_cmms directly.',

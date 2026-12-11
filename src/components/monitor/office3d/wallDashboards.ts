@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type {
+  ActiveModule,
   CmmsDatabase,
   CmmsDelta,
   ItNote,
@@ -1075,12 +1076,14 @@ interface TopologyNodeSpec {
   model: string;
   kind: 'wan' | 'router' | 'switch' | 'ap' | 'bridge';
   countBadge?: string;
+  offline?: boolean;
 }
 
 interface TopologyEdgeSpec {
   points: Array<[number, number]>;
   portStart: string;
   portEnd?: string;
+  tagPos?: [number, number];
   mode: 'wired' | 'wireless' | 'standby';
   speed: number;
   phase: number;
@@ -1220,25 +1223,31 @@ function drawTopologyEdgeAndPackets(
     }
   }
 
-  // Port Labels along link ends
-  const drawPortTag = (text: string, tPos: number) => {
+  // Port Labels along link ends or custom anchor
+  const drawPortTagAt = (text: string, lx: number, ly: number) => {
     if (!text) return;
-    const [lx, ly] = samplePolyline(points, tPos);
-    ctx.font = '700 10px monospace';
-    const tw = Math.min(72, ctx.measureText(text).width + 8);
+    ctx.font = '700 9.5px monospace';
+    const tw = Math.min(78, ctx.measureText(text).width + 8);
     drawRoundedRect(ctx, lx - tw / 2, ly - 8, tw, 15, 3);
-    ctx.fillStyle = 'rgba(7, 14, 28, 0.92)';
+    ctx.fillStyle = 'rgba(7, 14, 28, 0.94)';
     ctx.fill();
-    ctx.strokeStyle = 'rgba(51, 65, 85, 0.85)';
+    ctx.strokeStyle =
+      mode === 'standby' ? 'rgba(100, 116, 139, 0.7)' : 'rgba(51, 65, 85, 0.85)';
     ctx.lineWidth = 1;
     ctx.stroke();
     ctx.fillStyle = mode === 'standby' ? '#94a3b8' : '#cbd5e1';
-    ctx.fillText(fitText(ctx, text, 66), lx - tw / 2 + 4, ly + 3);
+    ctx.fillText(fitText(ctx, text, 72), lx - tw / 2 + 4, ly + 3);
   };
 
-  drawPortTag(portStart, portEnd ? 0.25 : 0.5);
-  if (portEnd) {
-    drawPortTag(portEnd, 0.75);
+  if (edge.tagPos) {
+    drawPortTagAt(portStart, edge.tagPos[0], edge.tagPos[1]);
+  } else {
+    const [sx, sy] = samplePolyline(points, portEnd ? 0.25 : 0.5);
+    drawPortTagAt(portStart, sx, sy);
+    if (portEnd) {
+      const [ex, ey] = samplePolyline(points, 0.75);
+      drawPortTagAt(portEnd, ex, ey);
+    }
   }
 }
 
@@ -1282,24 +1291,26 @@ function drawTopologyNode(
   const top = cy - node.h / 2;
 
   drawRoundedRect(ctx, left, top, node.w, node.h, 7);
-  ctx.fillStyle = 'rgba(15, 23, 42, 0.96)';
+  ctx.fillStyle = node.offline ? 'rgba(15, 23, 42, 0.82)' : 'rgba(15, 23, 42, 0.96)';
   ctx.fill();
-  ctx.strokeStyle =
-    node.kind === 'router'
-      ? 'rgba(56, 189, 248, 0.75)'
-      : node.kind === 'switch'
-      ? 'rgba(16, 185, 129, 0.75)'
-      : node.kind === 'bridge'
-      ? 'rgba(34, 211, 238, 0.75)'
-      : 'rgba(129, 140, 248, 0.75)';
+  ctx.strokeStyle = node.offline
+    ? 'rgba(148, 163, 184, 0.5)'
+    : node.kind === 'router'
+    ? 'rgba(56, 189, 248, 0.75)'
+    : node.kind === 'switch'
+    ? 'rgba(16, 185, 129, 0.75)'
+    : node.kind === 'bridge'
+    ? 'rgba(34, 211, 238, 0.75)'
+    : 'rgba(129, 140, 248, 0.75)';
   ctx.lineWidth = 1.4;
   ctx.stroke();
 
   // Miniature device chassis bar & live blinking LEDs
-  const chassisX = left + 7;
+  const padX = node.w <= 92 ? 5 : 7;
+  const chassisX = left + padX;
   const chassisY = top + 5;
-  const chassisW = node.w - 14;
-  drawRoundedRect(ctx, chassisX, chassisY, chassisW, 15, 4);
+  const chassisW = node.w - padX * 2;
+  drawRoundedRect(ctx, chassisX, chassisY, chassisW, 14, 4);
   ctx.fillStyle = '#1e293b';
   ctx.fill();
 
@@ -1311,39 +1322,43 @@ function drawTopologyNode(
       : node.kind === 'bridge'
       ? 'BRG'
       : 'AP';
-  ctx.fillStyle =
-    node.kind === 'router'
-      ? '#38bdf8'
-      : node.kind === 'switch'
-      ? '#34d399'
-      : node.kind === 'bridge'
-      ? '#22d3ee'
-      : '#a5b4fc';
-  ctx.font = '800 9px monospace';
-  ctx.fillText(tag, chassisX + 5, chassisY + 11);
+  ctx.fillStyle = node.offline
+    ? '#94a3b8'
+    : node.kind === 'router'
+    ? '#38bdf8'
+    : node.kind === 'switch'
+    ? '#34d399'
+    : node.kind === 'bridge'
+    ? '#22d3ee'
+    : '#a5b4fc';
+  ctx.font = '800 8.5px monospace';
+  ctx.fillText(tag, chassisX + 4, chassisY + 10);
 
   // Blinking RJ45 / activity LEDs
-  const ledCount = node.kind === 'switch' ? 7 : 4;
+  const ledCount = node.kind === 'switch' ? (node.w <= 112 ? 5 : 7) : node.w <= 92 ? 3 : 4;
   for (let l = 0; l < ledCount; l += 1) {
-    const blink = Math.sin(timeSec * 8 + idx * 1.9 + l * 1.4) > -0.25;
+    const blink = !node.offline && Math.sin(timeSec * 8 + idx * 1.9 + l * 1.4) > -0.25;
     ctx.fillStyle = blink
       ? l % 3 === 0
         ? '#38bdf8'
         : '#10b981'
       : '#334155';
-    ctx.fillRect(chassisX + chassisW - 8 - l * 7, chassisY + 5, 4, 5);
+    ctx.fillRect(chassisX + chassisW - 7 - l * 6.5, chassisY + 4.5, 4, 5);
   }
 
   // Device Name + Model
-  ctx.fillStyle = '#f8fafc';
-  ctx.font = '700 11.5px system-ui, -apple-system, sans-serif';
-  ctx.fillText(fitText(ctx, node.name, node.w - 14), left + 7, top + 33);
+  ctx.fillStyle = node.offline ? '#cbd5e1' : '#f8fafc';
+  ctx.font =
+    node.w <= 92
+      ? '700 9.5px system-ui, -apple-system, sans-serif'
+      : '700 11.5px system-ui, -apple-system, sans-serif';
+  ctx.fillText(fitText(ctx, node.name, node.w - padX * 2), left + padX, top + 32);
 
-  ctx.fillStyle = '#94a3b8';
-  ctx.font = '600 9.5px monospace';
-  ctx.fillText(fitText(ctx, node.model, node.w - 14), left + 7, top + 45);
+  ctx.fillStyle = node.offline ? '#64748b' : '#94a3b8';
+  ctx.font = node.w <= 92 ? '600 8.5px monospace' : '600 9.5px monospace';
+  ctx.fillText(fitText(ctx, node.model, node.w - padX * 2), left + padX, top + 43);
 
-  // Optional APGroup badge count (like blue circle "2" or "5")
+  // Optional APGroup badge count (like blue circle "2")
   if (node.countBadge) {
     ctx.fillStyle = '#0284c7';
     ctx.beginPath();
@@ -1412,7 +1427,7 @@ function drawNetworkTopologyWallboard(
 
   // 1. PANEL A: JACK SITE (3F / 1F)
   const col1X = 24;
-  const col1W = 398;
+  const col1W = 354;
   drawRoundedRect(ctx, col1X, panelY, col1W, panelH, 10);
   ctx.fillStyle = 'rgba(11, 19, 36, 0.9)';
   ctx.fill();
@@ -1427,33 +1442,33 @@ function drawNetworkTopologyWallboard(
   const jackMbps = Math.round(138 + Math.sin(timeSec * 2.1) * 14);
   ctx.fillStyle = '#34d399';
   ctx.font = '700 12px monospace';
-  ctx.fillText(`${jackMbps} Mbps`, col1X + col1W - 84, panelY + 24);
+  ctx.fillText(`${jackMbps} Mbps`, col1X + col1W - 76, panelY + 24);
 
   const jackNodes: TopologyNodeSpec[] = [
-    { id: 'j-wan', x: col1X + 199, y: panelY + 46, w: 28, h: 28, name: 'ISP', model: '', kind: 'wan' },
-    { id: 'j-r', x: col1X + 199, y: panelY + 106, w: 148, h: 50, name: 'H1QC0R9002681', model: 'EG2100-P', kind: 'router' },
-    { id: 'j-sw3f', x: col1X + 199, y: panelY + 188, w: 148, h: 50, name: 'Switch_3F_1', model: 'ES224GC', kind: 'switch' },
-    { id: 'j-gf', x: col1X + 104, y: panelY + 282, w: 144, h: 50, name: 'groundfloor', model: 'ES216GC', kind: 'switch' },
-    { id: 'j-poe3', x: col1X + 294, y: panelY + 282, w: 144, h: 50, name: 'POE_3F_AP', model: 'ES205GC-P', kind: 'switch' },
-    { id: 'j-poe1', x: col1X + 104, y: panelY + 372, w: 144, h: 50, name: 'POE_AP_1F', model: 'ES205GC-P', kind: 'switch' },
-    { id: 'j-ap3', x: col1X + 294, y: panelY + 372, w: 132, h: 50, name: 'APGroup (3F)', model: 'Reyee AP', kind: 'ap', countBadge: '2' },
-    { id: 'j-ap1', x: col1X + 104, y: panelY + 462, w: 132, h: 50, name: 'APGroup (1F)', model: 'Reyee AP', kind: 'ap', countBadge: '2' },
+    { id: 'j-wan', x: col1X + 177, y: panelY + 46, w: 28, h: 28, name: 'ISP', model: '', kind: 'wan' },
+    { id: 'j-r', x: col1X + 177, y: panelY + 106, w: 144, h: 50, name: 'H1QC0R9002681', model: 'EG2100-P', kind: 'router' },
+    { id: 'j-sw3f', x: col1X + 177, y: panelY + 188, w: 144, h: 50, name: 'Switch_3F_1', model: 'ES224GC', kind: 'switch' },
+    { id: 'j-gf', x: col1X + 92, y: panelY + 282, w: 138, h: 50, name: 'groundfloor', model: 'ES216GC', kind: 'switch' },
+    { id: 'j-poe3', x: col1X + 262, y: panelY + 282, w: 138, h: 50, name: 'POE_3F_AP', model: 'ES205GC-P', kind: 'switch' },
+    { id: 'j-poe1', x: col1X + 92, y: panelY + 372, w: 138, h: 50, name: 'POE_AP_1F', model: 'ES205GC-P', kind: 'switch' },
+    { id: 'j-ap3', x: col1X + 262, y: panelY + 372, w: 130, h: 50, name: 'APGroup (3F)', model: 'Reyee AP', kind: 'ap', countBadge: '2' },
+    { id: 'j-ap1', x: col1X + 92, y: panelY + 462, w: 130, h: 50, name: 'APGroup (1F)', model: 'Reyee AP', kind: 'ap', countBadge: '2' },
   ];
   const jackEdges: TopologyEdgeSpec[] = [
-    { points: [[col1X + 199, panelY + 60], [col1X + 199, panelY + 81]], portStart: 'Gi0/0-0', mode: 'wired', speed: 0.78, phase: 0.1 },
-    { points: [[col1X + 199, panelY + 131], [col1X + 199, panelY + 163]], portStart: 'Gi0/2-4', portEnd: 'P24', mode: 'wired', speed: 0.72, phase: 0.4 },
-    { points: [[col1X + 199, panelY + 213], [col1X + 199, panelY + 235], [col1X + 104, panelY + 235], [col1X + 104, panelY + 257]], portStart: 'P9', portEnd: 'P13', mode: 'wired', speed: 0.62, phase: 0.2 },
-    { points: [[col1X + 199, panelY + 213], [col1X + 199, panelY + 235], [col1X + 294, panelY + 235], [col1X + 294, panelY + 257]], portStart: 'P23', portEnd: 'P5', mode: 'wired', speed: 0.68, phase: 0.7 },
-    { points: [[col1X + 104, panelY + 307], [col1X + 104, panelY + 347]], portStart: 'P15', portEnd: 'P5', mode: 'wired', speed: 0.74, phase: 0.3 },
-    { points: [[col1X + 294, panelY + 307], [col1X + 294, panelY + 347]], portStart: 'P2-3', portEnd: 'WAN', mode: 'wired', speed: 0.8, phase: 0.8 },
-    { points: [[col1X + 104, panelY + 397], [col1X + 104, panelY + 437]], portStart: 'P1-2', portEnd: 'WAN', mode: 'wired', speed: 0.76, phase: 0.5 },
+    { points: [[col1X + 177, panelY + 60], [col1X + 177, panelY + 81]], portStart: 'Gi0/0-0', mode: 'wired', speed: 0.78, phase: 0.1 },
+    { points: [[col1X + 177, panelY + 131], [col1X + 177, panelY + 163]], portStart: 'Gi0/2-4', portEnd: 'P24', mode: 'wired', speed: 0.72, phase: 0.4 },
+    { points: [[col1X + 177, panelY + 213], [col1X + 177, panelY + 235], [col1X + 92, panelY + 235], [col1X + 92, panelY + 257]], portStart: 'P9', portEnd: 'P13', mode: 'wired', speed: 0.62, phase: 0.2 },
+    { points: [[col1X + 177, panelY + 213], [col1X + 177, panelY + 235], [col1X + 262, panelY + 235], [col1X + 262, panelY + 257]], portStart: 'P23', portEnd: 'P5', mode: 'wired', speed: 0.68, phase: 0.7 },
+    { points: [[col1X + 92, panelY + 307], [col1X + 92, panelY + 347]], portStart: 'P15', portEnd: 'P5', mode: 'wired', speed: 0.74, phase: 0.3 },
+    { points: [[col1X + 262, panelY + 307], [col1X + 262, panelY + 347]], portStart: 'P2-3', portEnd: 'WAN', mode: 'wired', speed: 0.8, phase: 0.8 },
+    { points: [[col1X + 92, panelY + 397], [col1X + 92, panelY + 437]], portStart: 'P1-2', portEnd: 'WAN', mode: 'wired', speed: 0.76, phase: 0.5 },
   ];
   jackEdges.forEach((ed) => drawTopologyEdgeAndPackets(ctx, ed, timeSec, hasNetWarn));
   jackNodes.forEach((nd, i) => drawTopologyNode(ctx, nd, timeSec, i));
 
   // 2. PANEL B: TANZA MAIN
-  const col2X = col1X + col1W + 16;
-  const col2W = 356;
+  const col2X = col1X + col1W + 12;
+  const col2W = 304;
   drawRoundedRect(ctx, col2X, panelY, col2W, panelH, 10);
   ctx.fillStyle = 'rgba(11, 19, 36, 0.9)';
   ctx.fill();
@@ -1468,26 +1483,26 @@ function drawNetworkTopologyWallboard(
   const tanzaMbps = Math.round(92 + Math.cos(timeSec * 1.8) * 11);
   ctx.fillStyle = '#34d399';
   ctx.font = '700 12px monospace';
-  ctx.fillText(`${tanzaMbps} Mbps`, col2X + col2W - 80, panelY + 24);
+  ctx.fillText(`${tanzaMbps} Mbps`, col2X + col2W - 72, panelY + 24);
 
   const tanzaNodes: TopologyNodeSpec[] = [
-    { id: 't-wan', x: col2X + 178, y: panelY + 48, w: 28, h: 28, name: 'ISP', model: '', kind: 'wan' },
-    { id: 't-gw', x: col2X + 178, y: panelY + 124, w: 158, h: 50, name: 'Gateway_Main', model: 'EG2100-P', kind: 'router' },
-    { id: 't-r2', x: col2X + 94, y: panelY + 272, w: 146, h: 50, name: 'H1V41DQ00250C', model: 'EG210G-P-V3', kind: 'router' },
-    { id: 't-ap2', x: col2X + 264, y: panelY + 272, w: 138, h: 50, name: 'AP 2nd Floor', model: 'RAP2260(G)', kind: 'ap' },
-    { id: 't-ap1', x: col2X + 94, y: panelY + 414, w: 146, h: 50, name: 'AP 1st Floor', model: 'RAP2260(G)', kind: 'ap' },
+    { id: 't-wan', x: col2X + 152, y: panelY + 48, w: 28, h: 28, name: 'ISP', model: '', kind: 'wan' },
+    { id: 't-gw', x: col2X + 152, y: panelY + 124, w: 148, h: 50, name: 'Gateway_Main', model: 'EG2100-P', kind: 'router' },
+    { id: 't-r2', x: col2X + 80, y: panelY + 272, w: 132, h: 50, name: 'H1V41DQ00250C', model: 'EG210G-P-V3', kind: 'router' },
+    { id: 't-ap2', x: col2X + 224, y: panelY + 272, w: 132, h: 50, name: 'AP 2nd Floor', model: 'RAP2260(G)', kind: 'ap' },
+    { id: 't-ap1', x: col2X + 80, y: panelY + 414, w: 132, h: 50, name: 'AP 1st Floor', model: 'RAP2260(G)', kind: 'ap' },
   ];
   const tanzaEdges: TopologyEdgeSpec[] = [
-    { points: [[col2X + 178, panelY + 62], [col2X + 178, panelY + 99]], portStart: 'Gi0/0-0', mode: 'wired', speed: 0.72, phase: 0.2 },
-    { points: [[col2X + 178, panelY + 149], [col2X + 178, panelY + 198], [col2X + 94, panelY + 198], [col2X + 94, panelY + 247]], portStart: 'Gi0/2-2', portEnd: 'LAN7/W', mode: 'wired', speed: 0.64, phase: 0.5 },
-    { points: [[col2X + 178, panelY + 149], [col2X + 178, panelY + 198], [col2X + 264, panelY + 198], [col2X + 264, panelY + 247]], portStart: 'Gi0/2-6', portEnd: 'WAN', mode: 'wired', speed: 0.7, phase: 0.1 },
-    { points: [[col2X + 94, panelY + 297], [col2X + 94, panelY + 389]], portStart: 'LAN1', portEnd: 'WAN', mode: 'wired', speed: 0.78, phase: 0.6 },
+    { points: [[col2X + 152, panelY + 62], [col2X + 152, panelY + 99]], portStart: 'Gi0/0-0', mode: 'wired', speed: 0.72, phase: 0.2 },
+    { points: [[col2X + 152, panelY + 149], [col2X + 152, panelY + 198], [col2X + 80, panelY + 198], [col2X + 80, panelY + 247]], portStart: 'Gi0/2-2', portEnd: 'LAN7/W', mode: 'wired', speed: 0.64, phase: 0.5 },
+    { points: [[col2X + 152, panelY + 149], [col2X + 152, panelY + 198], [col2X + 224, panelY + 198], [col2X + 224, panelY + 247]], portStart: 'Gi0/2-6', portEnd: 'WAN', mode: 'wired', speed: 0.7, phase: 0.1 },
+    { points: [[col2X + 80, panelY + 297], [col2X + 80, panelY + 389]], portStart: 'LAN1', portEnd: 'WAN', mode: 'wired', speed: 0.78, phase: 0.6 },
   ];
   tanzaEdges.forEach((ed) => drawTopologyEdgeAndPackets(ctx, ed, timeSec, hasNetWarn));
   tanzaNodes.forEach((nd, i) => drawTopologyNode(ctx, nd, timeSec, i + 10));
 
-  // 3. PANEL C: CATTALEYA WAREHOUSE
-  const col3X = col2X + col2W + 16;
+  // 3. PANEL C: CATTALEYA WAREHOUSE (EXPANDED 6-BRANCH AP_MANAGER TREE)
+  const col3X = col2X + col2W + 12;
   const col3W = w - col3X - 24;
   drawRoundedRect(ctx, col3X, panelY, col3W, panelH, 10);
   ctx.fillStyle = 'rgba(11, 19, 36, 0.9)';
@@ -1506,23 +1521,31 @@ function drawNetworkTopologyWallboard(
   ctx.fillText(`${catMbps} Mbps`, col3X + col3W - 84, panelY + 24);
 
   const catNodes: TopologyNodeSpec[] = [
-    { id: 'c-wan', x: col3X + 224, y: panelY + 48, w: 28, h: 28, name: 'ISP', model: '', kind: 'wan' },
-    { id: 'c-apmgr', x: col3X + 224, y: panelY + 114, w: 152, h: 50, name: 'AP_Manager', model: 'EG210G-P', kind: 'router' },
-    { id: 'c-sw1', x: col3X + 128, y: panelY + 212, w: 158, h: 50, name: 'G1S0A13018853', model: 'NBS3100-24GT4SFP', kind: 'switch' },
-    { id: 'c-apgrp', x: col3X + 344, y: panelY + 212, w: 132, h: 50, name: 'APGroup', model: 'Standby Link', kind: 'ap', countBadge: '5' },
-    { id: 'c-g1', x: col3X + 86, y: panelY + 324, w: 132, h: 50, name: 'G1', model: 'EW3000GX-PRO', kind: 'router' },
-    { id: 'c-sw2', x: col3X + 278, y: panelY + 324, w: 158, h: 50, name: 'G1T06U3006528', model: 'ES224GC-V2', kind: 'switch' },
-    { id: 'c-br1', x: col3X + 98, y: panelY + 446, w: 146, h: 50, name: 'G1UA1JL027004', model: 'EST100-E (TX)', kind: 'bridge' },
-    { id: 'c-br2', x: col3X + 348, y: panelY + 446, w: 146, h: 50, name: 'G1UA1JN009589', model: 'EST100-E (RX)', kind: 'bridge' },
+    { id: 'c-wan', x: col3X + 275, y: panelY + 46, w: 28, h: 28, name: 'ISP', model: '', kind: 'wan' },
+    { id: 'c-apmgr', x: col3X + 275, y: panelY + 110, w: 150, h: 48, name: 'AP_Manager', model: 'EG210G-P', kind: 'router' },
+    { id: 'c-sw1', x: col3X + 61, y: panelY + 226, w: 104, h: 48, name: 'G1S0A13018853', model: 'NBS3100-24GT', kind: 'switch' },
+    { id: 'c-ap-srv', x: col3X + 161, y: panelY + 226, w: 82, h: 48, name: 'APnearServerRoom', model: 'RAP2260(G)', kind: 'ap' },
+    { id: 'c-ap2', x: col3X + 249, y: panelY + 226, w: 78, h: 48, name: 'AP2', model: 'RAP2260(G)', kind: 'ap', offline: true },
+    { id: 'c-ap4', x: col3X + 333, y: panelY + 226, w: 78, h: 48, name: 'AP4', model: 'RAP2260(G)', kind: 'ap' },
+    { id: 'c-ap001', x: col3X + 417, y: panelY + 226, w: 78, h: 48, name: 'Ap001', model: 'RAP2260(G)', kind: 'ap' },
+    { id: 'c-ap-disp', x: col3X + 502, y: panelY + 226, w: 80, h: 48, name: 'AP Dispatch', model: 'RAP2260(G)', kind: 'ap' },
+    { id: 'c-g1', x: col3X + 74, y: panelY + 336, w: 126, h: 48, name: 'G1', model: 'EW3000GX-PRO', kind: 'router' },
+    { id: 'c-sw2', x: col3X + 244, y: panelY + 336, w: 148, h: 48, name: 'G1T06U3006528', model: 'ES224GC-V2', kind: 'switch' },
+    { id: 'c-br1', x: col3X + 194, y: panelY + 450, w: 144, h: 48, name: 'G1UA1JL027004', model: 'EST100-E (TX)', kind: 'bridge' },
+    { id: 'c-br2', x: col3X + 446, y: panelY + 450, w: 144, h: 48, name: 'G1UA1JN009589', model: 'EST100-E (RX)', kind: 'bridge' },
   ];
   const catEdges: TopologyEdgeSpec[] = [
-    { points: [[col3X + 224, panelY + 62], [col3X + 224, panelY + 89]], portStart: 'WAN', mode: 'wired', speed: 0.78, phase: 0.15 },
-    { points: [[col3X + 224, panelY + 139], [col3X + 224, panelY + 163], [col3X + 128, panelY + 163], [col3X + 128, panelY + 187]], portStart: 'LAN7/W', portEnd: 'Gi15', mode: 'wired', speed: 0.68, phase: 0.4 },
-    { points: [[col3X + 224, panelY + 139], [col3X + 224, panelY + 163], [col3X + 344, panelY + 163], [col3X + 344, panelY + 187]], portStart: 'LAN0-4', portEnd: 'WAN', mode: 'standby', speed: 0.4, phase: 0.0 },
-    { points: [[col3X + 128, panelY + 237], [col3X + 128, panelY + 268], [col3X + 86, panelY + 268], [col3X + 86, panelY + 299]], portStart: 'Gi4', portEnd: 'WAN', mode: 'wired', speed: 0.74, phase: 0.8 },
-    { points: [[col3X + 128, panelY + 237], [col3X + 128, panelY + 268], [col3X + 278, panelY + 268], [col3X + 278, panelY + 299]], portStart: 'Gi22', portEnd: 'P1', mode: 'wired', speed: 0.64, phase: 0.25 },
-    { points: [[col3X + 278, panelY + 349], [col3X + 278, panelY + 388], [col3X + 98, panelY + 388], [col3X + 98, panelY + 421]], portStart: 'P15', portEnd: 'LAN2', mode: 'wired', speed: 0.7, phase: 0.55 },
-    { points: [[col3X + 171, panelY + 446], [col3X + 275, panelY + 446]], portStart: 'BRIDGE RF', mode: 'wireless', speed: 0.95, phase: 0.1 },
+    { points: [[col3X + 275, panelY + 60], [col3X + 275, panelY + 86]], portStart: 'WAN', mode: 'wired', speed: 0.78, phase: 0.15 },
+    { points: [[col3X + 275, panelY + 134], [col3X + 275, panelY + 154], [col3X + 61, panelY + 154], [col3X + 61, panelY + 202]], portStart: 'LAN7/W→Gi15', tagPos: [col3X + 61, panelY + 178], mode: 'wired', speed: 0.68, phase: 0.35 },
+    { points: [[col3X + 275, panelY + 134], [col3X + 275, panelY + 154], [col3X + 161, panelY + 154], [col3X + 161, panelY + 202]], portStart: 'LAN3→WAN', tagPos: [col3X + 161, panelY + 178], mode: 'wired', speed: 0.74, phase: 0.1 },
+    { points: [[col3X + 275, panelY + 134], [col3X + 275, panelY + 154], [col3X + 249, panelY + 154], [col3X + 249, panelY + 202]], portStart: 'LAN4→WAN', tagPos: [col3X + 249, panelY + 178], mode: 'standby', speed: 0.4, phase: 0.0 },
+    { points: [[col3X + 275, panelY + 134], [col3X + 275, panelY + 154], [col3X + 333, panelY + 154], [col3X + 333, panelY + 202]], portStart: 'LAN0→WAN', tagPos: [col3X + 333, panelY + 178], mode: 'wired', speed: 0.72, phase: 0.55 },
+    { points: [[col3X + 275, panelY + 134], [col3X + 275, panelY + 154], [col3X + 417, panelY + 154], [col3X + 417, panelY + 202]], portStart: 'LAN2→WAN', tagPos: [col3X + 417, panelY + 178], mode: 'wired', speed: 0.76, phase: 0.25 },
+    { points: [[col3X + 275, panelY + 134], [col3X + 275, panelY + 154], [col3X + 502, panelY + 154], [col3X + 502, panelY + 202]], portStart: 'LAN1→WAN', tagPos: [col3X + 502, panelY + 178], mode: 'wired', speed: 0.7, phase: 0.8 },
+    { points: [[col3X + 61, panelY + 250], [col3X + 61, panelY + 278], [col3X + 74, panelY + 278], [col3X + 74, panelY + 312]], portStart: 'Gi4→WAN', tagPos: [col3X + 68, panelY + 292], mode: 'wired', speed: 0.74, phase: 0.8 },
+    { points: [[col3X + 61, panelY + 250], [col3X + 61, panelY + 278], [col3X + 244, panelY + 278], [col3X + 244, panelY + 312]], portStart: 'Gi22→Port 1', tagPos: [col3X + 244, panelY + 292], mode: 'wired', speed: 0.64, phase: 0.25 },
+    { points: [[col3X + 244, panelY + 360], [col3X + 244, panelY + 390], [col3X + 194, panelY + 390], [col3X + 194, panelY + 426]], portStart: 'P15→LAN2', tagPos: [col3X + 218, panelY + 390], mode: 'wired', speed: 0.7, phase: 0.55 },
+    { points: [[col3X + 266, panelY + 450], [col3X + 374, panelY + 450]], portStart: 'BRIDGE RF', tagPos: [col3X + 320, panelY + 432], mode: 'wireless', speed: 0.95, phase: 0.1 },
   ];
   catEdges.forEach((ed) => drawTopologyEdgeAndPackets(ctx, ed, timeSec, hasNetWarn));
   catNodes.forEach((nd, i) => drawTopologyNode(ctx, nd, timeSec, i + 20));
@@ -1538,7 +1561,7 @@ function drawNetworkTopologyWallboard(
 
   ctx.fillStyle = '#34d399';
   ctx.font = '700 12px monospace';
-  ctx.fillText('● UPLINK HEALTHY · 18 DEVICES · 3 WAN UPLINKS', 38, footY + 17);
+  ctx.fillText('● UPLINK HEALTHY · 22 DEVICES · 3 WAN UPLINKS', 38, footY + 17);
 
   ctx.fillStyle = '#22d3ee';
   ctx.fillText(
@@ -1555,6 +1578,107 @@ function drawNetworkTopologyWallboard(
   );
 }
 
+export type WallboardScreenId =
+  | 'north-main'
+  | 'north-infra'
+  | 'north-topology'
+  | 'west-triage'
+  | 'west-calendar';
+
+export type WallboardCameraPresetId =
+  | 'wallmain'
+  | 'wallinfra'
+  | 'wallnetwork'
+  | 'walltriage'
+  | 'wallcalendar';
+
+export interface WallboardViewMeta {
+  id: WallboardScreenId;
+  presetId: WallboardCameraPresetId;
+  shortLabel: string;
+  title: string;
+  subtitle: string;
+  canvasWidth: number;
+  canvasHeight: number;
+  moduleTarget: ActiveModule;
+  moduleSubTab?: string;
+}
+
+export const WALLBOARD_VIEWS: WallboardViewMeta[] = [
+  {
+    id: 'north-main',
+    presetId: 'wallmain',
+    shortLabel: 'Main Ops',
+    title: 'Main Operations Telemetry',
+    subtitle: 'Fleet, branch inventory, PM progress, helpdesk, and voucher stock',
+    canvasWidth: 1024,
+    canvasHeight: 512,
+    moduleTarget: 'dashboard',
+  },
+  {
+    id: 'north-infra',
+    presetId: 'wallinfra',
+    shortLabel: 'Infra & Wi-Fi',
+    title: 'Infrastructure & Wi-Fi Portal',
+    subtitle: 'AnyDesk remotes, CCTV feeds, radios, and Wi-Fi voucher pool',
+    canvasWidth: 768,
+    canvasHeight: 512,
+    moduleTarget: 'comms',
+    moduleSubTab: 'wifi',
+  },
+  {
+    id: 'north-topology',
+    presetId: 'wallnetwork',
+    shortLabel: 'Network Wall',
+    title: 'Live Network Topology',
+    subtitle: 'Tanza Main, Cattaleya Warehouse & Conchu branch links with live packet flow',
+    canvasWidth: 1280,
+    canvasHeight: 640,
+    moduleTarget: 'comms',
+    moduleSubTab: 'wifi',
+  },
+  {
+    id: 'west-triage',
+    presetId: 'walltriage',
+    shortLabel: 'Triage Alerts',
+    title: 'Agent Triage & Delta Queue',
+    subtitle: 'Active CMMS delta stream across all 6 AI monitoring stations',
+    canvasWidth: 896,
+    canvasHeight: 512,
+    moduleTarget: 'helpdesk',
+  },
+  {
+    id: 'west-calendar',
+    presetId: 'wallcalendar',
+    shortLabel: 'Ops Calendar',
+    title: 'Operations Calendar & Schedule',
+    subtitle: 'Live monthly PM tasks, ticket deadlines, and team schedule',
+    canvasWidth: 1024,
+    canvasHeight: 512,
+    moduleTarget: 'calendar',
+  },
+];
+
+export function renderWallboardCanvas(
+  id: WallboardScreenId,
+  canvas: HTMLCanvasElement,
+  metrics: OfficeWallMetrics,
+  nowMs = performance.now(),
+  christmasMode = true
+): void {
+  if (id === 'north-main') {
+    drawMainOpsWallboard(canvas, metrics, nowMs, christmasMode);
+  } else if (id === 'north-infra') {
+    drawInfraWifiWallboard(canvas, metrics);
+  } else if (id === 'north-topology') {
+    drawNetworkTopologyWallboard(canvas, metrics, nowMs);
+  } else if (id === 'west-triage') {
+    drawTriageAlertsWallboard(canvas, metrics);
+  } else {
+    drawOperationsCalendarWallboard(canvas, metrics, nowMs, christmasMode);
+  }
+}
+
 export interface WallDashboardAssembly {
   group: THREE.Group;
   updateMetrics: (metrics: OfficeWallMetrics) => void;
@@ -1565,7 +1689,7 @@ export interface WallDashboardAssembly {
 }
 
 interface WallMonitorScreenSpec {
-  id: 'north-main' | 'north-infra' | 'north-topology' | 'west-triage' | 'west-calendar';
+  id: WallboardScreenId;
   width: number;
   height: number;
   canvasWidth: number;

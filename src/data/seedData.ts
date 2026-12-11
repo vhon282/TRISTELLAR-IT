@@ -1,10 +1,12 @@
 import {
+  Asset,
   AssetBundle,
   CmmsDatabase,
   DisposalKeepItem,
   GoogleSheetLink,
   MaintenanceChecklistItem,
 } from '../types/cmms';
+import { mergeConchuAndTopologyAssets } from './conchuTopologyAssets';
 
 export const BRANCHES = ['Conchu', 'Main', 'Bacoor', 'Amaya', 'Bulacan'] as const;
 export const CATEGORIES = ['Computer', 'Printer', 'Peripherals'] as const;
@@ -435,10 +437,7 @@ export const DEFAULT_ASSET_BUNDLES: AssetBundle[] = [
   },
 ];
 
-export const SEED_DATABASE: CmmsDatabase = {
-  version: 1,
-  updatedAt: '2026-11-15T08:30:00.000Z',
-  assets: [
+const BASE_SEED_ASSETS: Asset[] = [
     {
       id: 'ast-001',
       equipmentName: 'Accounting Workstation 01',
@@ -643,7 +642,12 @@ export const SEED_DATABASE: CmmsDatabase = {
       notes: 'Swollen internal battery cells; decommissioned for turnover.',
       photoUrl: '/assets/hardware/apc-ups.jpg',
     },
-  ],
+];
+
+export const SEED_DATABASE: CmmsDatabase = {
+  version: 1,
+  updatedAt: '2026-11-15T08:30:00.000Z',
+  assets: mergeConchuAndTopologyAssets(BASE_SEED_ASSETS).assets,
   maintenanceTasks: [
     {
       id: 'pm-001',

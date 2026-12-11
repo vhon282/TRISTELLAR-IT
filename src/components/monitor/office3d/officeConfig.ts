@@ -7,7 +7,11 @@ export type CameraPresetId =
   | 'server'
   | 'lounge'
   | 'synccore'
+  | 'mascot'
   | 'wallboard'
+  | 'wallmain'
+  | 'wallinfra'
+  | 'walltriage'
   | 'wallcalendar'
   | 'wallnetwork';
 
@@ -396,6 +400,14 @@ export const DRAGGABLE_ITEMS: DraggableItemDef[] = [
     defaultZ: 5.4,
     radius: 0.55,
   },
+  {
+    id: 'prop-mascot-stage',
+    label: 'Tristellar Mascot Stage',
+    kind: 'lounge',
+    defaultX: 0.25,
+    defaultZ: 4.55,
+    radius: 1.25,
+  },
 ];
 
 export type OfficeLayoutPositions = Record<string, { x: number; z: number }>;
@@ -488,22 +500,46 @@ export const CAMERA_PRESETS: Record<Exclude<CameraPresetId, 'follow'>, CameraPre
     position: [10.4, 4.8, 1.6],
     target: [6.9, 1.2, -2.7],
   },
+  mascot: {
+    id: 'mascot',
+    label: 'Mascot Stage',
+    position: [2.85, 2.3, 7.65],
+    target: [0.22, 1.05, 4.5],
+  },
   wallboard: {
     id: 'wallboard',
     label: 'Wall Dashboards',
     position: [2.4, 3.8, 3.8],
     target: [-6.2, 2.0, -2.8],
   },
+  wallmain: {
+    id: 'wallmain',
+    label: 'Main Ops',
+    position: [-2.55, 2.1, -1.72],
+    target: [-2.55, 2.02, -6.92],
+  },
+  wallinfra: {
+    id: 'wallinfra',
+    label: 'Infra & Wi-Fi',
+    position: [-7.85, 2.05, -2.92],
+    target: [-7.85, 1.98, -6.92],
+  },
+  walltriage: {
+    id: 'walltriage',
+    label: 'Triage Wall',
+    position: [-5.32, 2.12, -1.45],
+    target: [-9.92, 2.08, -1.45],
+  },
   wallcalendar: {
     id: 'wallcalendar',
     label: 'Wall Calendar',
-    position: [-1.4, 2.8, 3.35],
-    target: [-9.9, 2.08, 3.35],
+    position: [-4.62, 2.12, 3.35],
+    target: [-9.92, 2.08, 3.35],
   },
   wallnetwork: {
     id: 'wallnetwork',
     label: 'Network Wall',
-    position: [1.72, 2.15, -1.75],
+    position: [1.72, 1.78, -2.42],
     target: [1.72, 1.62, -6.92],
   },
 };

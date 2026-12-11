@@ -3,7 +3,9 @@ import {
   CmmsDatabase,
   GoogleSheetLink,
   GoogleSheetTargetModule,
+  ItNote,
   MaintenanceTask,
+  NoteCategory,
 } from '../types/cmms';
 import {
   DEFAULT_ASSET_BUNDLES,
@@ -298,7 +300,44 @@ export function normalizeDatabase(partial: Partial<CmmsDatabase>): CmmsDatabase 
     assetBundles: Array.isArray(partial.assetBundles)
       ? normalizeAssetBundles(partial.assetBundles)
       : structuredClone(DEFAULT_ASSET_BUNDLES),
+    ...(Array.isArray(partial.itNotes) ? { itNotes: normalizeItNotes(partial.itNotes) } : {}),
   };
+}
+
+const VALID_NOTE_CATEGORY_MAP: Record<string, NoteCategory> = {
+  handover: 'Handover',
+  runbook: 'Runbook',
+  incident: 'Incident',
+  maintenance: 'Maintenance',
+  config: 'Config',
+};
+
+function normalizeItNotes(raw: ItNote[]): ItNote[] {
+  const now = new Date().toISOString();
+  const byId = new Map<string, ItNote>();
+  for (const item of raw) {
+    if (!item || typeof item.id !== 'string' || !item.id.trim()) continue;
+    const catKey = String(item.category || '').trim().toLowerCase();
+    byId.set(item.id, {
+      id: item.id.trim(),
+      title: String(item.title || 'Untitled IT Note').trim(),
+      content: String(item.content || '').trim(),
+      category: VALID_NOTE_CATEGORY_MAP[catKey] || 'Handover',
+      branchLocation: String(item.branchLocation || 'All Branches').trim() || 'All Branches',
+      ...(item.assetCode ? { assetCode: String(item.assetCode).trim() } : {}),
+      author: String(item.author || 'IT Operator').trim() || 'IT Operator',
+      pinned: Boolean(item.pinned),
+      createdAt: item.createdAt ? String(item.createdAt) : now,
+      updatedAt: item.updatedAt ? String(item.updatedAt) : now,
+    });
+  }
+  return Array.from(byId.values()).sort((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    return (
+      (Date.parse(b.updatedAt || b.createdAt || '') || 0) -
+      (Date.parse(a.updatedAt || a.createdAt || '') || 0)
+    );
+  });
 }
 
 function normalizeAssetBundles(raw: AssetBundle[]): AssetBundle[] {

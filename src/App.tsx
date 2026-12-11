@@ -53,6 +53,7 @@ import {
   SEED_DATABASE,
   SEED_MOUSE_DISPOSAL_BATCH,
 } from './data/seedData';
+import { mergeConchuAndTopologyAssets } from './data/conchuTopologyAssets';
 import { generateUid } from './utils/csv';
 import { fetchSeedHelpdeskTickets } from './utils/helpdeskTickets';
 import { fetchSeedWifiVouchers, mergeWifiVouchers } from './utils/wifiVouchers';
@@ -73,6 +74,7 @@ import {
   getOrCreateClientId,
   mergeChatMessage,
   mergeItNote,
+  mergeItNoteLists,
   teamSocket,
 } from './services/teamSocket';
 import { ExecutiveDashboard } from './components/modules/ExecutiveDashboard';
@@ -230,6 +232,8 @@ export default function App() {
   // Real-time Team Chat & IT Notes state (Supabase Realtime + Presence)
   const [teamMessages, setTeamMessages] = useState<TeamChatMessage[]>([]);
   const [itNotes, setItNotes] = useState<ItNote[]>([]);
+  const dbItNotesRef = useRef<ItNote[]>([]);
+  const deletedNoteIdsRef = useRef<Set<string>>(new Set());
   const [onlineUsers, setOnlineUsers] = useState<OnlinePresenceUser[]>([]);
   const [unreadChatCount, setUnreadChatCount] = useState(0);
   const clientIdRef = useRef<string>(getOrCreateClientId());
@@ -267,12 +271,21 @@ export default function App() {
 
   const refreshWorkspaceAfterAgentMutation = async () => {
     try {
-      const [reloadedDb, refreshedDeltas] = await Promise.all([
+      const [reloadedDb, refreshedDeltas, teamState] = await Promise.all([
         storageAdapter.load(),
         fetchRecentDeltas(100),
+        teamSocket.loadInitialState().catch(() => null),
       ]);
       remoteLoadedDbRef.current = reloadedDb;
+      dbItNotesRef.current = reloadedDb.itNotes ?? [];
       setDb(reloadedDb);
+      setItNotes((prev) =>
+        mergeItNoteLists(
+          mergeItNoteLists(prev, teamState?.notes ?? [], deletedNoteIdsRef.current),
+          reloadedDb.itNotes ?? [],
+          deletedNoteIdsRef.current
+        )
+      );
       setCmmsDeltas((prev) => mergeCmmsDeltaLists(prev, refreshedDeltas));
       notifyCmmsStateChanged(reloadedDb.updatedAt);
     } catch {
@@ -299,6 +312,7 @@ export default function App() {
   const HELPDESK_SEED_KEY = 'tristellar_helpdesk_tickets_seeded_v5';
   const WIFI_VOUCHER_SEED_KEY = 'tristellar_wifi_vouchers_seeded_v3';
   const DISPOSAL_MOUSE_BATCH_SEED_KEY = 'tristellar_disposal_mouse_batch_v2';
+  const CONCHU_TOPOLOGY_SYNC_KEY = 'tristellar_conchu_topology_assets_v2';
   const ASSET_PHOTO_HYDRATE_KEY = 'tristellar_asset_photos_v1';
 
   const handleReloadInitialVouchers = async () => {
@@ -373,7 +387,13 @@ export default function App() {
       .load()
       .then(async (loaded) => {
         if (cancelled) return;
+        dbItNotesRef.current = loaded.itNotes ?? [];
         setDb(loaded);
+        if (loaded.itNotes && loaded.itNotes.length > 0) {
+          setItNotes((prev) =>
+            mergeItNoteLists(prev, loaded.itNotes ?? [], deletedNoteIdsRef.current)
+          );
+        }
         setIsLoaded(true);
 
         let alreadySeededV5 = false;
@@ -526,6 +546,30 @@ export default function App() {
           }
         }
 
+        // One-time idempotent cross-reference update & insert for Conchu (Cattaleya Building) + Network Topology assets
+        let alreadySyncedConchuTopology = false;
+        try {
+          alreadySyncedConchuTopology =
+            window.localStorage.getItem(CONCHU_TOPOLOGY_SYNC_KEY) === '1';
+        } catch {
+          alreadySyncedConchuTopology = false;
+        }
+        if (!alreadySyncedConchuTopology && !cancelled) {
+          updateDb((prev) => {
+            const merged = mergeConchuAndTopologyAssets(prev.assets);
+            if (!merged.changed) return prev;
+            return {
+              ...prev,
+              assets: merged.assets,
+            };
+          });
+          try {
+            window.localStorage.setItem(CONCHU_TOPOLOGY_SYNC_KEY, '1');
+          } catch {
+            // ignore
+          }
+        }
+
         // Resolve actual product photos (or explicit 'N/A') for any assets missing photoUrl
         if (!cancelled) {
           const initialAssets = Array.isArray(loaded.assets) ? loaded.assets : [];
@@ -629,7 +673,13 @@ export default function App() {
     if (!authUser || voucherFormRoute) return;
     return subscribeCmmsStateSync((freshDb) => {
       remoteLoadedDbRef.current = freshDb;
+      dbItNotesRef.current = freshDb.itNotes ?? [];
       setDb(freshDb);
+      if (freshDb.itNotes && freshDb.itNotes.length > 0) {
+        setItNotes((prev) =>
+          mergeItNoteLists(prev, freshDb.itNotes ?? [], deletedNoteIdsRef.current)
+        );
+      }
     });
   }, [authUser, voucherFormRoute]);
 
@@ -833,7 +883,13 @@ export default function App() {
     const unsubEvents = teamSocket.onEvent((event) => {
       if (event.type === 'team:init') {
         setTeamMessages(event.messages);
-        setItNotes(event.notes);
+        setItNotes((prev) =>
+          mergeItNoteLists(
+            mergeItNoteLists(prev, event.notes, deletedNoteIdsRef.current),
+            dbItNotesRef.current,
+            deletedNoteIdsRef.current
+          )
+        );
         if (event.onlineUsers) {
           setOnlineUsers(event.onlineUsers);
         }
@@ -851,8 +907,10 @@ export default function App() {
       } else if (event.type === 'chat:deleted') {
         setTeamMessages((prev) => prev.filter((m) => m.id !== event.id));
       } else if (event.type === 'note:upserted') {
+        deletedNoteIdsRef.current.delete(event.note.id);
         setItNotes((prev) => mergeItNote(prev, event.note));
       } else if (event.type === 'note:deleted') {
+        deletedNoteIdsRef.current.add(event.id);
         setItNotes((prev) => prev.filter((n) => n.id !== event.id));
       }
     });
@@ -2146,12 +2204,24 @@ export default function App() {
                     teamSocket.deleteChatMessage(id);
                   }}
                   onUpsertNote={(note) => {
+                    deletedNoteIdsRef.current.delete(note.id);
                     setItNotes((prev) => mergeItNote(prev, note));
                     teamSocket.upsertNote(note);
+                    updateDb((prev) => {
+                      const nextNotes = mergeItNote(prev.itNotes ?? [], note);
+                      dbItNotesRef.current = nextNotes;
+                      return { ...prev, itNotes: nextNotes };
+                    });
                   }}
                   onDeleteNote={(id) => {
+                    deletedNoteIdsRef.current.add(id);
                     setItNotes((prev) => prev.filter((n) => n.id !== id));
                     teamSocket.deleteNote(id);
+                    updateDb((prev) => {
+                      const nextNotes = (prev.itNotes ?? []).filter((n) => n.id !== id);
+                      dbItNotesRef.current = nextNotes;
+                      return { ...prev, itNotes: nextNotes };
+                    });
                   }}
                   onJumpToAsset={(branchOrAll) => {
                     setAssetBranchJump(branchOrAll || 'ALL');

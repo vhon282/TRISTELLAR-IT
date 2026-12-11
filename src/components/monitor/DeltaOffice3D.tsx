@@ -5,10 +5,13 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import {
   CalendarDays,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
   Coffee,
   Compass,
   Crosshair,
+  Expand,
   LayoutDashboard,
   Maximize2,
   Minimize2,
@@ -19,6 +22,7 @@ import {
   RefreshCw,
   RotateCcw,
   Sparkles,
+  Star,
   Sun,
   Sunrise,
   TreePine,
@@ -84,14 +88,22 @@ import {
 } from './office3d/officeConfig';
 import {
   type OfficeWallMetrics,
+  WALLBOARD_VIEWS,
   type WallDashboardAssembly,
+  type WallboardCameraPresetId,
+  type WallboardScreenId,
   computeOfficeWallMetrics,
   createWallDashboardAssembly,
 } from './office3d/wallDashboards';
+import { WallboardInspectorModal } from './office3d/WallboardInspectorModal';
 import {
   type ChristmasDecorAssembly,
   createChristmasDecorAssembly,
 } from './office3d/christmasDecor';
+import {
+  type MascotStageAssembly,
+  createMascotStageAssembly,
+} from './office3d/mascotDisplay';
 
 interface DeltaOffice3DProps {
   db?: CmmsDatabase;
@@ -236,6 +248,8 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
   const labelRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const bubbleRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const emoteRefs = useRef<Record<string, HTMLSpanElement | null>>({});
+  const mascotLabelRef = useRef<HTMLButtonElement | null>(null);
+  const mascotBubbleRef = useRef<HTMLDivElement | null>(null);
 
   const snapshots = useMemo(
     () => buildStationSnapshots(deltas, monitorState),
@@ -284,6 +298,9 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
     prompt: string;
   } | null>(null);
   const [typingAgentId, setTypingAgentId] = useState<string | null>(null);
+  const [expandedWallboardId, setExpandedWallboardId] = useState<WallboardScreenId | null>(
+    null
+  );
   const [webglLost, setWebglLost] = useState(false);
   const [agentLiveStatuses, setAgentLiveStatuses] = useState<
     Record<string, AgentActivityStatus>
@@ -326,6 +343,7 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
   const wallMetricsRef = useRef<OfficeWallMetrics>(wallMetrics);
   const wallDashboardRef = useRef<WallDashboardAssembly | null>(null);
   const christmasDecorRef = useRef<ChristmasDecorAssembly | null>(null);
+  const mascotStageRef = useRef<MascotStageAssembly | null>(null);
   const layoutPositionsRef = useRef(layoutPositions);
   const onTriggerSyncRef = useRef(onTriggerSync);
 
@@ -351,7 +369,12 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
   useEffect(() => {
     christmasDecorRef.current?.setEnabled(christmasMode);
     wallDashboardRef.current?.setChristmasMode(christmasMode);
+    mascotStageRef.current?.setChristmasMode(christmasMode);
   }, [christmasMode]);
+
+  useEffect(() => {
+    mascotStageRef.current?.setActiveAssisting(Boolean(typingAgentId));
+  }, [typingAgentId]);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -366,6 +389,7 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
   );
   const triggerSyncPulseRef = useRef<() => void>(() => undefined);
   const triggerAgentIdeaRef = useRef<(stationId: string) => void>(() => undefined);
+  const triggerMascotWaveRef = useRef<(durationMs?: number) => void>(() => undefined);
   const commandAgentRef = useRef<
     (
       stationId: string,
@@ -538,7 +562,7 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = !isSoftwareGl;
     controls.dampingFactor = 0.075;
-    controls.minDistance = 5.5;
+    controls.minDistance = 3.2;
     controls.maxDistance = 28;
     controls.maxPolarAngle = Math.PI / 2 - 0.08;
     controls.target.set(...isoPreset.target);
@@ -759,6 +783,15 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
     registerDraggable('plant-mid', createPlantGroup('plant-mid'));
     registerDraggable('plant-sw', createPlantGroup('plant-sw'));
     registerDraggable('plant-se', createPlantGroup('plant-se'));
+
+    // Tristellar Mascot Stage (3D Star Mascot + Live Looping Video Display Stand)
+    const mascotStage = createMascotStageAssembly(maxAniso);
+    mascotStage.setChristmasMode(christmasModeRef.current);
+    mascotStageRef.current = mascotStage;
+    registerDraggable('prop-mascot-stage', mascotStage.group);
+    triggerMascotWaveRef.current = (durationMs = 3400) => {
+      mascotStage.triggerWave(durationMs);
+    };
 
     // Agents Runtime Simulation
     const agentSims: AgentSimRuntime[] = AGENT_CONFIGS.map((cfg, idx) => {
@@ -1219,6 +1252,17 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
             onTriggerSyncRef.current?.();
             return;
           }
+          if (propId === 'mascot') {
+            mascotStage.triggerWave(4200);
+            if (soundEnabledRef.current) {
+              unlockOfficeAudio();
+              playOfficeReadyChime();
+            }
+            setStandUpMode(false);
+            setCameraMode('mascot');
+            applyPresetCameraRef.current('mascot');
+            return;
+          }
           if (propId === 'standup') {
             setStandUpMode((prev) => !prev);
             return;
@@ -1238,17 +1282,23 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
             return;
           }
           if (propId === 'wallboard') {
-            const wallboardId = findWallboardIdUpward(hits[0].object);
-            const targetCam: CameraPresetId =
-              wallboardId === 'west-calendar'
-                ? 'wallcalendar'
-                : wallboardId === 'north-topology'
-                ? 'wallnetwork'
-                : 'wallboard';
+            const wallboardId = findWallboardIdUpward(hits[0].object) as
+              | WallboardScreenId
+              | null;
+            const matchedView = wallboardId
+              ? WALLBOARD_VIEWS.find((v) => v.id === wallboardId)
+              : undefined;
+            const targetCam: CameraPresetId = matchedView
+              ? matchedView.presetId
+              : 'wallboard';
             setStandUpMode(false);
             if (soundEnabledRef.current) {
               unlockOfficeAudio();
               playOfficeSelectPop();
+            }
+            if (matchedView && cameraModeRef.current === targetCam) {
+              setExpandedWallboardId(matchedView.id);
+              return;
             }
             setCameraMode(targetCam);
             applyPresetCameraRef.current(targetCam);
@@ -1289,6 +1339,7 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
     resizeObserver.observe(host);
 
     const projVec = new THREE.Vector3();
+    const mascotWorldPos = new THREE.Vector3();
     const targetBgColor = new THREE.Color();
     const targetHemiSky = new THREE.Color();
     const targetHemiGround = new THREE.Color();
@@ -1427,6 +1478,8 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
       wallDashboards.setGlowIntensity(0.42 + atmo.monitorGlow * 0.42);
       wallDashboards.animate(now, isSoftwareGl);
       christmasDecor.animate(now, dt, isSoftwareGl);
+      mascotStage.setGlowIntensity(0.45 + atmo.monitorGlow * 0.45);
+      mascotStage.animate(now, dt, camera.position);
 
       if (!draggingId) {
         for (const [, group] of draggableGroups.entries()) {
@@ -1760,6 +1813,41 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
         }
       }
 
+      // Project floating TRISTELLAR mascot nameplate & wave bubble
+      const mascotBtn = mascotLabelRef.current;
+      if (mascotBtn) {
+        mascotStage.getWorldPosition(mascotWorldPos);
+        projVec.set(mascotWorldPos.x, 1.68, mascotWorldPos.z);
+        projVec.project(camera);
+        const mascotVisible = projVec.z <= 1 && projVec.z >= -1;
+        if (!mascotVisible) {
+          mascotBtn.style.opacity = '0';
+          mascotBtn.style.pointerEvents = 'none';
+        } else {
+          const msx = (projVec.x * 0.5 + 0.5) * currentHostWidth;
+          const msy = Math.max(
+            58,
+            Math.min(currentHostHeight - 16, (-projVec.y * 0.5 + 0.5) * currentHostHeight)
+          );
+          mascotBtn.style.opacity = '1';
+          mascotBtn.style.pointerEvents = editLayoutModeRef.current ? 'none' : 'auto';
+          mascotBtn.style.transform = `translate3d(${msx.toFixed(1)}px, ${msy.toFixed(1)}px, 0) translate(-50%, -100%)`;
+        }
+        const mBubble = mascotBubbleRef.current;
+        if (mBubble) {
+          const isWaving = mascotStage.isWaving(now);
+          const nextBubbleText = typingAgentIdRef.current
+            ? 'ASSISTING OPS!'
+            : isWaving
+            ? 'MABUHAY OPS!'
+            : '';
+          mBubble.style.display = nextBubbleText ? 'block' : 'none';
+          if (nextBubbleText && mBubble.textContent !== nextBubbleText) {
+            mBubble.textContent = nextBubbleText;
+          }
+        }
+      }
+
       // Throttled subtle keyboard click sound when focused agent is typing
       if (
         soundEnabledRef.current &&
@@ -1895,6 +1983,7 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
       disposed = true;
       wallDashboardRef.current = null;
       christmasDecorRef.current = null;
+      mascotStageRef.current = null;
       cancelAnimationFrame(rafId);
       clearTimeout(swTimerId);
       resizeObserver.disconnect();
@@ -1905,6 +1994,7 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', handlePointerUp);
       controls.dispose();
+      mascotStage.dispose();
       christmasDecor.dispose();
       wallDashboards.dispose();
       envRT.dispose();
@@ -2003,6 +2093,40 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
             </button>
           );
         })}
+
+        {/* Floating Mascot Nameplate */}
+        <button
+          ref={mascotLabelRef}
+          type="button"
+          onClick={() => {
+            triggerMascotWaveRef.current(4200);
+            if (soundEnabledRef.current) {
+              unlockOfficeAudio();
+              playOfficeReadyChime();
+            }
+            setStandUpMode(false);
+            setCameraMode('mascot');
+            applyPresetCameraRef.current('mascot');
+          }}
+          className="absolute top-0 left-0 flex flex-col items-center gap-0.5 focus:outline-none group"
+          style={{ opacity: 0 }}
+        >
+          <div
+            ref={mascotBubbleRef}
+            className="px-2 py-0.5 rounded-md bg-amber-950/95 border border-amber-400/80 text-[10px] font-mono font-semibold text-amber-200 shadow-md whitespace-nowrap"
+            style={{ display: 'none' }}
+          />
+          <span
+            className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-[10px] font-mono font-semibold tracking-wide whitespace-nowrap transition-colors ${
+              cameraMode === 'mascot'
+                ? 'bg-amber-950 border-amber-400 text-amber-100 shadow-lg'
+                : 'bg-slate-950/90 border-amber-500/60 text-amber-200 group-hover:border-amber-400'
+            }`}
+          >
+            <Star className="w-2.5 h-2.5 text-amber-400 fill-amber-400 shrink-0" />
+            <span>TRISTELLAR</span>
+          </span>
+        </button>
       </div>
 
       {/* Floating Top Agent Pill Bar + Follow / Lighting / Sound Controls */}
@@ -2053,6 +2177,28 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
           >
             <Sparkles className="w-3 h-3 text-cyan-400" />
             <span>Sync Core</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              triggerMascotWaveRef.current(4200);
+              if (soundEnabledRef.current) {
+                unlockOfficeAudio();
+                playOfficeReadyChime();
+              }
+              setStandUpMode(false);
+              setCameraMode('mascot');
+              applyPresetCameraRef.current('mascot');
+            }}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium transition-colors whitespace-nowrap ${
+              cameraMode === 'mascot'
+                ? 'bg-amber-500/20 border border-amber-400/80 text-amber-200'
+                : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
+            }`}
+          >
+            <Star className="w-3 h-3 text-amber-400 fill-amber-400" />
+            <span>Mascot</span>
           </button>
         </div>
 
@@ -2294,6 +2440,111 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
 
         {/* Bottom Camera & Edit Controls Toolbar */}
         <div className="pointer-events-auto flex flex-col items-end gap-1.5">
+          {!controlsCollapsed &&
+            (cameraMode === 'wallboard' ||
+              cameraMode === 'wallmain' ||
+              cameraMode === 'wallinfra' ||
+              cameraMode === 'wallnetwork' ||
+              cameraMode === 'walltriage' ||
+              cameraMode === 'wallcalendar') && (() => {
+              const activeIdx = WALLBOARD_VIEWS.findIndex((v) => v.presetId === cameraMode);
+              const activeView = activeIdx >= 0 ? WALLBOARD_VIEWS[activeIdx] : WALLBOARD_VIEWS[0];
+              const prevView =
+                WALLBOARD_VIEWS[
+                  ((activeIdx >= 0 ? activeIdx : 0) - 1 + WALLBOARD_VIEWS.length) %
+                    WALLBOARD_VIEWS.length
+                ];
+              const nextView =
+                WALLBOARD_VIEWS[
+                  ((activeIdx >= 0 ? activeIdx : 0) + 1) % WALLBOARD_VIEWS.length
+                ];
+
+              const focusIndividualWallboard = (presetId: WallboardCameraPresetId) => {
+                setStandUpMode(false);
+                setCameraMode(presetId);
+                applyPresetCameraRef.current(presetId);
+              };
+
+              return (
+                <div className="flex flex-wrap items-center gap-1 bg-slate-950/95 border border-cyan-500/40 rounded-xl p-1.5 shadow-xl">
+                  <button
+                    type="button"
+                    onClick={() => focusIndividualWallboard(prevView.presetId)}
+                    title={`Previous dashboard (${prevView.shortLabel})`}
+                    className="p-1 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 transition-colors"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStandUpMode(false);
+                      setCameraMode('wallboard');
+                      applyPresetCameraRef.current('wallboard');
+                    }}
+                    className={`px-2 py-1 rounded-lg text-[11px] font-medium transition-colors whitespace-nowrap ${
+                      cameraMode === 'wallboard'
+                        ? 'bg-slate-800 text-white border border-slate-600'
+                        : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900'
+                    }`}
+                  >
+                    All 5
+                  </button>
+
+                  {WALLBOARD_VIEWS.map((view) => {
+                    const active = cameraMode === view.presetId;
+                    return (
+                      <button
+                        key={view.id}
+                        type="button"
+                        onClick={() => focusIndividualWallboard(view.presetId)}
+                        className={`px-2 py-1 rounded-lg text-[11px] font-medium transition-colors whitespace-nowrap ${
+                          active
+                            ? 'bg-cyan-500/25 border border-cyan-400/80 text-white'
+                            : 'text-slate-300 hover:text-white hover:bg-slate-900'
+                        }`}
+                      >
+                        {view.shortLabel}
+                      </button>
+                    );
+                  })}
+
+                  <button
+                    type="button"
+                    onClick={() => focusIndividualWallboard(nextView.presetId)}
+                    title={`Next dashboard (${nextView.shortLabel})`}
+                    className="p-1 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 transition-colors"
+                  >
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+
+                  <div className="w-px h-4 bg-slate-800 mx-0.5" />
+
+                  <button
+                    type="button"
+                    onClick={() => setExpandedWallboardId(activeView.id)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-[11px] font-semibold transition-colors whitespace-nowrap"
+                  >
+                    <Expand className="w-3 h-3" />
+                    <span>Inspect Screen</span>
+                  </button>
+
+                  {onOpenModule && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenModule(activeView.moduleTarget, activeView.moduleSubTab)
+                      }
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-200 text-[11px] font-medium transition-colors whitespace-nowrap"
+                    >
+                      <span>Open Module</span>
+                    </button>
+                  )}
+                </div>
+              );
+            })()}
+
           <button
             type="button"
             onClick={() => setControlsCollapsed((prev) => !prev)}
@@ -2317,9 +2568,13 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
               {(
                 [
                   'isometric',
-                  'wallboard',
+                  'mascot',
+                  'wallmain',
+                  'wallinfra',
                   'wallnetwork',
+                  'walltriage',
                   'wallcalendar',
+                  'wallboard',
                   'standup',
                   'server',
                   'lounge',
@@ -2344,6 +2599,9 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
                           setStandUpMode(false);
                           setCameraMode(presetKey);
                           applyPresetCameraRef.current(presetKey);
+                          if (presetKey === 'mascot') {
+                            triggerMascotWaveRef.current(3800);
+                          }
                         }
                       }}
                       className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium transition-colors whitespace-nowrap ${
@@ -2353,7 +2611,10 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
                       }`}
                     >
                       {presetKey === 'standup' && <Users className="w-3 h-3" />}
-                      {presetKey === 'wallboard' && <LayoutDashboard className="w-3 h-3 text-cyan-400" />}
+                      {presetKey === 'mascot' && <Star className="w-3 h-3 text-amber-400 fill-amber-400" />}
+                      {(presetKey === 'wallboard' || presetKey === 'wallmain' || presetKey === 'wallinfra' || presetKey === 'walltriage') && (
+                        <LayoutDashboard className="w-3 h-3 text-cyan-400" />
+                      )}
                       {presetKey === 'wallnetwork' && <Network className="w-3 h-3 text-emerald-400" />}
                       {presetKey === 'wallcalendar' && <CalendarDays className="w-3 h-3 text-indigo-400" />}
                       <span>{preset.label}</span>
@@ -2361,38 +2622,6 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
                   );
                 }
               )}
-
-              {(cameraMode === 'wallboard' ||
-                cameraMode === 'wallcalendar' ||
-                cameraMode === 'wallnetwork') &&
-                onOpenModule && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => onOpenModule('dashboard')}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-cyan-500/20 border border-cyan-400/70 text-cyan-200 hover:bg-cyan-500/30 text-[11px] font-medium transition-colors whitespace-nowrap"
-                    >
-                      <LayoutDashboard className="w-3 h-3" />
-                      <span>Open Full Dashboard</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onOpenModule('calendar')}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-500/20 border border-indigo-400/70 text-indigo-200 hover:bg-indigo-500/30 text-[11px] font-medium transition-colors whitespace-nowrap"
-                    >
-                      <CalendarDays className="w-3 h-3" />
-                      <span>Open Full Calendar</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onOpenModule('comms', 'wifi')}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500/20 border border-emerald-400/70 text-emerald-200 hover:bg-emerald-500/30 text-[11px] font-medium transition-colors whitespace-nowrap"
-                    >
-                      <Network className="w-3 h-3" />
-                      <span>Open Network &amp; Wi-Fi</span>
-                    </button>
-                  </>
-                )}
 
               <div className="w-px h-4 bg-slate-800 mx-0.5" />
 
@@ -2443,6 +2672,21 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
         </div>
       </div>
 
+      {/* Crisp Full-Size Individual Wallboard Live Viewer Modal */}
+      <WallboardInspectorModal
+        screenId={expandedWallboardId}
+        wallMetrics={wallMetrics}
+        christmasMode={christmasMode}
+        onSelectScreen={(screenId, presetId) => {
+          setExpandedWallboardId(screenId);
+          setStandUpMode(false);
+          setCameraMode(presetId);
+          applyPresetCameraRef.current(presetId);
+        }}
+        onClose={() => setExpandedWallboardId(null)}
+        onOpenModule={onOpenModule}
+      />
+
       {/* Right-Side Slide-Out Agent Chat Drawer */}
       <AgentChatDrawer
         isOpen={drawerOpen}
@@ -2459,6 +2703,14 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
         }}
         onReplyCompleted={(agentId) => {
           triggerAgentIdeaRef.current(agentId);
+          triggerMascotWaveRef.current(3600);
+        }}
+        onWaveMascot={() => {
+          triggerMascotWaveRef.current(4200);
+          if (soundEnabledRef.current) {
+            unlockOfficeAudio();
+            playOfficeReadyChime();
+          }
         }}
       />
     </div>

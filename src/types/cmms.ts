@@ -349,6 +349,7 @@ export interface CmmsDatabase {
   helpdeskTickets: HelpdeskTicket[];
   googleSheetLinks: GoogleSheetLink[];
   assetBundles: AssetBundle[];
+  itNotes?: ItNote[];
 }
 
 export type ActiveModule =
