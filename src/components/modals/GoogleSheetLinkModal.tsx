@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { ExternalLink, FileSpreadsheet, AlertCircle } from 'lucide-react';
+import { ExternalLink, FileSpreadsheet, AlertCircle, FolderSearch } from 'lucide-react';
 import { GoogleSheetLink, GoogleSheetTargetModule } from '../../types/cmms';
 import {
   extractSheetMeta,
@@ -7,6 +7,7 @@ import {
   normalizeGoogleSheetUrl,
 } from '../../utils/googleSheets';
 import { generateUid } from '../../utils/csv';
+import { GoogleWorkspaceSheetsPanel } from './GoogleWorkspaceSheetsPanel';
 import { Modal } from '../ui/Modal';
 
 interface GoogleSheetLinkModalProps {
@@ -30,6 +31,7 @@ export const GoogleSheetLinkModal: React.FC<GoogleSheetLinkModalProps> = ({
     useState<GoogleSheetTargetModule>(defaultModuleTarget);
   const [description, setDescription] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [showDrivePicker, setShowDrivePicker] = useState(false);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -45,6 +47,7 @@ export const GoogleSheetLinkModal: React.FC<GoogleSheetLinkModalProps> = ({
       setDescription('');
     }
     setError(null);
+    setShowDrivePicker(false);
   }, [isOpen, editingLink, defaultModuleTarget]);
 
   const urlMeta = useMemo(() => {
@@ -137,12 +140,36 @@ export const GoogleSheetLinkModal: React.FC<GoogleSheetLinkModalProps> = ({
         </div>
 
         <div>
-          <label
-            htmlFor="gs-url-input"
-            className="block text-xs font-medium text-stone-700 dark:text-stone-300 mb-1"
-          >
-            Google Sheets URL <span className="text-rose-600">*</span>
-          </label>
+          <div className="flex items-center justify-between gap-2 mb-1">
+            <label
+              htmlFor="gs-url-input"
+              className="block text-xs font-medium text-stone-700 dark:text-stone-300"
+            >
+              Google Sheets URL <span className="text-rose-600">*</span>
+            </label>
+            <button
+              type="button"
+              onClick={() => setShowDrivePicker((prev) => !prev)}
+              className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 hover:underline"
+            >
+              <FolderSearch className="w-3.5 h-3.5" />
+              <span>{showDrivePicker ? 'Hide Drive Browser' : 'Pick from Google Drive'}</span>
+            </button>
+          </div>
+          {showDrivePicker && (
+            <div className="mb-3">
+              <GoogleWorkspaceSheetsPanel
+                pickerOnly
+                syncTarget={moduleTarget}
+                onLinkFromDrive={({ title, url: pickedUrl }) => {
+                  if (!label.trim()) setLabel(title);
+                  setUrl(pickedUrl);
+                  setError(null);
+                  setShowDrivePicker(false);
+                }}
+              />
+            </div>
+          )}
           <input
             id="gs-url-input"
             type="text"

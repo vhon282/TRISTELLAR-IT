@@ -290,6 +290,10 @@ export interface GoogleSheetLink {
   moduleTarget: GoogleSheetTargetModule;
   description?: string;
   isDefault?: boolean;
+  autoSyncEnabled?: boolean;
+  csvUrl?: string;
+  lastSyncedAt?: string;
+  lastSyncSummary?: string;
 }
 
 export type BundleAccessoryCategory =

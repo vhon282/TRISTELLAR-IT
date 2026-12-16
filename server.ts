@@ -26,6 +26,8 @@ import type {
   TeamChatMessage,
 } from './src/types/cmms.ts';
 import { matchHardwarePhotoLocally } from './src/utils/assetPhotos.ts';
+import { buildGoogleSheetCsvExportUrl } from './src/utils/googleSheets.ts';
+import { applySheetRowsToCmmsPayload } from './src/utils/sheetSyncMapper.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -2985,7 +2987,10 @@ async function startServer(): Promise<void> {
   const defaultJsonParser = express.json({ limit: '1mb' });
   const chatJsonParser = express.json({ limit: '10mb' });
   app.use((req, res, next) => {
-    if (req.url === '/api/agent/chat' || req.url === '/TRISTELLAR-IT/api/agent/chat') {
+    if (
+      req.url === '/api/agent/chat' ||
+      req.url === '/TRISTELLAR-IT/api/agent/chat'
+    ) {
       return chatJsonParser(req, res, next);
     }
     return defaultJsonParser(req, res, next);
@@ -4307,6 +4312,106 @@ async function startServer(): Promise<void> {
       }
     }
   );
+
+  app.post('/api/sheets/pull', async (req: Request, res: Response) => {
+    try {
+      if (!isValidSupabaseUrl || !SUPABASE_CLIENT_KEY || !serverSupabase) {
+        return res.status(500).json({ error: 'Supabase is not configured on the server.' });
+      }
+
+      const authHeader = String(req.headers.authorization || '').trim();
+      const bearerToken = authHeader.toLowerCase().startsWith('bearer ')
+        ? authHeader.slice(7).trim()
+        : '';
+      if (!bearerToken) {
+        return res.status(401).json({ error: 'Unauthorized: sign in to CMMS first.' });
+      }
+
+      const { data: userData, error: authError } = await serverSupabase.auth.getUser(
+        bearerToken
+      );
+      if (authError || !userData.user) {
+        return res.status(401).json({ error: 'Unauthorized: valid session required.' });
+      }
+      const dbClient = createUserScopedSupabase(bearerToken);
+      if (!dbClient) {
+        return res.status(500).json({ error: 'Failed to initialize Supabase client.' });
+      }
+
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+        sheetUrl?: unknown;
+        csvUrl?: unknown;
+        moduleTarget?: unknown;
+        sheetName?: unknown;
+      };
+      const rawUrl =
+        (typeof body.csvUrl === 'string' && body.csvUrl.trim()) ||
+        (typeof body.sheetUrl === 'string' && body.sheetUrl.trim()) ||
+        '';
+      const exportUrl = buildGoogleSheetCsvExportUrl(rawUrl);
+      if (!exportUrl) {
+        return res.status(400).json({
+          error:
+            'Please provide a valid Google Sheets URL (https://docs.google.com/spreadsheets/...).',
+        });
+      }
+
+      const fetchCtrl = new AbortController();
+      const timeout = setTimeout(() => fetchCtrl.abort(), 12_000);
+      let csvText = '';
+      try {
+        const sheetRes = await fetch(exportUrl, {
+          method: 'GET',
+          signal: fetchCtrl.signal,
+          redirect: 'follow',
+        });
+        if (!sheetRes.ok) {
+          return res.status(422).json({
+            error: `Google Sheet returned HTTP ${sheetRes.status}. Make sure the sheet is shared as "Anyone with the link" or "Published to web", or use Google Apps Script live push instead.`,
+          });
+        }
+        const ct = (sheetRes.headers.get('content-type') || '').toLowerCase();
+        csvText = await sheetRes.text();
+        if (csvText.length > 5 * 1024 * 1024) {
+          return res.status(413).json({ error: 'Google Sheet CSV exceeds 5MB sync limit.' });
+        }
+        if (
+          ct.includes('text/html') ||
+          csvText.trimStart().toLowerCase().startsWith('<!doctype html') ||
+          csvText.trimStart().toLowerCase().startsWith('<html')
+        ) {
+          return res.status(422).json({
+            error:
+              'Google returned a sign-in HTML page instead of CSV rows. Set sheet sharing to "Anyone with the link (Viewer)" or use Google Apps Script Auto-Sync for private sheets.',
+          });
+        }
+      } finally {
+        clearTimeout(timeout);
+      }
+
+      const currentPayload = await loadCmmsStatePayload(dbClient);
+      const syncResult = applySheetRowsToCmmsPayload(currentPayload, {
+        moduleTarget: typeof body.moduleTarget === 'string' ? body.moduleTarget : undefined,
+        sheetName: typeof body.sheetName === 'string' ? body.sheetName : undefined,
+        sheetUrl: typeof body.sheetUrl === 'string' ? body.sheetUrl : rawUrl,
+        csvText,
+      });
+
+      await saveCmmsStatePayload(dbClient, syncResult.nextPayload, userData.user.id);
+      return res.json({
+        ok: true,
+        moduleResolved: syncResult.moduleResolved,
+        processed: syncResult.processed,
+        created: syncResult.created,
+        updated: syncResult.updated,
+        summary: syncResult.summary,
+        syncedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to pull Google Sheet CSV.';
+      return res.status(400).json({ error: msg });
+    }
+  });
 
   app.all('/api/*', (_req: Request, res: Response) => {
     return res.status(404).json({ error: 'API endpoint not found.' });

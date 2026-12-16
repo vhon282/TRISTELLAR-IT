@@ -1,4 +1,4 @@
-import { GoogleSheetTargetModule } from '../types/cmms';
+import type { GoogleSheetTargetModule } from '../types/cmms.ts';
 
 export const MODULE_TARGET_LABELS: Record<GoogleSheetTargetModule, string> = {
   helpdesk: 'Helpdesk Report',
@@ -18,6 +18,8 @@ export const MODULE_TARGET_OPTIONS: {
   { value: 'comms', label: 'IT Comms Hub (+ Dashboard)' },
   { value: 'dashboard', label: 'Dashboard Quick Links Only' },
 ];
+
+export type SheetSyncTarget = GoogleSheetTargetModule | 'parts' | 'auto';
 
 export function normalizeGoogleSheetUrl(raw: string): {
   valid: boolean;
@@ -72,5 +74,39 @@ export function extractSheetMeta(url: string): { sheetId?: string; gid?: string 
     };
   } catch {
     return {};
+  }
+}
+
+/**
+ * Converts a standard Google Sheets URL (or published CSV URL) into a safe CSV download URL.
+ * Strictly validates that the host is docs.google.com under /spreadsheets/.
+ */
+export function buildGoogleSheetCsvExportUrl(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:') return null;
+    if (parsed.hostname.toLowerCase() !== 'docs.google.com') return null;
+    if (!parsed.pathname.startsWith('/spreadsheets/')) return null;
+
+    if (
+      parsed.pathname.includes('/pub') &&
+      (parsed.searchParams.get('output') === 'csv' || parsed.searchParams.get('single') === 'true')
+    ) {
+      parsed.searchParams.set('output', 'csv');
+      return parsed.toString();
+    }
+
+    const meta = extractSheetMeta(parsed.toString());
+    if (!meta.sheetId) return null;
+    const exportUrl = new URL(
+      `https://docs.google.com/spreadsheets/d/${meta.sheetId}/export`
+    );
+    exportUrl.searchParams.set('format', 'csv');
+    if (meta.gid) {
+      exportUrl.searchParams.set('gid', meta.gid);
+    }
+    return exportUrl.toString();
+  } catch {
+    return null;
   }
 }

@@ -20,6 +20,7 @@ import {
   BellRing,
   Bot,
   CalendarDays,
+  FileSpreadsheet,
 } from 'lucide-react';
 import {
   ActiveModule,
@@ -92,7 +93,13 @@ import { OperationsCalendarModule } from './components/modules/OperationsCalenda
 import { BackupRestoreModal } from './components/modals/BackupRestoreModal';
 import { DeltaAlertModal } from './components/modals/DeltaAlertModal';
 import { GoogleSheetLinkModal } from './components/modals/GoogleSheetLinkModal';
+import { GoogleSheetAutoSyncModal } from './components/modals/GoogleSheetAutoSyncModal';
 import { AgentChatModal } from './components/modals/AgentChatModal';
+import {
+  OPEN_SHEETS_AUTOSYNC_EVENT,
+  pullGoogleSheetNow,
+} from './services/googleSheetsSync';
+import { applySheetRowsToCmmsPayload } from './utils/sheetSyncMapper';
 import { ScannedBundlePage } from './components/bundles/ScannedBundlePage';
 import { VoucherRegistrationPage } from './components/vouchers/VoucherRegistrationPage';
 import { LoginScreen } from './components/auth/LoginScreen';
@@ -204,6 +211,11 @@ export default function App() {
   const [sheetModalOpen, setSheetModalOpen] = useState(false);
   const [editingSheetLink, setEditingSheetLink] = useState<GoogleSheetLink | null>(null);
   const [sheetDefaultTarget, setSheetDefaultTarget] =
+    useState<GoogleSheetTargetModule>('dashboard');
+  const [autoSyncModalOpen, setAutoSyncModalOpen] = useState(false);
+  const [autoSyncInitialLink, setAutoSyncInitialLink] =
+    useState<GoogleSheetLink | null>(null);
+  const [autoSyncDefaultTarget, setAutoSyncDefaultTarget] =
     useState<GoogleSheetTargetModule>('dashboard');
 
   const [scannedRoute, setScannedRoute] = useState<{
@@ -682,6 +694,65 @@ export default function App() {
       }
     });
   }, [authUser, voucherFormRoute]);
+
+  useEffect(() => {
+    const onOpenAutoSync = (ev: Event) => {
+      const detail = (ev as CustomEvent<{
+        moduleTarget?: GoogleSheetTargetModule;
+        link?: GoogleSheetLink | null;
+      }>).detail;
+      setAutoSyncDefaultTarget(detail?.moduleTarget || 'dashboard');
+      setAutoSyncInitialLink(detail?.link || null);
+      setAutoSyncModalOpen(true);
+    };
+    window.addEventListener(OPEN_SHEETS_AUTOSYNC_EVENT, onOpenAutoSync);
+    return () => window.removeEventListener(OPEN_SHEETS_AUTOSYNC_EVENT, onOpenAutoSync);
+  }, []);
+
+  useEffect(() => {
+    if (!authUser || voucherFormRoute || !isLoaded) return;
+    const autoLinks = (db.googleSheetLinks || []).filter((l) => Boolean(l.autoSyncEnabled));
+    if (autoLinks.length === 0) return;
+
+    let cancelled = false;
+    let running = false;
+
+    const runAutoPull = async () => {
+      if (cancelled || running || document.visibilityState === 'hidden') return;
+      running = true;
+      let anyMutated = false;
+      try {
+        for (const link of autoLinks) {
+          if (cancelled) break;
+          try {
+            const res = await pullGoogleSheetNow({
+              sheetUrl: link.url,
+              csvUrl: link.csvUrl,
+              moduleTarget: link.moduleTarget === 'dashboard' ? undefined : link.moduleTarget,
+            });
+            if (res.processed > 0) {
+              anyMutated = true;
+            }
+          } catch {
+            // Skip transient sheet pull errors during background auto-poll
+          }
+        }
+        if (anyMutated && !cancelled) {
+          await refreshWorkspaceAfterAgentMutation();
+        }
+      } finally {
+        running = false;
+      }
+    };
+
+    const initialTimer = window.setTimeout(runAutoPull, 1_500);
+    const timer = window.setInterval(runAutoPull, 120_000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(initialTimer);
+      window.clearInterval(timer);
+    };
+  }, [authUser, voucherFormRoute, isLoaded, JSON.stringify((db.googleSheetLinks || []).filter((l) => l.autoSyncEnabled).map((l) => `${l.id}:${l.url}:${l.csvUrl || ''}`))]);
 
   // Load recent unacknowledged deltas & monitor_state on mount + subscribe to INSERT/UPDATE Realtime
   useEffect(() => {
@@ -1827,6 +1898,28 @@ export default function App() {
 
             <button
               type="button"
+              onClick={() => {
+                setAutoSyncDefaultTarget(
+                  activeModule === 'assets' ||
+                    activeModule === 'maintenance' ||
+                    activeModule === 'helpdesk' ||
+                    activeModule === 'comms'
+                    ? activeModule
+                    : 'dashboard'
+                );
+                setAutoSyncInitialLink(null);
+                setAutoSyncModalOpen(true);
+              }}
+              aria-label="Connect Google Sheets"
+              title="Google Sheets & Drive Sync"
+              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-medium rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50/80 dark:bg-emerald-950/35 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100 dark:hover:bg-emerald-950/60 transition-colors whitespace-nowrap shrink-0"
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5" />
+              <span className="hidden lg:inline">Google Sheets</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setBackupModalOpen(true)}
               className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-medium rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200 hover:bg-stone-50 dark:hover:bg-stone-800 transition-colors whitespace-nowrap shrink-0"
             >
@@ -2257,6 +2350,46 @@ export default function App() {
         defaultModuleTarget={sheetDefaultTarget}
         onClose={() => setSheetModalOpen(false)}
         onSave={handleSaveSheetLink}
+      />
+
+      <GoogleSheetAutoSyncModal
+        isOpen={autoSyncModalOpen}
+        onClose={() => setAutoSyncModalOpen(false)}
+        db={db}
+        links={db.googleSheetLinks || []}
+        initialLink={autoSyncInitialLink}
+        defaultModuleTarget={autoSyncDefaultTarget}
+        onUpdateLink={handleSaveSheetLink}
+        onLinkFromDrive={({ title, url, moduleTarget }) => {
+          handleSaveSheetLink({
+            id: generateUid('gs'),
+            label: title,
+            url,
+            moduleTarget,
+            description: 'Connected via Google Drive',
+            isDefault: false,
+          });
+        }}
+        onImportCsvToCmms={async ({ csvText, sheetUrl, sheetName, moduleTarget }) => {
+          let resultSummary = '';
+          let resultProcessed = 0;
+          updateDb((prev) => {
+            const syncRes = applySheetRowsToCmmsPayload(
+              prev as unknown as Record<string, unknown>,
+              {
+                csvText,
+                sheetUrl,
+                sheetName,
+                moduleTarget,
+              }
+            );
+            resultSummary = syncRes.summary;
+            resultProcessed = syncRes.processed;
+            return syncRes.nextPayload as unknown as CmmsDatabase;
+          });
+          return { summary: resultSummary, processed: resultProcessed };
+        }}
+        onSyncedReload={refreshWorkspaceAfterAgentMutation}
       />
 
       <DeltaAlertModal

@@ -383,6 +383,18 @@ function normalizeGoogleSheetLinks(raw: GoogleSheetLink[]): GoogleSheetLink[] {
         moduleTarget: target,
         description: item.description ? String(item.description).trim() : '',
         isDefault: Boolean(item.isDefault),
+        ...(typeof item.autoSyncEnabled === 'boolean'
+          ? { autoSyncEnabled: item.autoSyncEnabled }
+          : {}),
+        ...(typeof item.csvUrl === 'string' && item.csvUrl.trim()
+          ? { csvUrl: item.csvUrl.trim() }
+          : {}),
+        ...(typeof item.lastSyncedAt === 'string' && item.lastSyncedAt.trim()
+          ? { lastSyncedAt: item.lastSyncedAt.trim() }
+          : {}),
+        ...(typeof item.lastSyncSummary === 'string' && item.lastSyncSummary.trim()
+          ? { lastSyncSummary: item.lastSyncSummary.trim() }
+          : {}),
       };
     });
 }
