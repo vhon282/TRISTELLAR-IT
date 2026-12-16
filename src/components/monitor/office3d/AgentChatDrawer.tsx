@@ -483,6 +483,10 @@ export const AgentChatDrawer: React.FC<AgentChatDrawerProps> = ({
     setSending(true);
     onTypingStateChange?.(targetAgent, true);
 
+    requestAbortRef.current?.abort();
+    const controller = new AbortController();
+    requestAbortRef.current = controller;
+
     try {
       const { response, repairResult } = await sendAgentChatMessageWithSelfRepair({
         agentId: targetAgent,
@@ -491,6 +495,7 @@ export const AgentChatDrawer: React.FC<AgentChatDrawerProps> = ({
         history: priorHistory,
         allowWriteActions,
         model: selectedModel,
+        signal: controller.signal,
         onRepairProgress: (statusText) => setRepairStatusText(statusText),
       });
 
@@ -529,6 +534,9 @@ export const AgentChatDrawer: React.FC<AgentChatDrawerProps> = ({
         err instanceof Error ? err.message : 'Unable to reach agent chat right now.'
       );
     } finally {
+      if (requestAbortRef.current === controller) {
+        requestAbortRef.current = null;
+      }
       setRepairStatusText(null);
       setSending(false);
       onTypingStateChange?.(targetAgent, false);

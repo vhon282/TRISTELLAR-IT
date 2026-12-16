@@ -1847,7 +1847,19 @@ Deno.serve(async (req: Request) => {
           lastStepErr = err;
           const errMsg = err instanceof Error ? err.message : 'Model step failed.';
           const lower = errMsg.toLowerCase();
-          if (lower.includes('429') || lower.includes('quota') || lower.includes('resource_exhausted') || lower.includes('api key')) {
+          if (
+            lower.includes('429') ||
+            lower.includes('quota') ||
+            lower.includes('resource_exhausted') ||
+            lower.includes('api key') ||
+            lower.includes('api_key_invalid') ||
+            lower.includes('401') ||
+            lower.includes('403') ||
+            lower.includes('unauthenticated') ||
+            lower.includes('permission_denied') ||
+            lower.includes('service account') ||
+            lower.includes('deleted or disabled')
+          ) {
             throw err;
           }
           if (candidate === 'gemini-4-hydrogen') {
@@ -2050,14 +2062,27 @@ Deno.serve(async (req: Request) => {
       ...(serverSelfRepair ? { selfRepair: serverSelfRepair } : {}),
     });
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Unexpected agent-chat Edge Function error.';
-    const lower = msg.toLowerCase();
+    const rawMsg = err instanceof Error ? err.message : 'Unexpected agent-chat Edge Function error.';
+    const lower = rawMsg.toLowerCase();
+    const isKeyAuthErr =
+      lower.includes('api key') ||
+      lower.includes('api_key_invalid') ||
+      lower.includes('unauthenticated') ||
+      lower.includes('permission_denied') ||
+      lower.includes('service account') ||
+      lower.includes('deleted or disabled') ||
+      lower.includes('gemini_api_key');
+    const msg = isKeyAuthErr
+      ? `Gemini API authentication failed (check GEMINI_API_KEY in Supabase Edge Function Secrets). Upstream: ${rawMsg.slice(0, 240)}`
+      : rawMsg;
     const status =
       lower.includes('429') || lower.includes('quota') || lower.includes('resource_exhausted')
         ? 429
+        : isKeyAuthErr
+        ? 401
         : lower.includes('503') || lower.includes('unavailable')
         ? 503
         : 500;
-    return jsonResponse({ error: msg }, status);
+    return jsonResponse({ error: msg, serverFallbackExhausted: status === 503 }, status);
   }
 });

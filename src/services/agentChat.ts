@@ -158,6 +158,26 @@ class AgentRequestTimeoutError extends Error {
   }
 }
 
+class AgentServerExhaustedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'AgentServerExhaustedError';
+  }
+}
+
+function isGeminiServerKeyFailureMessage(msg: string): boolean {
+  const lower = (msg || '').toLowerCase();
+  return (
+    lower.includes('gemini_api_key') ||
+    lower.includes('gemini api authentication failed') ||
+    lower.includes('api_key_invalid') ||
+    lower.includes('api key not valid') ||
+    lower.includes('bound service account') ||
+    lower.includes('deleted or disabled') ||
+    lower.includes('settings > secrets')
+  );
+}
+
 export function getAgentChatProfile(agentId: AgentChatId): AgentChatProfile {
   return (
     AGENT_CHAT_PROFILES.find((profile) => profile.id === agentId) ||
@@ -436,9 +456,37 @@ export async function sendAgentChatMessage(params: {
     }
   }
 
-  const payload = (await res.json()) as AgentChatResponse & { error?: string };
+  const payload = (await res.json()) as AgentChatResponse & {
+    error?: string;
+    serverFallbackExhausted?: boolean;
+  };
   if (!res.ok) {
-    throw new Error(payload.error || `Agent chat failed (${res.status}).`);
+    const serverErrMsg = payload.error || `Agent chat failed (${res.status}).`;
+    // If Express server failed due to a missing/disabled GEMINI_API_KEY (not operator auth),
+    // try Supabase Edge Function "agent-chat" in case its GEMINI_API_KEY secret is active.
+    if (isGeminiServerKeyFailureMessage(serverErrMsg)) {
+      try {
+        return await invokeAgentChatEdgeFunction({
+          agentId: params.agentId,
+          message: params.message,
+          compactHistory,
+          allowWriteActions,
+          model: params.model,
+          attachments: wireAttachments,
+          signal: params.signal,
+        });
+      } catch (edgeErr) {
+        if (edgeErr instanceof AgentRequestCancelledError) {
+          throw edgeErr;
+        }
+        // Surface the primary Express server key diagnostic if Edge Function also fails/unavailable
+        throw new Error(serverErrMsg);
+      }
+    }
+    if (payload.serverFallbackExhausted || res.status === 503) {
+      throw new AgentServerExhaustedError(serverErrMsg);
+    }
+    throw new Error(serverErrMsg);
   }
   const clientTotalMs = Math.max(1, Math.round(performance.now() - startedAt));
   return {
@@ -470,7 +518,7 @@ export async function sendAgentChatMessageWithSelfRepair(params: {
     if (err instanceof AgentRequestCancelledError || params.signal?.aborted) {
       throw new AgentRequestCancelledError();
     }
-    if (err instanceof AgentRequestTimeoutError) {
+    if (err instanceof AgentRequestTimeoutError || err instanceof AgentServerExhaustedError) {
       throw err;
     }
     const rawError =

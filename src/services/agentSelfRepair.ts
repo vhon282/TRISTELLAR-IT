@@ -45,14 +45,20 @@ export function analyzeAgentError(rawError: string): AnalyzedAgentError {
     lower.includes('api_key_invalid') ||
     lower.includes('secret is not configured') ||
     lower.includes('supabase is not configured') ||
-    lower.includes('gemini api authentication failed')
+    lower.includes('gemini api authentication failed') ||
+    lower.includes('bound service account') ||
+    lower.includes('deleted or disabled') ||
+    lower.includes('unauthenticated') ||
+    lower.includes('settings > secrets')
   ) {
     return {
       category: 'configuration',
       diagnosis:
-        'The backend or Edge Function is missing a valid GEMINI_API_KEY configuration.',
+        lower.includes('service account') || lower.includes('deleted or disabled')
+          ? 'The Gemini API key in Settings > Secrets is bound to a deleted or disabled Google Cloud service account.'
+          : 'The backend or Edge Function is missing a valid GEMINI_API_KEY configuration.',
       fixHint:
-        'Check GEMINI_API_KEY in Settings > Secrets (for the hosted server) or Supabase Edge Function Secrets (for agent-chat).',
+        'Update GEMINI_API_KEY in Settings > Secrets (hosted server) or Supabase Edge Function Secrets (agent-chat) with an active Gemini API key.',
     };
   }
 

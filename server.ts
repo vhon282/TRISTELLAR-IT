@@ -402,6 +402,7 @@ function isGeminiAuthFailure(err: unknown): boolean {
   const e = err as { status?: unknown; code?: unknown; message?: unknown };
   const status = Number(e.status ?? e.code ?? 0);
   const msg = String(e.message || '');
+  const lower = msg.toLowerCase();
   return (
     status === 401 ||
     status === 403 ||
@@ -409,7 +410,9 @@ function isGeminiAuthFailure(err: unknown): boolean {
     msg.includes('ACCESS_TOKEN_TYPE_UNSUPPORTED') ||
     msg.includes('API_KEY_INVALID') ||
     msg.includes('UNAUTHENTICATED') ||
-    msg.includes('PERMISSION_DENIED')
+    msg.includes('PERMISSION_DENIED') ||
+    lower.includes('bound service account') ||
+    lower.includes('deleted or disabled')
   );
 }
 
@@ -545,9 +548,12 @@ async function runGeminiWithRetryAndFallback<T>(
     } catch (err) {
       if (isGeminiAuthFailure(err)) {
         const detail = sanitizeGeminiErrorDetail(err);
-        throw new GeminiAuthError(
-          `Gemini API authentication failed (check GEMINI_API_KEY and Generative Language API status in Settings > Secrets).${detail ? ` Upstream: ${detail}` : ''}`
-        );
+        const lowerDetail = detail.toLowerCase();
+        const hint =
+          lowerDetail.includes('service account') || lowerDetail.includes('deleted or disabled')
+            ? 'Gemini API key authentication failed because its bound Google Cloud service account is deleted or disabled. Replace GEMINI_API_KEY in Settings > Secrets.'
+            : 'Gemini API authentication failed (check GEMINI_API_KEY and Generative Language API status in Settings > Secrets).';
+        throw new GeminiAuthError(`${hint}${detail ? ` Upstream: ${detail}` : ''}`);
       }
       lastErr = err;
       if (isGeminiCapacityError(err)) {
@@ -595,10 +601,21 @@ async function generateGeminiContentWithGuardrails(
   const apiKey = getValidatedGeminiApiKey();
   const ai = getSharedGeminiClient(apiKey);
 
-  const primaryModel = typeof params.model === 'string' ? params.model : 'gemini-4-hydrogen';
-  return runGeminiWithRetryAndFallback(primaryModel, (model) =>
-    ai.models.generateContent({ ...params, model })
-  );
+  const primaryModel = typeof params.model === 'string' ? params.model : DEFAULT_FAST_MODEL;
+  return runGeminiWithRetryAndFallback(primaryModel, (model) => {
+    const { signal, cleanup } = createScopedTimeoutSignal(15_000);
+    return ai.models
+      .generateContent({
+        ...params,
+        model,
+        config: {
+          ...(params.config || {}),
+          abortSignal: signal,
+          ...getModelThinkingConfig(model),
+        },
+      })
+      .finally(cleanup);
+  });
 }
 
 async function summarizeDeltasWithGemini(deltas: RawDeltaCandidate[]): Promise<
@@ -611,7 +628,7 @@ async function summarizeDeltasWithGemini(deltas: RawDeltaCandidate[]): Promise<
   }>
 > {
   const response = await generateGeminiContentWithGuardrails({
-    model: 'gemini-4-hydrogen',
+    model: DEFAULT_FAST_MODEL,
     contents: JSON.stringify(
       deltas.map((d) => ({
         sourceKey: d.sourceKey,
@@ -4277,6 +4294,7 @@ async function startServer(): Promise<void> {
         }
         if (isGeminiTransientError(err)) {
           return res.status(503).json({
+            serverFallbackExhausted: true,
             error:
               'The AI model is experiencing temporary high demand across Gemini servers. Please click Retry in a few seconds.',
           });

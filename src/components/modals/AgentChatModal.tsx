@@ -223,6 +223,17 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const requestAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      requestAbortRef.current?.abort();
+    };
+  }, []);
+
+  const handleCancelSend = () => {
+    requestAbortRef.current?.abort();
+  };
 
   useEffect(() => {
     if (isOpen) {
@@ -362,6 +373,10 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
     }));
     setSending(true);
 
+    requestAbortRef.current?.abort();
+    const controller = new AbortController();
+    requestAbortRef.current = controller;
+
     try {
       const { response, repairResult } = await sendAgentChatMessageWithSelfRepair({
         agentId: targetAgent,
@@ -370,6 +385,7 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
         history: priorHistory,
         allowWriteActions,
         model: selectedModel,
+        signal: controller.signal,
         onRepairProgress: (statusText) => setRepairStatusText(statusText),
       });
 
@@ -417,6 +433,9 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
         priorHistory,
       });
     } finally {
+      if (requestAbortRef.current === controller) {
+        requestAbortRef.current = null;
+      }
       setRepairStatusText(null);
       setSending(false);
     }
@@ -430,6 +449,10 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
     setRepairReport(null);
     setSending(true);
 
+    requestAbortRef.current?.abort();
+    const controller = new AbortController();
+    requestAbortRef.current = controller;
+
     try {
       const { response, repairResult } = await sendAgentChatMessageWithSelfRepair({
         agentId: targetAgent,
@@ -438,6 +461,7 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
         history: priorHistory,
         allowWriteActions,
         model: selectedModel,
+        signal: controller.signal,
         onRepairProgress: (statusText) => setRepairStatusText(statusText),
       });
 
@@ -474,6 +498,9 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
         err instanceof Error ? err.message : 'Unable to reach agent chat right now.';
       setChatError(message);
     } finally {
+      if (requestAbortRef.current === controller) {
+        requestAbortRef.current = null;
+      }
       setRepairStatusText(null);
       setSending(false);
     }
@@ -877,6 +904,13 @@ export const AgentChatModal: React.FC<AgentChatModalProps> = ({
                           {(elapsedMs / 1000).toFixed(1)}s
                         </span>
                       )}
+                      <button
+                        type="button"
+                        onClick={handleCancelSend}
+                        className="px-2 py-0.5 rounded border border-stone-200 dark:border-stone-700 bg-stone-100 dark:bg-stone-800 hover:bg-stone-200 dark:hover:bg-stone-700 text-[10px] font-medium text-stone-700 dark:text-stone-200 transition-colors"
+                      >
+                        Stop
+                      </button>
                     </div>
                   </div>
                 )}
