@@ -15,6 +15,7 @@ import {
   Upload,
   Pencil,
   Trash2,
+  Printer,
 } from 'lucide-react';
 import {
   AnyDeskEntry,
@@ -33,9 +34,13 @@ import { StatusBadge } from '../ui/StatusBadge';
 import { Modal } from '../ui/Modal';
 import { ModuleGoogleSheetsBar } from '../ui/ModuleGoogleSheetsBar';
 import { CsvImportModal } from '../modals/CsvImportModal';
+import { VoucherPrintModal } from '../modals/VoucherPrintModal';
 import { exportToCsv, generateUid, pickField } from '../../utils/csv';
 import { isPortalVoucherRowSet, parsePortalVoucherRows } from '../../utils/wifiVouchers';
-import { buildRuijieVoucherFormUrl } from '../../services/voucherSubmissions';
+import {
+  buildCurrentHostVoucherFormUrl,
+  buildRuijieVoucherFormUrl,
+} from '../../services/voucherSubmissions';
 
 export type CommsSubTab = 'anydesk' | 'cctv' | 'radio' | 'wifi';
 
@@ -161,6 +166,8 @@ export const CommsDirectoryModule: React.FC<CommsDirectoryModuleProps> = ({
     useState<VoucherDeviceType>('Company Laptop');
 
   const [voucherModalOpen, setVoucherModalOpen] = useState(false);
+  const [printVoucherModalOpen, setPrintVoucherModalOpen] = useState(false);
+  const [printTargetVoucher, setPrintTargetVoucher] = useState<WifiVoucher | null>(null);
   const [newVoucherCodesText, setNewVoucherCodesText] = useState('');
   const [newVoucherGroup, setNewVoucherGroup] = useState<'Employee' | 'GUEST'>('Employee');
   const [newVoucherDeviceType, setNewVoucherDeviceType] =
@@ -675,6 +682,19 @@ export const CommsDirectoryModule: React.FC<CommsDirectoryModuleProps> = ({
                   <span>Reload Vouchers</span>
                 </button>
               )}
+              <button
+                type="button"
+                disabled={wifiVouchers.length === 0}
+                onClick={() => {
+                  setPrintTargetVoucher(null);
+                  setPrintVoucherModalOpen(true);
+                }}
+                title="Open batch & single Wi-Fi voucher print sheet"
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200 hover:bg-stone-50 dark:hover:bg-stone-800 transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>Print Vouchers</span>
+              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -1210,20 +1230,46 @@ export const CommsDirectoryModule: React.FC<CommsDirectoryModuleProps> = ({
             </div>
           </div>
 
-          {/* Ruijie Captive Portal Redirect Form Link */}
+          {/* Ruijie Captive Portal Post-Login Separate Page URL */}
           <div className="p-3.5 rounded-xl bg-orange-50/70 dark:bg-orange-950/25 border border-orange-200 dark:border-orange-900/50 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
             <div className="min-w-0">
               <p className="text-xs font-semibold text-orange-900 dark:text-orange-200">
-                Ruijie Post-Voucher Redirect Form URL (GitHub Pages)
+                Ruijie Post-Login URL — Separate Voucher Page
               </p>
               <p className="text-[11px] text-orange-800/80 dark:text-orange-300/80 mt-0.5">
-                Standalone user info form with no tabs or links — saves to Supabase &amp; redirects to tristellarcorp.com on submit.
+                Dedicated standalone HTML page (no CMMS tabs or login) — saves user info to Supabase &amp; redirects to tristellarcorp.com on submit.
               </p>
               <p className="mt-1 font-mono text-[11px] text-stone-700 dark:text-stone-300 truncate">
                 {buildRuijieVoucherFormUrl()}
               </p>
             </div>
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <a
+                href={buildCurrentHostVoucherFormUrl()}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-orange-300 dark:border-orange-800 bg-white dark:bg-stone-900 text-orange-800 dark:text-orange-200 hover:bg-orange-100/60 dark:hover:bg-orange-950/50 transition-colors whitespace-nowrap"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>Open Page</span>
+              </a>
+              <button
+                type="button"
+                onClick={() => copyText(buildCurrentHostVoucherFormUrl(), 'ruijie-host-url')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-orange-300 dark:border-orange-800 bg-white dark:bg-stone-900 text-orange-800 dark:text-orange-200 hover:bg-orange-100/60 dark:hover:bg-orange-950/50 transition-colors whitespace-nowrap"
+              >
+                {copiedId === 'ruijie-host-url' ? (
+                  <>
+                    <Check className="w-3.5 h-3.5 text-emerald-600" />
+                    <span>Copied App URL</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>Copy App URL</span>
+                  </>
+                )}
+              </button>
               <button
                 type="button"
                 onClick={() => copyText(buildRuijieVoucherFormUrl(), 'ruijie-form-url')}
@@ -1232,12 +1278,12 @@ export const CommsDirectoryModule: React.FC<CommsDirectoryModuleProps> = ({
                 {copiedId === 'ruijie-form-url' ? (
                   <>
                     <Check className="w-3.5 h-3.5" />
-                    <span>Copied Form URL</span>
+                    <span>Copied Post-Login URL</span>
                   </>
                 ) : (
                   <>
                     <Copy className="w-3.5 h-3.5" />
-                    <span>Copy Ruijie Form URL</span>
+                    <span>Copy Post-Login URL</span>
                   </>
                 )}
               </button>
@@ -1621,14 +1667,27 @@ export const CommsDirectoryModule: React.FC<CommsDirectoryModuleProps> = ({
                                 <StatusBadge value={v.status} />
                               </td>
                               <td className="px-3.5 py-2.5 text-right whitespace-nowrap">
-                                <button
-                                  type="button"
-                                  onClick={() => onDeleteVoucher(v.id)}
-                                  className="p-1 text-stone-400 hover:text-rose-600"
-                                  title="Delete Voucher"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
+                                <div className="inline-flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setPrintTargetVoucher(v);
+                                      setPrintVoucherModalOpen(true);
+                                    }}
+                                    className="p-1 text-stone-400 hover:text-orange-600"
+                                    title="Print Voucher Slip"
+                                  >
+                                    <Printer className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => onDeleteVoucher(v.id)}
+                                    className="p-1 text-stone-400 hover:text-rose-600"
+                                    title="Delete Voucher"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
                               </td>
                             </tr>
                           ))
@@ -1759,14 +1818,27 @@ export const CommsDirectoryModule: React.FC<CommsDirectoryModuleProps> = ({
                                 <StatusBadge value={v.status} />
                               </td>
                               <td className="px-3.5 py-2.5 text-right whitespace-nowrap">
-                                <button
-                                  type="button"
-                                  onClick={() => onDeleteVoucher(v.id)}
-                                  className="p-1 text-stone-400 hover:text-rose-600"
-                                  title="Delete Voucher"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
+                                <div className="inline-flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setPrintTargetVoucher(v);
+                                      setPrintVoucherModalOpen(true);
+                                    }}
+                                    className="p-1 text-stone-400 hover:text-orange-600"
+                                    title="Print Voucher Slip"
+                                  >
+                                    <Printer className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => onDeleteVoucher(v.id)}
+                                    className="p-1 text-stone-400 hover:text-rose-600"
+                                    title="Delete Voucher"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
                               </td>
                             </tr>
                           ))
@@ -2515,6 +2587,18 @@ export const CommsDirectoryModule: React.FC<CommsDirectoryModuleProps> = ({
           </div>
         </form>
       </Modal>
+
+      <VoucherPrintModal
+        isOpen={printVoucherModalOpen}
+        onClose={() => {
+          setPrintVoucherModalOpen(false);
+          setPrintTargetVoucher(null);
+        }}
+        vouchers={wifiVouchers}
+        filteredVouchers={filteredVouchers}
+        initialVoucher={printTargetVoucher}
+        defaultGroupFilter={voucherGroupFilter}
+      />
     </div>
   );
 };

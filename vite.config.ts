@@ -34,6 +34,10 @@ export default defineConfig(() => {
     ],
     build: {
       rollupOptions: {
+        input: {
+          main: path.resolve(__dirname, 'index.html'),
+          'voucher-post-login': path.resolve(__dirname, 'voucher-post-login.html'),
+        },
         output: {
           manualChunks(id: string) {
             if (id.includes('node_modules/three/')) {

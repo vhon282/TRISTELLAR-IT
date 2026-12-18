@@ -60,10 +60,20 @@ export const initGoogleWorkspaceAuth = (
   });
 };
 
+function getAuthErrorCode(err: unknown): string {
+  if (err && typeof err === 'object' && 'code' in err) {
+    return String((err as { code?: unknown }).code || '');
+  }
+  return '';
+}
+
 export const googleWorkspaceSignIn = async (): Promise<{
   user: User;
   accessToken: string;
 } | null> => {
+  if (isSigningIn) {
+    return null;
+  }
   try {
     isSigningIn = true;
     const result = await signInWithPopup(auth, provider);
@@ -139,6 +149,7 @@ export function useGoogleWorkspaceAuth() {
   }, []);
 
   const signIn = useCallback(async () => {
+    if (isSigningIn) return null;
     setIsLoggingIn(true);
     setAuthNotice(null);
     try {
@@ -151,8 +162,30 @@ export function useGoogleWorkspaceAuth() {
       }
       return null;
     } catch (err) {
-      console.error('Google Workspace sign-in error:', err);
-      setAuthNotice('Sign-in was cancelled or blocked. Please allow pop-ups and try again.');
+      const code = getAuthErrorCode(err);
+      if (
+        code === 'auth/popup-closed-by-user' ||
+        code === 'auth/cancelled-popup-request'
+      ) {
+        setAuthNotice(
+          'Google sign-in window was closed before finishing. Click Sign in with Google to try again.'
+        );
+        return null;
+      }
+      if (code === 'auth/popup-blocked') {
+        setAuthNotice(
+          'Your browser blocked the Google sign-in pop-up. Please allow pop-ups for this site and try again.'
+        );
+        return null;
+      }
+      if (code === 'auth/network-request-failed') {
+        setAuthNotice(
+          'Network error during Google sign-in. Check your connection and try again.'
+        );
+        return null;
+      }
+      console.warn('Google Workspace sign-in failed:', err);
+      setAuthNotice('Google sign-in did not complete. Please try again.');
       return null;
     } finally {
       setIsLoggingIn(false);

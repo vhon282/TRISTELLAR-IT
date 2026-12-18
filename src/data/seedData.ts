@@ -1275,7 +1275,7 @@ export const SEED_DATABASE: CmmsDatabase = {
         { month: 'April', doneResolved: 148, pending: 0, onGoing: 0 },
         { month: 'May', doneResolved: 133, pending: 0, onGoing: 0 },
         { month: 'June', doneResolved: 122, pending: 0, onGoing: 0 },
-        { month: 'July', doneResolved: 128, pending: 0, onGoing: 0 },
+        { month: 'July', doneResolved: 133, pending: 0, onGoing: 0 },
         { month: 'August', doneResolved: 127, pending: 0, onGoing: 0 },
         { month: 'September', doneResolved: 134, pending: 0, onGoing: 0 },
         { month: 'October', doneResolved: 118, pending: 0, onGoing: 0 },
@@ -1283,9 +1283,10 @@ export const SEED_DATABASE: CmmsDatabase = {
         { month: 'December', doneResolved: 38, pending: 0, onGoing: 0 },
       ],
       personnels: [
-        { id: 'hp-2026-1', name: 'MAC', count: 23 },
+        { id: 'hp-2026-1', name: 'PATRICK', count: 984 },
         { id: 'hp-2026-2', name: 'FRANCIS', count: 401 },
-        { id: 'hp-2026-3', name: 'PATRICK', count: 982 },
+        { id: 'hp-2026-3', name: 'VHON', count: 70 },
+        { id: 'hp-2026-4', name: 'MAC', count: 23 },
       ],
     },
     {

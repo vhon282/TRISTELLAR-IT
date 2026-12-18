@@ -39,12 +39,42 @@ function parseIsoMs(iso: unknown): number {
   return Number.isFinite(ms) ? ms : 0;
 }
 
-/** Shared CMMS snapshot stored in Supabase; localStorage is used only once to import legacy data. */
+const PENDING_SYNC_KEY = 'opsmaint_cmms_pending_sync_v1';
+
+function isTransientNetworkError(err: unknown): boolean {
+  if (!err) return false;
+  if (typeof DOMException !== 'undefined' && err instanceof DOMException && err.name === 'AbortError') {
+    return true;
+  }
+  const msg =
+    err instanceof Error
+      ? `${err.name} ${err.message}`
+      : typeof err === 'object'
+        ? JSON.stringify(err)
+        : String(err);
+  const lower = msg.toLowerCase();
+  return (
+    lower.includes('failed to fetch') ||
+    lower.includes('networkerror') ||
+    lower.includes('load failed') ||
+    lower.includes('err_network') ||
+    lower.includes('network request failed') ||
+    lower.includes('aborted')
+  );
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Shared CMMS snapshot stored in Supabase; localStorage is used only for legacy import or offline retry buffer. */
 class SupabaseCmmsAdapter implements CmmsStorageAdapter {
   readonly providerName = 'supabase';
   private lastKnownUpdatedAtMs = 0;
   private pendingSaves = 0;
-  private saveQueue: Promise<void> = Promise.resolve();
+  private inFlightSave: Promise<void> | null = null;
+  private queuedSnapshot: CmmsDatabase | null = null;
+  private onlineRetryListenerAttached = false;
   private activeRealtimeChannel: ReturnType<ReturnType<typeof getSupabaseClient>['channel']> | null =
     null;
 
@@ -53,7 +83,7 @@ class SupabaseCmmsAdapter implements CmmsStorageAdapter {
   }
 
   hasPendingSaves(): boolean {
-    return this.pendingSaves > 0;
+    return this.pendingSaves > 0 || this.queuedSnapshot !== null;
   }
 
   setRealtimeChannel(
@@ -94,6 +124,44 @@ class SupabaseCmmsAdapter implements CmmsStorageAdapter {
     }
   }
 
+  private savePendingOfflineSnapshot(payload: CmmsDatabase): void {
+    try {
+      window.localStorage.setItem(PENDING_SYNC_KEY, JSON.stringify(payload));
+    } catch {
+      // ignore quota/storage errors
+    }
+    if (typeof window !== 'undefined' && !this.onlineRetryListenerAttached) {
+      this.onlineRetryListenerAttached = true;
+      window.addEventListener('online', () => {
+        void this.flushPendingOfflineSnapshot();
+      });
+    }
+  }
+
+  private clearPendingOfflineSnapshot(): void {
+    try {
+      window.localStorage.removeItem(PENDING_SYNC_KEY);
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  private async flushPendingOfflineSnapshot(): Promise<void> {
+    if (this.inFlightSave) return;
+    try {
+      const raw = window.localStorage.getItem(PENDING_SYNC_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as Partial<CmmsDatabase>;
+      if (!parsed || typeof parsed !== 'object') {
+        this.clearPendingOfflineSnapshot();
+        return;
+      }
+      await this.save(normalizeDatabase(parsed));
+    } catch {
+      // will retry on next edit or online event
+    }
+  }
+
   async load(): Promise<CmmsDatabase> {
     const supabase = getSupabaseClient();
     const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
@@ -112,6 +180,24 @@ class SupabaseCmmsAdapter implements CmmsStorageAdapter {
       const normalized = normalizeDatabase(data.payload as Partial<CmmsDatabase>);
       this.recordKnownTimestamp(data.updated_at);
       this.recordKnownTimestamp(normalized.updatedAt);
+
+      // If this browser buffered a newer snapshot offline, flush it cleanly.
+      try {
+        const rawPending = window.localStorage.getItem(PENDING_SYNC_KEY);
+        if (rawPending) {
+          const parsedPending = normalizeDatabase(
+            JSON.parse(rawPending) as Partial<CmmsDatabase>
+          );
+          if (parseIsoMs(parsedPending.updatedAt) > parseIsoMs(normalized.updatedAt)) {
+            void this.save(parsedPending);
+            return parsedPending;
+          }
+          this.clearPendingOfflineSnapshot();
+        }
+      } catch {
+        this.clearPendingOfflineSnapshot();
+      }
+
       return normalized;
     }
 
@@ -138,50 +224,105 @@ class SupabaseCmmsAdapter implements CmmsStorageAdapter {
     return normalizedWinner;
   }
 
-  async save(db: CmmsDatabase): Promise<void> {
-    this.pendingSaves += 1;
-    const runSave = async () => {
-      const supabase = getSupabaseClient();
-      const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
-      if (sessionError) throw sessionError;
-      if (!sessionData.session) {
-        throw new Error('Sign in before saving changes to the shared CMMS workspace.');
-      }
+  private async persistSnapshotWithRetry(db: CmmsDatabase): Promise<void> {
+    const supabase = getSupabaseClient();
+    const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
+    if (sessionError) throw sessionError;
+    if (!sessionData.session) {
+      throw new Error('Sign in before saving changes to the shared CMMS workspace.');
+    }
 
-      const nowIso = new Date().toISOString();
-      const payload: CmmsDatabase = {
-        ...normalizeDatabase(db),
-        version: 1,
-        updatedAt: nowIso,
-      };
-      const { data, error } = await supabase
-        .from('cmms_state')
-        .upsert({
-          id: REMOTE_ROW_ID,
-          payload,
-          updated_at: nowIso,
-          updated_by: sessionData.session.user.id,
-        })
-        .select('updated_at')
-        .maybeSingle();
-      if (error) throw error;
-      const persistedIso =
-        typeof data?.updated_at === 'string' && data.updated_at ? data.updated_at : nowIso;
-      this.recordKnownTimestamp(persistedIso);
-      this.recordKnownTimestamp(nowIso);
-      this.clearLegacyData();
-      this.broadcastChanged(persistedIso);
+    const nowIso = new Date().toISOString();
+    const payload: CmmsDatabase = {
+      ...normalizeDatabase(db),
+      version: 1,
+      updatedAt: nowIso,
     };
 
-    const nextInQueue = this.saveQueue.then(runSave, runSave);
-    this.saveQueue = nextInQueue.then(
-      () => undefined,
-      () => undefined
-    );
+    const maxAttempts = 3;
+    let lastError: unknown = null;
 
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        this.savePendingOfflineSnapshot(payload);
+        return;
+      }
+
+      try {
+        const { data, error } = await supabase
+          .from('cmms_state')
+          .upsert({
+            id: REMOTE_ROW_ID,
+            payload,
+            updated_at: nowIso,
+            updated_by: sessionData.session.user.id,
+          })
+          .select('updated_at')
+          .maybeSingle();
+        if (error) {
+          if (isTransientNetworkError(error)) {
+            lastError = error;
+            if (attempt < maxAttempts) {
+              await sleepMs(attempt * 650);
+              continue;
+            }
+            this.savePendingOfflineSnapshot(payload);
+            console.warn('CMMS update buffered locally after transient network interruption.');
+            return;
+          }
+          throw error;
+        }
+
+        const persistedIso =
+          typeof data?.updated_at === 'string' && data.updated_at ? data.updated_at : nowIso;
+        this.recordKnownTimestamp(persistedIso);
+        this.recordKnownTimestamp(nowIso);
+        this.clearLegacyData();
+        this.clearPendingOfflineSnapshot();
+        this.broadcastChanged(persistedIso);
+        return;
+      } catch (err) {
+        if (isTransientNetworkError(err)) {
+          lastError = err;
+          if (attempt < maxAttempts) {
+            await sleepMs(attempt * 650);
+            continue;
+          }
+          this.savePendingOfflineSnapshot(payload);
+          console.warn('CMMS update buffered locally after transient network interruption.');
+          return;
+        }
+        throw err;
+      }
+    }
+
+    if (lastError) {
+      this.savePendingOfflineSnapshot(payload);
+    }
+  }
+
+  async save(db: CmmsDatabase): Promise<void> {
+    this.queuedSnapshot = db;
+    if (this.inFlightSave) {
+      await this.inFlightSave;
+      return;
+    }
+
+    this.pendingSaves += 1;
+    const drainQueue = async () => {
+      while (this.queuedSnapshot) {
+        const nextSnapshot = this.queuedSnapshot;
+        this.queuedSnapshot = null;
+        await this.persistSnapshotWithRetry(nextSnapshot);
+      }
+    };
+
+    const run = drainQueue();
+    this.inFlightSave = run;
     try {
-      await nextInQueue;
+      await run;
     } finally {
+      this.inFlightSave = null;
       this.pendingSaves = Math.max(0, this.pendingSaves - 1);
     }
   }

@@ -20,6 +20,7 @@ import {
   Moon,
   Move,
   Network,
+  Printer,
   RefreshCw,
   RotateCcw,
   Sparkles,
@@ -105,6 +106,7 @@ import {
   type MascotStageAssembly,
   createMascotStageAssembly,
 } from './office3d/mascotDisplay';
+import { VoucherPrintModal } from '../modals/VoucherPrintModal';
 
 interface DeltaOffice3DProps {
   db?: CmmsDatabase;
@@ -302,6 +304,7 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
   const [expandedWallboardId, setExpandedWallboardId] = useState<WallboardScreenId | null>(
     null
   );
+  const [printVoucherModalOpen, setPrintVoucherModalOpen] = useState(false);
   const [webglLost, setWebglLost] = useState(false);
   const [agentLiveStatuses, setAgentLiveStatuses] = useState<
     Record<string, AgentActivityStatus>
@@ -2288,6 +2291,23 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
             </span>
           </button>
 
+          {db && (
+            <button
+              type="button"
+              disabled={(db.wifiVouchers ?? []).length === 0}
+              onClick={() => setPrintVoucherModalOpen(true)}
+              title={
+                (db.wifiVouchers ?? []).length > 0
+                  ? 'Print Wi-Fi voucher slips'
+                  : 'No Wi-Fi vouchers loaded yet'
+              }
+              className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-xl bg-orange-600/95 hover:bg-orange-500 border border-orange-500/80 text-[11px] font-semibold text-white shadow-xl transition-colors whitespace-nowrap disabled:opacity-50"
+            >
+              <Printer className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Print Vouchers</span>
+            </button>
+          )}
+
           {/* Toggleable Sound FX */}
           <button
             type="button"
@@ -2716,6 +2736,12 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
             playOfficeReadyChime();
           }
         }}
+      />
+      <VoucherPrintModal
+        isOpen={printVoucherModalOpen}
+        onClose={() => setPrintVoucherModalOpen(false)}
+        vouchers={db?.wifiVouchers ?? []}
+        filteredVouchers={db?.wifiVouchers ?? []}
       />
     </div>
   );

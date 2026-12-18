@@ -1,7 +1,7 @@
 import { HelpdeskTicket } from '../types/cmms';
 import { generateUid } from './csv';
 
-export const HELPDESK_TICKET_ASSET_PATH = `${import.meta.env.BASE_URL}assets/aistudio/IT_HELPDESK_REPORT_2026_-_DATA_REPORT_2026_1cf75d0c.csv`;
+export const HELPDESK_TICKET_ASSET_PATH = `${import.meta.env?.BASE_URL ?? '/'}assets/aistudio/IT_HELPDESK_REPORT_2026_-_DATA_REPORT_2026__1__fb0c24ff.csv`;
 
 export const OFFICIAL_BRANCH_LOCATIONS = [
   'TANZA WAREHOUSE',
@@ -44,7 +44,12 @@ const CANONICAL_CATEGORIES: Record<string, string> = {
 export function normalizeBranchLocation(rawBranch: string): string {
   const upper = (rawBranch || '').replace(/\s+/g, ' ').trim().toUpperCase();
   if (!upper) return '';
-  if (upper === 'TANZA' || upper === 'TANZA WAREHOUSE' || upper === 'AMAYA') {
+  if (
+    upper === 'TANZA' ||
+    upper === 'TANZA MAIN' ||
+    upper === 'TANZA WAREHOUSE' ||
+    upper === 'AMAYA'
+  ) {
     return 'TANZA WAREHOUSE';
   }
   if (upper === 'JACK' || upper === 'JACK BUILDING') {

@@ -4431,6 +4431,12 @@ async function startServer(): Promise<void> {
     const distDir = path.resolve(__dirname, 'dist');
     app.use('/TRISTELLAR-IT', express.static(distDir));
     app.use(express.static(distDir));
+    app.get(
+      ['/voucher-post-login', '/TRISTELLAR-IT/voucher-post-login'],
+      (_req: Request, res: Response) => {
+        res.sendFile(path.join(distDir, 'voucher-post-login.html'));
+      }
+    );
     app.get('*', (_req: Request, res: Response) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });

@@ -321,7 +321,7 @@ export default function App() {
   const shouldPersistDbRef = useRef(false);
   const remoteLoadedDbRef = useRef<CmmsDatabase | null>(null);
 
-  const HELPDESK_SEED_KEY = 'tristellar_helpdesk_tickets_seeded_v5';
+  const HELPDESK_SEED_KEY = 'tristellar_helpdesk_tickets_seeded_v6';
   const WIFI_VOUCHER_SEED_KEY = 'tristellar_wifi_vouchers_seeded_v3';
   const DISPOSAL_MOUSE_BATCH_SEED_KEY = 'tristellar_disposal_mouse_batch_v2';
   const CONCHU_TOPOLOGY_SYNC_KEY = 'tristellar_conchu_topology_assets_v2';
@@ -408,11 +408,11 @@ export default function App() {
         }
         setIsLoaded(true);
 
-        let alreadySeededV5 = false;
+        let alreadySeededV6 = false;
         try {
-          alreadySeededV5 = window.localStorage.getItem(HELPDESK_SEED_KEY) === '1';
+          alreadySeededV6 = window.localStorage.getItem(HELPDESK_SEED_KEY) === '1';
         } catch {
-          alreadySeededV5 = false;
+          alreadySeededV6 = false;
         }
 
         let alreadySeededVouchersV1 = false;
@@ -424,7 +424,7 @@ export default function App() {
         }
 
         const existingCount = loaded.helpdeskTickets?.length ?? 0;
-        if (existingCount === 0 || (!alreadySeededV5 && existingCount <= 1440)) {
+        if (existingCount === 0 || (!alreadySeededV6 && existingCount < 1478)) {
           try {
             const seededTickets = await fetchSeedHelpdeskTickets();
             if (!cancelled && seededTickets.length > 0) {
@@ -434,7 +434,7 @@ export default function App() {
               updateDb((prev) => {
                 const existingNos = new Set(prev.helpdeskTickets.map((t) => t.ticketNo));
                 const nextTickets =
-                  prev.helpdeskTickets.length <= 1415
+                  prev.helpdeskTickets.length <= 1440
                     ? seededTickets
                     : [
                         ...prev.helpdeskTickets,
@@ -1030,11 +1030,17 @@ export default function App() {
 
   useEffect(() => {
     if (!isLoaded || !shouldPersistDbRef.current) return;
-    shouldPersistDbRef.current = false;
-    if (remoteLoadedDbRef.current === db) return;
-    storageAdapter.save(db).catch((err) => {
-      console.error('Failed to persist CMMS update:', err);
-    });
+    if (remoteLoadedDbRef.current === db) {
+      shouldPersistDbRef.current = false;
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      shouldPersistDbRef.current = false;
+      storageAdapter.save(db).catch((err) => {
+        console.warn('CMMS update persistence deferred:', err);
+      });
+    }, 300);
+    return () => window.clearTimeout(timer);
   }, [db, isLoaded]);
 
   // Global live search across all modules

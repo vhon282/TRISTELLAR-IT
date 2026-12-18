@@ -36,17 +36,15 @@ function formatPortalTimestamp(iso: string): string {
   return `${yyyy}/${mm}/${dd} ${hh}:${mi}:${ss}`;
 }
 
-/** Canonical GitHub Pages URL for Ruijie post-voucher redirect. */
+/** Canonical GitHub Pages URL for Ruijie post-login voucher redirect. */
 export function buildRuijieVoucherFormUrl(): string {
-  return `${GITHUB_PAGES_BASE_URL}?page=voucher-form`;
+  return `${GITHUB_PAGES_BASE_URL}voucher-post-login.html`;
 }
 
 export function buildCurrentHostVoucherFormUrl(): string {
   try {
     const base = `${window.location.origin}${import.meta.env.BASE_URL || '/'}`;
-    const url = new URL(base);
-    url.searchParams.set('page', 'voucher-form');
-    return url.toString();
+    return new URL('voucher-post-login.html', base).toString();
   } catch {
     return buildRuijieVoucherFormUrl();
   }
@@ -56,14 +54,22 @@ export function isVoucherFormRoute(): boolean {
   try {
     const params = new URLSearchParams(window.location.search);
     const page = (params.get('page') || '').trim().toLowerCase();
-    if (page === 'voucher-form' || page === 'voucher') return true;
+    if (page === 'voucher-form' || page === 'voucher' || page === 'voucher-post-login') {
+      return true;
+    }
     if (params.has('voucher-form') || params.has('voucherForm')) return true;
 
     const hash = window.location.hash.toLowerCase();
-    if (hash.includes('voucher-form')) return true;
+    if (hash.includes('voucher-form') || hash.includes('voucher-post-login')) return true;
 
     const path = window.location.pathname.toLowerCase().replace(/\/+$/, '');
-    if (path.endsWith('/voucher-form')) return true;
+    if (
+      path.endsWith('/voucher-form') ||
+      path.endsWith('/voucher-post-login') ||
+      path.endsWith('/voucher-post-login.html')
+    ) {
+      return true;
+    }
   } catch {
     // ignore URL parsing errors
   }

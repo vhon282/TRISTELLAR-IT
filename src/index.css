@@ -47,7 +47,9 @@
   #printable-label-area,
   #printable-label-area *,
   #printable-pm-form,
-  #printable-pm-form * {
+  #printable-pm-form *,
+  #printable-voucher-sheet,
+  #printable-voucher-sheet * {
     visibility: visible;
   }
   #printable-label-area,
@@ -59,6 +61,20 @@
     padding: 16px;
     background: white !important;
     color: black !important;
+  }
+  #printable-voucher-sheet {
+    display: block !important;
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    padding: 12px;
+    background: white !important;
+    color: black !important;
+  }
+  .voucher-slip-card {
+    break-inside: avoid;
+    page-break-inside: avoid;
   }
 }
 
