@@ -359,6 +359,7 @@ function sanitizeGeminiErrorDetail(err: unknown): string {
   const rawMsg = String(e.message || '')
     .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[redacted]')
     .replace(/AQ\.[0-9A-Za-z._-]{10,}/g, '[redacted]')
+    .replace(/sk-ant-[0-9A-Za-z._-]{10,}/g, '[redacted]')
     .replace(/\s+/g, ' ')
     .trim();
 
@@ -618,6 +619,391 @@ async function generateGeminiContentWithGuardrails(
       })
       .finally(cleanup);
   });
+}
+
+class AnthropicApiError extends Error {
+  status: number;
+  constructor(message: string, status = 500) {
+    super(message);
+    this.name = 'AnthropicApiError';
+    this.status = status;
+  }
+}
+
+const ANTHROPIC_MESSAGES_URL = 'https://api.anthropic.com/v1/messages';
+const ANTHROPIC_DEFAULT_VERSION = '2026-10-21';
+
+function getAnthropicApiKey(): string {
+  const raw = process.env.ANTHROPIC_API_KEY || '';
+  return raw.trim().replace(/^['"]|['"]$/g, '').trim();
+}
+
+function getAnthropicModelCandidates(): string[] {
+  const configured = (process.env.ANTHROPIC_MODEL || '').trim();
+  const base = [configured, 'claude-opus-5-5', 'claude-sonnet-4-5'].filter(Boolean);
+  return Array.from(new Set(base));
+}
+
+function redactSecretTokens(input: string): string {
+  return String(input || '')
+    .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[redacted]')
+    .replace(/AQ\.[0-9A-Za-z._-]{10,}/g, '[redacted]')
+    .replace(/sk-ant-[0-9A-Za-z._-]{10,}/g, '[redacted]')
+    .replace(/imp_[0-9A-Za-z._-]{10,}/g, '[redacted]')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const IMPULSE_INFER_URL = 'https://inference.impulselabs.ai/infer';
+
+function getImpulseApiKey(): string {
+  const raw = process.env.IMPULSE_API_KEY || '';
+  return raw.trim().replace(/^['"]|['"]$/g, '').trim();
+}
+
+async function runImpulsePrediction(params: {
+  deploymentId?: string;
+  inputs: Record<string, unknown>;
+  abortSignal?: AbortSignal;
+}): Promise<{ ok: boolean; status: number; data?: unknown; error?: string; deploymentId?: string }> {
+  const apiKey = getImpulseApiKey();
+  if (!apiKey) {
+    return {
+      ok: false,
+      status: 500,
+      error:
+        'IMPULSE_API_KEY is not configured on this server. Add it in Settings > Secrets (and optionally set IMPULSE_DEPLOYMENT_ID).',
+    };
+  }
+  const deploymentId = (params.deploymentId || process.env.IMPULSE_DEPLOYMENT_ID || '').trim();
+  if (!deploymentId) {
+    return {
+      ok: false,
+      status: 400,
+      error:
+        'No deployment_id provided. Pass deploymentId or set IMPULSE_DEPLOYMENT_ID in Settings > Secrets.',
+    };
+  }
+  if (!/^[A-Za-z0-9._-]{1,128}$/.test(deploymentId)) {
+    return { ok: false, status: 400, error: 'Invalid Impulse deployment_id format.' };
+  }
+  if (!params.inputs || typeof params.inputs !== 'object' || Array.isArray(params.inputs)) {
+    return { ok: false, status: 400, error: 'inputs must be a JSON object of feature values.' };
+  }
+  const serialized = JSON.stringify({ deployment_id: deploymentId, inputs: params.inputs });
+  if (serialized.length > 32_768) {
+    return { ok: false, status: 400, error: 'Inference payload is too large (max 32 KB).' };
+  }
+
+  const { signal, cleanup } = createScopedTimeoutSignal(12_000, params.abortSignal);
+  try {
+    const resp = await fetch(IMPULSE_INFER_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: serialized,
+      signal,
+    });
+    const rawText = await resp.text();
+    let parsed: unknown = null;
+    try {
+      parsed = rawText ? JSON.parse(rawText) : null;
+    } catch {
+      parsed = rawText.slice(0, 500);
+    }
+    if (!resp.ok) {
+      const upstreamErr =
+        parsed && typeof parsed === 'object' && 'error' in (parsed as Record<string, unknown>)
+          ? String((parsed as Record<string, unknown>).error)
+          : typeof parsed === 'string' && parsed
+          ? parsed
+          : rawText.slice(0, 260) || `HTTP ${resp.status}`;
+      const status = resp.status === 401 || resp.status === 403 ? 401 : resp.status;
+      return {
+        ok: false,
+        status,
+        deploymentId,
+        error: `Impulse API error (HTTP ${resp.status}): ${redactSecretTokens(upstreamErr)}`,
+      };
+    }
+    return { ok: true, status: 200, deploymentId, data: parsed };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 503,
+      deploymentId,
+      error: redactSecretTokens(
+        err instanceof Error ? err.message : 'Impulse inference request failed.'
+      ),
+    };
+  } finally {
+    cleanup();
+  }
+}
+
+function convertGeminiSchemaToJsonSchema(schema: unknown): Record<string, unknown> {
+  if (!schema || typeof schema !== 'object') {
+    return { type: 'object', properties: {} };
+  }
+  const src = schema as Record<string, unknown>;
+  const rawType = typeof src.type === 'string' ? src.type.toLowerCase() : '';
+  const out: Record<string, unknown> = {};
+  if (rawType) {
+    out.type = rawType;
+  }
+  if (typeof src.description === 'string') {
+    out.description = src.description;
+  }
+  if (Array.isArray(src.enum)) {
+    out.enum = src.enum;
+  }
+  if (Array.isArray(src.required)) {
+    out.required = src.required;
+  }
+  if (src.properties && typeof src.properties === 'object') {
+    const props: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(src.properties as Record<string, unknown>)) {
+      props[k] = convertGeminiSchemaToJsonSchema(v);
+    }
+    out.properties = props;
+  }
+  if (src.items && typeof src.items === 'object') {
+    out.items = convertGeminiSchemaToJsonSchema(src.items);
+  }
+  return out;
+}
+
+interface AnthropicToolDef {
+  name: string;
+  description: string;
+  input_schema: Record<string, unknown>;
+}
+
+function toAnthropicTools(declarations: FunctionDeclaration[]): AnthropicToolDef[] {
+  return declarations
+    .filter((d) => Boolean(d.name))
+    .map((d) => ({
+      name: String(d.name),
+      description: String(d.description || ''),
+      input_schema: d.parameters
+        ? convertGeminiSchemaToJsonSchema(d.parameters)
+        : { type: 'object', properties: {} },
+    }));
+}
+
+interface AnthropicContentBlock {
+  type: string;
+  text?: string;
+  id?: string;
+  name?: string;
+  input?: Record<string, unknown>;
+  tool_use_id?: string;
+  content?: string;
+  source?: {
+    type: 'base64';
+    media_type: string;
+    data: string;
+  };
+}
+
+interface AnthropicMessage {
+  role: 'user' | 'assistant';
+  content: string | AnthropicContentBlock[];
+}
+
+interface AnthropicResponsePayload {
+  id?: string;
+  model?: string;
+  content?: AnthropicContentBlock[];
+  stop_reason?: string;
+  error?: { type?: string; message?: string };
+}
+
+async function runAnthropicAgentTurn(params: {
+  apiKey: string;
+  systemInstruction: string;
+  history: Array<{ role: 'user' | 'model'; text: string }>;
+  userMessage: string;
+  attachments: Array<{ mimeType: string; dataBase64: string }>;
+  tools: AnthropicToolDef[];
+  executeTool: (toolName: string, args: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  abortSignal?: AbortSignal;
+  turnDeadlineMs?: number;
+}): Promise<{ replyText: string; modelUsed: string; steps: number }> {
+  const version = (process.env.ANTHROPIC_VERSION || ANTHROPIC_DEFAULT_VERSION).trim() || ANTHROPIC_DEFAULT_VERSION;
+  const models = getAnthropicModelCandidates();
+  const startedAt = Date.now();
+  const deadlineMs = params.turnDeadlineMs ?? 38_000;
+
+  const userContent: AnthropicContentBlock[] = [
+    ...params.attachments.map((att) => ({
+      type: 'image',
+      source: {
+        type: 'base64' as const,
+        media_type: att.mimeType,
+        data: att.dataBase64,
+      },
+    })),
+    { type: 'text', text: params.userMessage },
+  ];
+
+  const messages: AnthropicMessage[] = [
+    ...params.history
+      .filter((h) => Boolean(h.text.trim()))
+      .map((h) => ({
+        role: (h.role === 'model' ? 'assistant' : 'user') as 'user' | 'assistant',
+        content: h.text,
+      })),
+    { role: 'user', content: userContent },
+  ];
+
+  let activeModel = models[0] || 'claude-opus-5-5';
+  let finalReply = '';
+  let steps = 0;
+
+  for (let step = 0; step < 5; step++) {
+    const budget = deadlineMs - (Date.now() - startedAt);
+    if (params.abortSignal?.aborted || budget <= 2000) break;
+    steps = step + 1;
+
+    let resData: AnthropicResponsePayload | null = null;
+    let lastErr: AnthropicApiError | null = null;
+
+    for (let mi = 0; mi < models.length; mi++) {
+      const candidate = models[mi];
+      const stepBudget = Math.min(18_000, Math.max(2500, deadlineMs - (Date.now() - startedAt)));
+      const { signal, cleanup } = createScopedTimeoutSignal(stepBudget, params.abortSignal);
+      try {
+        const resp = await fetch(ANTHROPIC_MESSAGES_URL, {
+          method: 'POST',
+          headers: {
+            'x-api-key': params.apiKey,
+            'anthropic-version': version,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            model: candidate,
+            max_tokens: 1024,
+            system: params.systemInstruction,
+            messages,
+            ...(params.tools.length > 0 ? { tools: params.tools } : {}),
+          }),
+          signal,
+        });
+        const rawText = await resp.text();
+        let parsed: AnthropicResponsePayload = {};
+        try {
+          parsed = rawText ? (JSON.parse(rawText) as AnthropicResponsePayload) : {};
+        } catch {
+          parsed = {};
+        }
+        if (!resp.ok) {
+          const upstreamMsg = redactSecretTokens(
+            parsed?.error?.message || rawText.slice(0, 260) || `HTTP ${resp.status}`
+          );
+          const lower = upstreamMsg.toLowerCase();
+          if (resp.status === 401 || resp.status === 403) {
+            throw new AnthropicApiError(
+              `Anthropic API authentication failed (check ANTHROPIC_API_KEY in Settings > Secrets). Upstream: ${upstreamMsg}`,
+              401
+            );
+          }
+          if (lower.includes('credit balance') || lower.includes('billing') || resp.status === 402) {
+            throw new AnthropicApiError(
+              `Anthropic API billing error: ${upstreamMsg}. Add credits at platform.claude.com/settings/billing or provide an active GEMINI_API_KEY.`,
+              402
+            );
+          }
+          if (resp.status === 429) {
+            throw new AnthropicApiError(
+              `Anthropic API rate limit reached: ${upstreamMsg}`,
+              429
+            );
+          }
+          const isModelNotFound = resp.status === 404 || lower.includes('not_found') || lower.includes('model');
+          const isTransient = resp.status === 500 || resp.status === 502 || resp.status === 503 || resp.status === 529;
+          lastErr = new AnthropicApiError(
+            `Anthropic API error (HTTP ${resp.status}): ${upstreamMsg}`,
+            resp.status
+          );
+          if ((isModelNotFound || isTransient) && mi < models.length - 1) {
+            continue;
+          }
+          throw lastErr;
+        }
+        activeModel = parsed.model || candidate;
+        resData = parsed;
+        break;
+      } catch (err) {
+        if (err instanceof AnthropicApiError) {
+          if (err.status === 401 || err.status === 402 || err.status === 403 || err.status === 429) {
+            throw err;
+          }
+          lastErr = err;
+          if (mi < models.length - 1) continue;
+          throw err;
+        }
+        lastErr = new AnthropicApiError(
+          redactSecretTokens(err instanceof Error ? err.message : 'Anthropic request failed.'),
+          503
+        );
+        if (mi < models.length - 1) continue;
+        throw lastErr;
+      } finally {
+        cleanup();
+      }
+    }
+
+    if (!resData) {
+      throw lastErr || new AnthropicApiError('Anthropic Claude did not return a response.', 503);
+    }
+
+    const blocks = Array.isArray(resData.content) ? resData.content : [];
+    const textChunks = blocks
+      .filter((b) => b.type === 'text' && typeof b.text === 'string')
+      .map((b) => b.text!.trim())
+      .filter(Boolean);
+    const toolUses = blocks.filter((b) => b.type === 'tool_use' && Boolean(b.id && b.name));
+
+    if (toolUses.length === 0) {
+      finalReply = textChunks.join('\n\n').trim();
+      break;
+    }
+
+    messages.push({ role: 'assistant', content: blocks });
+    const toolResults: AnthropicContentBlock[] = [];
+    for (const tu of toolUses.slice(0, 8)) {
+      let output: Record<string, unknown>;
+      try {
+        output = await params.executeTool(
+          String(tu.name),
+          tu.input && typeof tu.input === 'object' ? tu.input : {}
+        );
+      } catch (toolErr) {
+        output = {
+          ok: false,
+          error: toolErr instanceof Error ? toolErr.message : 'Tool execution failed.',
+        };
+      }
+      toolResults.push({
+        type: 'tool_result',
+        tool_use_id: String(tu.id),
+        content: JSON.stringify(output),
+      });
+    }
+    messages.push({ role: 'user', content: toolResults });
+    if (textChunks.length > 0) {
+      finalReply = textChunks.join('\n\n').trim();
+    }
+  }
+
+  return {
+    replyText: finalReply.trim(),
+    modelUsed: activeModel,
+    steps,
+  };
 }
 
 async function summarizeDeltasWithGemini(deltas: RawDeltaCandidate[]): Promise<
@@ -1098,6 +1484,25 @@ const AGENT_READ_TOOLS: FunctionDeclaration[] = [
     parameters: {
       type: Type.OBJECT,
       properties: {},
+    },
+  },
+  {
+    name: 'predict_with_impulse',
+    description:
+      'Run a predictive ML inference request against a deployed Impulse AI model (inference.impulselabs.ai) using IMPULSE_API_KEY and a deployment_id.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        deploymentId: {
+          type: Type.STRING,
+          description: 'Optional Impulse deployment_id. Defaults to IMPULSE_DEPLOYMENT_ID configured on the server.',
+        },
+        inputs: {
+          type: Type.OBJECT,
+          description: 'JSON object of feature key-value pairs expected by the deployed model.',
+        },
+      },
+      required: ['inputs'],
     },
   },
 ];
@@ -2664,6 +3069,34 @@ async function executeAgentTool(params: {
     };
   }
 
+  if (toolName === 'predict_with_impulse') {
+    const depId = typeof args.deploymentId === 'string' ? args.deploymentId.trim() : undefined;
+    const rawInputs =
+      args.inputs && typeof args.inputs === 'object' && !Array.isArray(args.inputs)
+        ? (args.inputs as Record<string, unknown>)
+        : null;
+    if (!rawInputs) {
+      return {
+        ok: false,
+        error: 'Provide an inputs object containing the feature values expected by the Impulse model.',
+      };
+    }
+    const result = await runImpulsePrediction({ deploymentId: depId, inputs: rawInputs });
+    if (!result.ok) {
+      return {
+        ok: false,
+        configured: Boolean(getImpulseApiKey()),
+        deploymentId: result.deploymentId || null,
+        error: result.error,
+      };
+    }
+    return {
+      ok: true,
+      deploymentId: result.deploymentId,
+      prediction: result.data,
+    };
+  }
+
   if (toolName === 'send_telegram_message') {
     const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
     if (!botToken) {
@@ -3854,12 +4287,27 @@ async function startServer(): Promise<void> {
           })
           .filter((item) => Boolean(item.parts?.[0]?.text));
 
-        const apiKey = getValidatedGeminiApiKey();
+        const rawGeminiKey = (
+          process.env.GEMINI_API_KEY ||
+          process.env.GOOGLE_API_KEY ||
+          ''
+        )
+          .trim()
+          .replace(/^['"]|['"]$/g, '')
+          .trim();
+        const hasValidGeminiKey = Boolean(rawGeminiKey && rawGeminiKey !== 'MY_GEMINI_API_KEY');
+        const anthropicApiKey = getAnthropicApiKey();
+        if (!hasValidGeminiKey && !anthropicApiKey) {
+          throw new GeminiAuthError(
+            'GEMINI_API_KEY and ANTHROPIC_API_KEY are missing on the server. Add an active key in Settings > Secrets.'
+          );
+        }
+
         const contextStartedAt = Date.now();
         const contextSnapshot = await gatherAgentChatContext(dbClient, agentId);
         const contextMs = Date.now() - contextStartedAt;
 
-        const ai = getSharedGeminiClient(apiKey);
+        const ai = hasValidGeminiKey ? getSharedGeminiClient(rawGeminiKey) : null;
 
         const authorizationInstruction = allowWriteActions
           ? [
@@ -3949,6 +4397,9 @@ async function startServer(): Promise<void> {
           includeTools: boolean,
           capMs = STEP_CALL_TIMEOUT_MS
         ) => {
+          if (!ai) {
+            throw new GeminiAuthError('GEMINI_API_KEY is not configured.');
+          }
           const budget = remainingBudgetMs();
           if (reqAbortController.signal.aborted) {
             throw new Error('Request cancelled.');
@@ -3977,270 +4428,333 @@ async function startServer(): Promise<void> {
           }
         };
 
+        const runClaudeFallback = async (reasonMsg: string) => {
+          const decls = allowWriteActions
+            ? [...AGENT_READ_TOOLS, ...AGENT_WRITE_TOOLS]
+            : AGENT_READ_TOOLS;
+          const claudeRes = await runAnthropicAgentTurn({
+            apiKey: anthropicApiKey,
+            systemInstruction,
+            history: formattedHistory.map((h) => ({
+              role: h.role === 'model' ? 'model' : 'user',
+              text: String((h.parts?.[0] as { text?: string } | undefined)?.text || ''),
+            })),
+            userMessage,
+            attachments: validatedAttachments,
+            tools: toAnthropicTools(decls),
+            abortSignal: reqAbortController.signal,
+            turnDeadlineMs: Math.max(12_000, remainingBudgetMs()),
+            executeTool: (toolName, args) =>
+              executeAgentTool({
+                client: dbClient,
+                operatorUserId,
+                operatorName,
+                allowWriteActions,
+                toolName,
+                args,
+                executedActions,
+              }),
+          });
+          finalResponseText = claudeRes.replyText;
+          modelUsed = claudeRes.modelUsed;
+          stepsExecuted = Math.max(stepsExecuted, claudeRes.steps);
+          serverSelfRepair = {
+            repaired: true,
+            errorCategory: 'provider_fallback',
+            originalError: redactSecretTokens(reasonMsg),
+            diagnosis: hasValidGeminiKey
+              ? 'Primary Gemini provider was unavailable or failed authentication.'
+              : 'GEMINI_API_KEY is not configured; using Anthropic Claude directly.',
+            fixApplied: `Routed turn to Anthropic Claude (${claudeRes.modelUsed}).`,
+            checksRun: [`Completed turn via Anthropic Claude (${claudeRes.modelUsed})`],
+          };
+        };
+
         try {
-          for (let step = 0; step < MAX_AGENT_STEPS; step++) {
-            if (reqAbortController.signal.aborted || remainingBudgetMs() <= 2000) {
-              break;
-            }
-            stepsExecuted = step + 1;
-            let stepResponse;
+          if (!hasValidGeminiKey && anthropicApiKey) {
+            await runClaudeFallback('GEMINI_API_KEY is not configured.');
+          } else {
             try {
-              stepResponse = await runGeminiWithRetryAndFallback(
-                selectedModel,
-                (model) => callModelWithTimeout(model, contents, true, STEP_CALL_TIMEOUT_MS),
-                () => reqAbortController.signal.aborted || remainingBudgetMs() <= 2000
-              );
-            } catch (stepErr) {
-              if (
-                reqAbortController.signal.aborted ||
-                isGeminiAuthFailure(stepErr) ||
-                isGeminiQuotaExceeded(stepErr)
-              ) {
-                throw stepErr;
-              }
-              if (executedActions.length > 0 || remainingBudgetMs() <= 4000) {
-                if (executedActions.length > 0) break;
-                throw stepErr;
-              }
-              const errMsg =
-                sanitizeGeminiErrorDetail(stepErr) ||
-                (stepErr instanceof Error ? stepErr.message : 'Model step failed');
-              const fallbackCandidate =
-                MODEL_FALLBACK_ORDER.find((m) => m !== modelUsed) || DEFAULT_FAST_MODEL;
-              const trimmedContents = contents.slice(-2);
-              stepResponse = await callModelWithTimeout(
-                fallbackCandidate,
-                trimmedContents,
-                false,
-                FALLBACK_CALL_TIMEOUT_MS
-              );
-              serverSelfRepair = {
-                repaired: true,
-                errorCategory: 'transient_model',
-                originalError: errMsg,
-                diagnosis: 'Primary model turn was slow or unavailable.',
-                fixApplied: `Switched to ${fallbackCandidate} with compacted turn context.`,
-                checksRun: [`Retried Gemini turn on ${fallbackCandidate} with trimmed context`],
-              };
-            }
+              for (let step = 0; step < MAX_AGENT_STEPS; step++) {
+                if (reqAbortController.signal.aborted || remainingBudgetMs() <= 2000) {
+                  break;
+                }
+                stepsExecuted = step + 1;
+                let stepResponse;
+                try {
+                  stepResponse = await runGeminiWithRetryAndFallback(
+                    selectedModel,
+                    (model) => callModelWithTimeout(model, contents, true, STEP_CALL_TIMEOUT_MS),
+                    () => reqAbortController.signal.aborted || remainingBudgetMs() <= 2000
+                  );
+                } catch (stepErr) {
+                  if (
+                    reqAbortController.signal.aborted ||
+                    isGeminiAuthFailure(stepErr) ||
+                    isGeminiQuotaExceeded(stepErr)
+                  ) {
+                    throw stepErr;
+                  }
+                  if (executedActions.length > 0 || remainingBudgetMs() <= 4000) {
+                    if (executedActions.length > 0) break;
+                    throw stepErr;
+                  }
+                  const errMsg =
+                    sanitizeGeminiErrorDetail(stepErr) ||
+                    (stepErr instanceof Error ? stepErr.message : 'Model step failed');
+                  const fallbackCandidate =
+                    MODEL_FALLBACK_ORDER.find((m) => m !== modelUsed) || DEFAULT_FAST_MODEL;
+                  const trimmedContents = contents.slice(-2);
+                  stepResponse = await callModelWithTimeout(
+                    fallbackCandidate,
+                    trimmedContents,
+                    false,
+                    FALLBACK_CALL_TIMEOUT_MS
+                  );
+                  serverSelfRepair = {
+                    repaired: true,
+                    errorCategory: 'transient_model',
+                    originalError: errMsg,
+                    diagnosis: 'Primary model turn was slow or unavailable.',
+                    fixApplied: `Switched to ${fallbackCandidate} with compacted turn context.`,
+                    checksRun: [`Retried Gemini turn on ${fallbackCandidate} with trimmed context`],
+                  };
+                }
 
-            const modelContent = stepResponse.candidates?.[0]?.content;
-            const functionCalls = stepResponse.functionCalls ?? [];
+                const modelContent = stepResponse.candidates?.[0]?.content;
+                const functionCalls = stepResponse.functionCalls ?? [];
 
-            if (functionCalls.length === 0) {
-              finalResponseText = (stepResponse.text || '').trim();
-              if (!finalResponseText && remainingBudgetMs() > 3500) {
-                const altModel =
-                  MODEL_FALLBACK_ORDER.find((m) => m !== modelUsed) || 'gemini-2.5-flash';
+                if (functionCalls.length === 0) {
+                  finalResponseText = (stepResponse.text || '').trim();
+                  if (!finalResponseText && remainingBudgetMs() > 3500) {
+                    const altModel =
+                      MODEL_FALLBACK_ORDER.find((m) => m !== modelUsed) || 'gemini-2.5-flash';
 
-                // If step === 0 produced empty text (e.g., malformed function call), retry once WITH tools on alternate model.
-                if (step === 0) {
-                  try {
-                    const altToolRes = await callModelWithTimeout(
-                      altModel,
-                      contents,
-                      true,
-                      FALLBACK_CALL_TIMEOUT_MS
-                    );
-                    const altCalls = (altToolRes.functionCalls ?? []).slice(0, MAX_TOOL_CALLS_PER_STEP);
-                    if (altCalls.length > 0) {
-                      const altContent = altToolRes.candidates?.[0]?.content;
-                      if (altContent) contents.push(altContent);
-                      const altResponseParts = [];
-                      for (const call of altCalls) {
-                        const callName = call.name || '';
-                        const callArgs =
-                          call.args && typeof call.args === 'object'
-                            ? (call.args as Record<string, unknown>)
-                            : {};
-                        let toolOutput: Record<string, unknown>;
-                        try {
-                          toolOutput = await executeAgentTool({
-                            client: dbClient,
-                            operatorUserId,
-                            operatorName,
-                            allowWriteActions,
-                            toolName: callName,
-                            args: callArgs,
-                            executedActions,
-                          });
-                        } catch (toolErr) {
-                          toolOutput = {
-                            ok: false,
-                            error:
-                              toolErr instanceof Error ? toolErr.message : 'Tool execution failed.',
+                    if (step === 0) {
+                      try {
+                        const altToolRes = await callModelWithTimeout(
+                          altModel,
+                          contents,
+                          true,
+                          FALLBACK_CALL_TIMEOUT_MS
+                        );
+                        const altCalls = (altToolRes.functionCalls ?? []).slice(0, MAX_TOOL_CALLS_PER_STEP);
+                        if (altCalls.length > 0) {
+                          const altContent = altToolRes.candidates?.[0]?.content;
+                          if (altContent) contents.push(altContent);
+                          const altResponseParts = [];
+                          for (const call of altCalls) {
+                            const callName = call.name || '';
+                            const callArgs =
+                              call.args && typeof call.args === 'object'
+                                ? (call.args as Record<string, unknown>)
+                                : {};
+                            let toolOutput: Record<string, unknown>;
+                            try {
+                              toolOutput = await executeAgentTool({
+                                client: dbClient,
+                                operatorUserId,
+                                operatorName,
+                                allowWriteActions,
+                                toolName: callName,
+                                args: callArgs,
+                                executedActions,
+                              });
+                            } catch (toolErr) {
+                              toolOutput = {
+                                ok: false,
+                                error:
+                                  toolErr instanceof Error ? toolErr.message : 'Tool execution failed.',
+                              };
+                            }
+                            altResponseParts.push({
+                              functionResponse: {
+                                id: call.id,
+                                name: callName,
+                                response: toolOutput,
+                              },
+                            });
+                          }
+                          contents.push({ role: 'user', parts: altResponseParts });
+                          serverSelfRepair = {
+                            repaired: true,
+                            errorCategory: 'transient_model',
+                            originalError: 'Primary model returned an empty response.',
+                            diagnosis: 'Empty/malformed response detected on initial turn.',
+                            fixApplied: `Switched to ${altModel} to complete tool execution.`,
+                            checksRun: [`Retried turn with ${altModel} and executed ${altCalls.length} tool(s)`],
                           };
+                          continue;
                         }
-                        altResponseParts.push({
-                          functionResponse: {
-                            id: call.id,
-                            name: callName,
-                            response: toolOutput,
-                          },
-                        });
+                        finalResponseText = (altToolRes.text || '').trim();
+                      } catch {
+                        // Fall through to tool-free direct completion
                       }
-                      contents.push({ role: 'user', parts: altResponseParts });
+                    }
+
+                    if (!finalResponseText && remainingBudgetMs() > 3000) {
+                      const directPromptContents: Content[] = [
+                        ...contents,
+                        ...(step > 0
+                          ? [
+                              {
+                                role: 'user' as const,
+                                parts: [
+                                  {
+                                    text: 'Provide a clear, concise final response answering the operator using the photo, CMMS snapshot, and any completed tool results above.',
+                                  },
+                                ],
+                              },
+                            ]
+                          : []),
+                      ];
+                      try {
+                        const fallbackRes = await callModelWithTimeout(
+                          altModel,
+                          directPromptContents,
+                          false,
+                          FALLBACK_CALL_TIMEOUT_MS
+                        );
+                        finalResponseText = (fallbackRes.text || '').trim();
+                      } catch {
+                        // ignore
+                      }
+                    }
+
+                    if (finalResponseText && !serverSelfRepair) {
                       serverSelfRepair = {
                         repaired: true,
                         errorCategory: 'transient_model',
                         originalError: 'Primary model returned an empty response.',
-                        diagnosis: 'Empty/malformed response detected on initial turn.',
-                        fixApplied: `Switched to ${altModel} to complete tool execution.`,
-                        checksRun: [`Retried turn with ${altModel} and executed ${altCalls.length} tool(s)`],
+                        diagnosis: 'Empty response detected on model turn.',
+                        fixApplied: `Completed reply using ${modelUsed}.`,
+                        checksRun: [`Verified empty response and completed reply on ${modelUsed}`],
                       };
-                      continue;
                     }
-                    finalResponseText = (altToolRes.text || '').trim();
-                  } catch {
-                    // Fall through to tool-free direct completion
                   }
+                  break;
                 }
 
-                // Tool-free direct completion if budget permits
-                if (!finalResponseText && remainingBudgetMs() > 3000) {
-                  const directPromptContents: Content[] = [
-                    ...contents,
-                    ...(step > 0
-                      ? [
-                          {
-                            role: 'user' as const,
-                            parts: [
-                              {
-                                text: 'Provide a clear, concise final response answering the operator using the photo, CMMS snapshot, and any completed tool results above.',
-                              },
-                            ],
-                          },
-                        ]
-                      : []),
-                  ];
+                if (modelContent) {
+                  contents.push(modelContent);
+                }
+
+                const cappedCalls = functionCalls.slice(0, MAX_TOOL_CALLS_PER_STEP);
+                const responseParts = [];
+                for (const call of cappedCalls) {
+                  if (reqAbortController.signal.aborted || remainingBudgetMs() <= 1500) {
+                    responseParts.push({
+                      functionResponse: {
+                        id: call.id,
+                        name: call.name || '',
+                        response: {
+                          ok: false,
+                          error: 'Skipped remaining tool call due to response time budget. Summarize completed actions so far.',
+                        },
+                      },
+                    });
+                    continue;
+                  }
+                  const callName = call.name || '';
+                  const callArgs =
+                    call.args && typeof call.args === 'object'
+                      ? (call.args as Record<string, unknown>)
+                      : {};
+                  let toolOutput: Record<string, unknown>;
                   try {
-                    const fallbackRes = await callModelWithTimeout(
-                      altModel,
-                      directPromptContents,
-                      false,
-                      FALLBACK_CALL_TIMEOUT_MS
-                    );
-                    finalResponseText = (fallbackRes.text || '').trim();
-                  } catch {
-                    // ignore
-                  }
-                }
-
-                if (finalResponseText && !serverSelfRepair) {
-                  serverSelfRepair = {
-                    repaired: true,
-                    errorCategory: 'transient_model',
-                    originalError: 'Primary model returned an empty response.',
-                    diagnosis: 'Empty response detected on model turn.',
-                    fixApplied: `Completed reply using ${modelUsed}.`,
-                    checksRun: [`Verified empty response and completed reply on ${modelUsed}`],
-                  };
-                }
-              }
-              break;
-            }
-
-            if (modelContent) {
-              contents.push(modelContent);
-            }
-
-            const cappedCalls = functionCalls.slice(0, MAX_TOOL_CALLS_PER_STEP);
-            const responseParts = [];
-            for (const call of cappedCalls) {
-              if (reqAbortController.signal.aborted || remainingBudgetMs() <= 1500) {
-                responseParts.push({
-                  functionResponse: {
-                    id: call.id,
-                    name: call.name || '',
-                    response: {
+                    toolOutput = await executeAgentTool({
+                      client: dbClient,
+                      operatorUserId,
+                      operatorName,
+                      allowWriteActions,
+                      toolName: callName,
+                      args: callArgs,
+                      executedActions,
+                    });
+                  } catch (toolErr) {
+                    toolOutput = {
                       ok: false,
-                      error: 'Skipped remaining tool call due to response time budget. Summarize completed actions so far.',
+                      error:
+                        toolErr instanceof Error
+                          ? toolErr.message
+                          : 'Tool execution failed.',
+                      diagnosticHint:
+                        'Analyze this tool error, adjust arguments or run inspect_cmms_health / search tools, and retry.',
+                    };
+                  }
+
+                  responseParts.push({
+                    functionResponse: {
+                      id: call.id,
+                      name: callName,
+                      response: toolOutput,
                     },
-                  },
+                  });
+                }
+
+                for (const skipped of functionCalls.slice(MAX_TOOL_CALLS_PER_STEP)) {
+                  responseParts.push({
+                    functionResponse: {
+                      id: skipped.id,
+                      name: skipped.name || '',
+                      response: {
+                        ok: false,
+                        error: `Tool batch limit (${MAX_TOOL_CALLS_PER_STEP} per step) reached. Summarize progress and confirm with the operator before making additional bulk edits.`,
+                      },
+                    },
+                  });
+                }
+
+                contents.push({
+                  role: 'user',
+                  parts: responseParts,
                 });
-                continue;
-              }
-              const callName = call.name || '';
-              const callArgs =
-                call.args && typeof call.args === 'object'
-                  ? (call.args as Record<string, unknown>)
-                  : {};
-              let toolOutput: Record<string, unknown>;
-              try {
-                toolOutput = await executeAgentTool({
-                  client: dbClient,
-                  operatorUserId,
-                  operatorName,
-                  allowWriteActions,
-                  toolName: callName,
-                  args: callArgs,
-                  executedActions,
-                });
-              } catch (toolErr) {
-                toolOutput = {
-                  ok: false,
-                  error:
-                    toolErr instanceof Error
-                      ? toolErr.message
-                      : 'Tool execution failed.',
-                  diagnosticHint:
-                    'Analyze this tool error, adjust arguments or run inspect_cmms_health / search tools, and retry.',
-                };
               }
 
-              responseParts.push({
-                functionResponse: {
-                  id: call.id,
-                  name: callName,
-                  response: toolOutput,
-                },
-              });
-            }
-
-            for (const skipped of functionCalls.slice(MAX_TOOL_CALLS_PER_STEP)) {
-              responseParts.push({
-                functionResponse: {
-                  id: skipped.id,
-                  name: skipped.name || '',
-                  response: {
-                    ok: false,
-                    error: `Tool batch limit (${MAX_TOOL_CALLS_PER_STEP} per step) reached. Summarize progress and confirm with the operator before making additional bulk edits.`,
-                  },
-                },
-              });
-            }
-
-            contents.push({
-              role: 'user',
-              parts: responseParts,
-            });
-          }
-
-          // Quick text wrap-up if loop exited right after tool calls and time remains
-          if (!finalResponseText.trim() && executedActions.length > 0 && remainingBudgetMs() > 3500) {
-            const summaryModel =
-              MODEL_FALLBACK_ORDER.find((m) => (modelCooldownUntil.get(m) ?? 0) <= Date.now()) ||
-              DEFAULT_FAST_MODEL;
-            try {
-              const wrapUpRes = await callModelWithTimeout(
-                summaryModel,
-                [
-                  ...contents,
-                  {
-                    role: 'user',
-                    parts: [
+              if (!finalResponseText.trim() && executedActions.length > 0 && remainingBudgetMs() > 3500) {
+                const summaryModel =
+                  MODEL_FALLBACK_ORDER.find((m) => (modelCooldownUntil.get(m) ?? 0) <= Date.now()) ||
+                  DEFAULT_FAST_MODEL;
+                try {
+                  const wrapUpRes = await callModelWithTimeout(
+                    summaryModel,
+                    [
+                      ...contents,
                       {
-                        text: 'Summarize your findings and the completed actions concisely for the operator.',
+                        role: 'user',
+                        parts: [
+                          {
+                            text: 'Summarize your findings and the completed actions concisely for the operator.',
+                          },
+                        ],
                       },
                     ],
-                  },
-                ],
-                false,
-                Math.min(8_000, remainingBudgetMs())
-              );
-              finalResponseText = (wrapUpRes.text || '').trim();
-            } catch {
-              // Fall back to formatted executedActions list below
+                    false,
+                    Math.min(8_000, remainingBudgetMs())
+                  );
+                  finalResponseText = (wrapUpRes.text || '').trim();
+                } catch {
+                  // Fall back to formatted executedActions list below
+                }
+              }
+            } catch (geminiErr) {
+              if (
+                !reqAbortController.signal.aborted &&
+                anthropicApiKey &&
+                executedActions.length === 0 &&
+                (geminiErr instanceof GeminiAuthError ||
+                  geminiErr instanceof GeminiQuotaError ||
+                  isGeminiAuthFailure(geminiErr) ||
+                  isGeminiQuotaExceeded(geminiErr) ||
+                  isGeminiTransientError(geminiErr))
+              ) {
+                const reason =
+                  sanitizeGeminiErrorDetail(geminiErr) ||
+                  (geminiErr instanceof Error ? geminiErr.message : 'Gemini unavailable');
+                await runClaudeFallback(reason);
+              } else {
+                throw geminiErr;
+              }
             }
           }
         } finally {
@@ -4286,6 +4800,9 @@ async function startServer(): Promise<void> {
         if (res.headersSent || res.writableEnded || res.destroyed) {
           return;
         }
+        if (err instanceof AnthropicApiError) {
+          return res.status(err.status).json({ error: err.message });
+        }
         if (err instanceof GeminiAuthError) {
           return res.status(401).json({ error: err.message });
         }
@@ -4312,6 +4829,56 @@ async function startServer(): Promise<void> {
       }
     }
   );
+
+  app.post('/api/impulse/infer', async (req: Request, res: Response) => {
+    try {
+      if (!isValidSupabaseUrl || !SUPABASE_CLIENT_KEY || !serverSupabase) {
+        return res.status(500).json({ error: 'Supabase is not configured on the server.' });
+      }
+      const authHeader = String(req.headers.authorization || '').trim();
+      const bearerToken = authHeader.toLowerCase().startsWith('bearer ')
+        ? authHeader.slice(7).trim()
+        : '';
+      if (!bearerToken) {
+        return res.status(401).json({ error: 'Unauthorized: sign in to CMMS first.' });
+      }
+      const { data: userData, error: authError } = await serverSupabase.auth.getUser(bearerToken);
+      if (authError || !userData.user) {
+        return res.status(401).json({ error: 'Unauthorized: valid session required.' });
+      }
+
+      const body = (req.body || {}) as { deploymentId?: unknown; deployment_id?: unknown; inputs?: unknown };
+      const depRaw =
+        typeof body.deploymentId === 'string'
+          ? body.deploymentId
+          : typeof body.deployment_id === 'string'
+          ? body.deployment_id
+          : undefined;
+      const inputs =
+        body.inputs && typeof body.inputs === 'object' && !Array.isArray(body.inputs)
+          ? (body.inputs as Record<string, unknown>)
+          : null;
+      if (!inputs) {
+        return res.status(400).json({ error: 'inputs must be a JSON object of feature values.' });
+      }
+
+      const result = await runImpulsePrediction({ deploymentId: depRaw, inputs });
+      if (!result.ok) {
+        return res.status(result.status).json({ error: result.error });
+      }
+      return res.json({
+        ok: true,
+        deploymentId: result.deploymentId,
+        prediction: result.data,
+      });
+    } catch (err) {
+      return res.status(500).json({
+        error: redactSecretTokens(
+          err instanceof Error ? err.message : 'Unexpected Impulse inference error.'
+        ),
+      });
+    }
+  });
 
   app.post('/api/sheets/pull', async (req: Request, res: Response) => {
     try {

@@ -123,6 +123,7 @@ interface DeltaOffice3DProps {
   onTriggerSync?: () => void;
   onOpenModule?: (module: ActiveModule, subTab?: string) => void;
   onDataMutated?: () => Promise<void> | void;
+  onSaveVoucher?: (entry: CmmsDatabase['wifiVouchers'][number]) => void;
 }
 
 type DestinationKind =
@@ -245,6 +246,7 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
   onTriggerSync,
   onOpenModule,
   onDataMutated,
+  onSaveVoucher,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasHostRef = useRef<HTMLDivElement | null>(null);
@@ -2742,6 +2744,7 @@ export const DeltaOffice3D: React.FC<DeltaOffice3DProps> = ({
         onClose={() => setPrintVoucherModalOpen(false)}
         vouchers={db?.wifiVouchers ?? []}
         filteredVouchers={db?.wifiVouchers ?? []}
+        onSaveVoucher={onSaveVoucher}
       />
     </div>
   );

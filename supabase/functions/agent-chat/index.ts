@@ -10,6 +10,368 @@ import {
 let primaryModelCooldownUntil = 0;
 const PRIMARY_MODEL_COOLDOWN_MS = 30 * 60 * 1000;
 
+class AnthropicApiError extends Error {
+  status: number;
+  constructor(message: string, status = 500) {
+    super(message);
+    this.name = 'AnthropicApiError';
+    this.status = status;
+  }
+}
+
+const ANTHROPIC_MESSAGES_URL = 'https://api.anthropic.com/v1/messages';
+const ANTHROPIC_DEFAULT_VERSION = '2026-10-21';
+
+function redactSecretTokens(input: string): string {
+  return String(input || '')
+    .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[redacted]')
+    .replace(/AQ\.[0-9A-Za-z._-]{10,}/g, '[redacted]')
+    .replace(/sk-ant-[0-9A-Za-z._-]{10,}/g, '[redacted]')
+    .replace(/imp_[0-9A-Za-z._-]{10,}/g, '[redacted]')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const IMPULSE_INFER_URL = 'https://inference.impulselabs.ai/infer';
+
+async function runImpulsePrediction(params: {
+  deploymentId?: string;
+  inputs: Record<string, unknown>;
+}): Promise<{ ok: boolean; status: number; data?: unknown; error?: string; deploymentId?: string }> {
+  const apiKey = (Deno.env.get('IMPULSE_API_KEY') || '')
+    .trim()
+    .replace(/^['"]|['"]$/g, '')
+    .trim();
+  if (!apiKey) {
+    return {
+      ok: false,
+      status: 500,
+      error:
+        'IMPULSE_API_KEY is not configured in Supabase Edge Function Secrets (and optionally set IMPULSE_DEPLOYMENT_ID).',
+    };
+  }
+  const deploymentId = (params.deploymentId || Deno.env.get('IMPULSE_DEPLOYMENT_ID') || '').trim();
+  if (!deploymentId) {
+    return {
+      ok: false,
+      status: 400,
+      error:
+        'No deployment_id provided. Pass deploymentId or set IMPULSE_DEPLOYMENT_ID in Supabase Edge Function Secrets.',
+    };
+  }
+  if (!/^[A-Za-z0-9._-]{1,128}$/.test(deploymentId)) {
+    return { ok: false, status: 400, error: 'Invalid Impulse deployment_id format.' };
+  }
+  const serialized = JSON.stringify({ deployment_id: deploymentId, inputs: params.inputs });
+  if (serialized.length > 32_768) {
+    return { ok: false, status: 400, error: 'Inference payload is too large (max 32 KB).' };
+  }
+  try {
+    const resp = await fetch(IMPULSE_INFER_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: serialized,
+      signal: AbortSignal.timeout(12_000),
+    });
+    const rawText = await resp.text();
+    let parsed: unknown = null;
+    try {
+      parsed = rawText ? JSON.parse(rawText) : null;
+    } catch {
+      parsed = rawText.slice(0, 500);
+    }
+    if (!resp.ok) {
+      const upstreamErr =
+        parsed && typeof parsed === 'object' && 'error' in (parsed as Record<string, unknown>)
+          ? String((parsed as Record<string, unknown>).error)
+          : typeof parsed === 'string' && parsed
+          ? parsed
+          : rawText.slice(0, 260) || `HTTP ${resp.status}`;
+      const status = resp.status === 401 || resp.status === 403 ? 401 : resp.status;
+      return {
+        ok: false,
+        status,
+        deploymentId,
+        error: `Impulse API error (HTTP ${resp.status}): ${redactSecretTokens(upstreamErr)}`,
+      };
+    }
+    return { ok: true, status: 200, deploymentId, data: parsed };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 503,
+      deploymentId,
+      error: redactSecretTokens(
+        err instanceof Error ? err.message : 'Impulse inference request failed.'
+      ),
+    };
+  }
+}
+
+function getAnthropicModelCandidates(): string[] {
+  const configured = (Deno.env.get('ANTHROPIC_MODEL') || '').trim();
+  const base = [configured, 'claude-opus-5-5', 'claude-sonnet-4-5'].filter(Boolean);
+  return Array.from(new Set(base));
+}
+
+function convertGeminiSchemaToJsonSchema(schema: unknown): Record<string, unknown> {
+  if (!schema || typeof schema !== 'object') {
+    return { type: 'object', properties: {} };
+  }
+  const src = schema as Record<string, unknown>;
+  const rawType = typeof src.type === 'string' ? src.type.toLowerCase() : '';
+  const out: Record<string, unknown> = {};
+  if (rawType) out.type = rawType;
+  if (typeof src.description === 'string') out.description = src.description;
+  if (Array.isArray(src.enum)) out.enum = src.enum;
+  if (Array.isArray(src.required)) out.required = src.required;
+  if (src.properties && typeof src.properties === 'object') {
+    const props: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(src.properties as Record<string, unknown>)) {
+      props[k] = convertGeminiSchemaToJsonSchema(v);
+    }
+    out.properties = props;
+  }
+  if (src.items && typeof src.items === 'object') {
+    out.items = convertGeminiSchemaToJsonSchema(src.items);
+  }
+  return out;
+}
+
+interface AnthropicToolDef {
+  name: string;
+  description: string;
+  input_schema: Record<string, unknown>;
+}
+
+function toAnthropicTools(declarations: FunctionDeclaration[]): AnthropicToolDef[] {
+  return declarations
+    .filter((d) => Boolean(d.name))
+    .map((d) => ({
+      name: String(d.name),
+      description: String(d.description || ''),
+      input_schema: d.parameters
+        ? convertGeminiSchemaToJsonSchema(d.parameters)
+        : { type: 'object', properties: {} },
+    }));
+}
+
+interface AnthropicContentBlock {
+  type: string;
+  text?: string;
+  id?: string;
+  name?: string;
+  input?: Record<string, unknown>;
+  tool_use_id?: string;
+  content?: string;
+  source?: {
+    type: 'base64';
+    media_type: string;
+    data: string;
+  };
+}
+
+interface AnthropicMessage {
+  role: 'user' | 'assistant';
+  content: string | AnthropicContentBlock[];
+}
+
+interface AnthropicResponsePayload {
+  id?: string;
+  model?: string;
+  content?: AnthropicContentBlock[];
+  stop_reason?: string;
+  error?: { type?: string; message?: string };
+}
+
+async function runAnthropicAgentTurn(params: {
+  apiKey: string;
+  systemInstruction: string;
+  history: Array<{ role: 'user' | 'model'; text: string }>;
+  userMessage: string;
+  attachments: Array<{ mimeType: string; dataBase64: string }>;
+  tools: AnthropicToolDef[];
+  executeTool: (toolName: string, args: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  turnDeadlineMs?: number;
+}): Promise<{ replyText: string; modelUsed: string; steps: number }> {
+  const version =
+    (Deno.env.get('ANTHROPIC_VERSION') || ANTHROPIC_DEFAULT_VERSION).trim() ||
+    ANTHROPIC_DEFAULT_VERSION;
+  const models = getAnthropicModelCandidates();
+  const startedAt = Date.now();
+  const deadlineMs = params.turnDeadlineMs ?? 38_000;
+
+  const userContent: AnthropicContentBlock[] = [
+    ...params.attachments.map((att) => ({
+      type: 'image',
+      source: {
+        type: 'base64' as const,
+        media_type: att.mimeType,
+        data: att.dataBase64,
+      },
+    })),
+    { type: 'text', text: params.userMessage },
+  ];
+
+  const messages: AnthropicMessage[] = [
+    ...params.history
+      .filter((h) => Boolean(h.text.trim()))
+      .map((h) => ({
+        role: (h.role === 'model' ? 'assistant' : 'user') as 'user' | 'assistant',
+        content: h.text,
+      })),
+    { role: 'user', content: userContent },
+  ];
+
+  let activeModel = models[0] || 'claude-opus-5-5';
+  let finalReply = '';
+  let steps = 0;
+
+  for (let step = 0; step < 5; step++) {
+    const budget = deadlineMs - (Date.now() - startedAt);
+    if (budget <= 2000) break;
+    steps = step + 1;
+
+    let resData: AnthropicResponsePayload | null = null;
+    let lastErr: AnthropicApiError | null = null;
+
+    for (let mi = 0; mi < models.length; mi++) {
+      const candidate = models[mi];
+      const stepBudget = Math.min(18_000, Math.max(2500, deadlineMs - (Date.now() - startedAt)));
+      try {
+        const resp = await fetch(ANTHROPIC_MESSAGES_URL, {
+          method: 'POST',
+          headers: {
+            'x-api-key': params.apiKey,
+            'anthropic-version': version,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            model: candidate,
+            max_tokens: 1024,
+            system: params.systemInstruction,
+            messages,
+            ...(params.tools.length > 0 ? { tools: params.tools } : {}),
+          }),
+          signal: AbortSignal.timeout(stepBudget),
+        });
+        const rawText = await resp.text();
+        let parsed: AnthropicResponsePayload = {};
+        try {
+          parsed = rawText ? (JSON.parse(rawText) as AnthropicResponsePayload) : {};
+        } catch {
+          parsed = {};
+        }
+        if (!resp.ok) {
+          const upstreamMsg = redactSecretTokens(
+            parsed?.error?.message || rawText.slice(0, 260) || `HTTP ${resp.status}`
+          );
+          const lower = upstreamMsg.toLowerCase();
+          if (resp.status === 401 || resp.status === 403) {
+            throw new AnthropicApiError(
+              `Anthropic API authentication failed (check ANTHROPIC_API_KEY in Supabase Edge Function Secrets). Upstream: ${upstreamMsg}`,
+              401
+            );
+          }
+          if (lower.includes('credit balance') || lower.includes('billing') || resp.status === 402) {
+            throw new AnthropicApiError(
+              `Anthropic API billing error: ${upstreamMsg}. Add credits at platform.claude.com/settings/billing or provide an active GEMINI_API_KEY.`,
+              402
+            );
+          }
+          if (resp.status === 429) {
+            throw new AnthropicApiError(
+              `Anthropic API rate limit reached: ${upstreamMsg}`,
+              429
+            );
+          }
+          const isModelNotFound =
+            resp.status === 404 || lower.includes('not_found') || lower.includes('model');
+          const isTransient =
+            resp.status === 500 || resp.status === 502 || resp.status === 503 || resp.status === 529;
+          lastErr = new AnthropicApiError(
+            `Anthropic API error (HTTP ${resp.status}): ${upstreamMsg}`,
+            resp.status
+          );
+          if ((isModelNotFound || isTransient) && mi < models.length - 1) {
+            continue;
+          }
+          throw lastErr;
+        }
+        activeModel = parsed.model || candidate;
+        resData = parsed;
+        break;
+      } catch (err) {
+        if (err instanceof AnthropicApiError) {
+          if (err.status === 401 || err.status === 402 || err.status === 403 || err.status === 429) {
+            throw err;
+          }
+          lastErr = err;
+          if (mi < models.length - 1) continue;
+          throw err;
+        }
+        lastErr = new AnthropicApiError(
+          redactSecretTokens(err instanceof Error ? err.message : 'Anthropic request failed.'),
+          503
+        );
+        if (mi < models.length - 1) continue;
+        throw lastErr;
+      }
+    }
+
+    if (!resData) {
+      throw lastErr || new AnthropicApiError('Anthropic Claude did not return a response.', 503);
+    }
+
+    const blocks = Array.isArray(resData.content) ? resData.content : [];
+    const textChunks = blocks
+      .filter((b) => b.type === 'text' && typeof b.text === 'string')
+      .map((b) => b.text!.trim())
+      .filter(Boolean);
+    const toolUses = blocks.filter((b) => b.type === 'tool_use' && Boolean(b.id && b.name));
+
+    if (toolUses.length === 0) {
+      finalReply = textChunks.join('\n\n').trim();
+      break;
+    }
+
+    messages.push({ role: 'assistant', content: blocks });
+    const toolResults: AnthropicContentBlock[] = [];
+    for (const tu of toolUses.slice(0, 8)) {
+      let output: Record<string, unknown>;
+      try {
+        output = await params.executeTool(
+          String(tu.name),
+          tu.input && typeof tu.input === 'object' ? tu.input : {}
+        );
+      } catch (toolErr) {
+        output = {
+          ok: false,
+          error: toolErr instanceof Error ? toolErr.message : 'Tool execution failed.',
+        };
+      }
+      toolResults.push({
+        type: 'tool_result',
+        tool_use_id: String(tu.id),
+        content: JSON.stringify(output),
+      });
+    }
+    messages.push({ role: 'user', content: toolResults });
+    if (textChunks.length > 0) {
+      finalReply = textChunks.join('\n\n').trim();
+    }
+  }
+
+  return {
+    replyText: finalReply.trim(),
+    modelUsed: activeModel,
+    steps,
+  };
+}
+
 const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
@@ -164,6 +526,25 @@ const AGENT_READ_TOOLS: FunctionDeclaration[] = [
     parameters: {
       type: Type.OBJECT,
       properties: {},
+    },
+  },
+  {
+    name: 'predict_with_impulse',
+    description:
+      'Run a predictive ML inference request against a deployed Impulse AI model (inference.impulselabs.ai) using IMPULSE_API_KEY and a deployment_id.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        deploymentId: {
+          type: Type.STRING,
+          description: 'Optional Impulse deployment_id. Defaults to IMPULSE_DEPLOYMENT_ID in Edge Function Secrets.',
+        },
+        inputs: {
+          type: Type.OBJECT,
+          description: 'JSON object of feature key-value pairs expected by the deployed model.',
+        },
+      },
+      required: ['inputs'],
     },
   },
 ];
@@ -1443,6 +1824,34 @@ async function executeTool(params: {
     };
   }
 
+  if (toolName === 'predict_with_impulse') {
+    const depId = typeof args.deploymentId === 'string' ? args.deploymentId.trim() : undefined;
+    const rawInputs =
+      args.inputs && typeof args.inputs === 'object' && !Array.isArray(args.inputs)
+        ? (args.inputs as Record<string, unknown>)
+        : null;
+    if (!rawInputs) {
+      return {
+        ok: false,
+        error: 'Provide an inputs object containing the feature values expected by the Impulse model.',
+      };
+    }
+    const result = await runImpulsePrediction({ deploymentId: depId, inputs: rawInputs });
+    if (!result.ok) {
+      return {
+        ok: false,
+        configured: Boolean((Deno.env.get('IMPULSE_API_KEY') || '').trim()),
+        deploymentId: result.deploymentId || null,
+        error: result.error,
+      };
+    }
+    return {
+      ok: true,
+      deploymentId: result.deploymentId,
+      prediction: result.data,
+    };
+  }
+
   if (toolName === 'send_telegram_message') {
     const botToken = (Deno.env.get('TELEGRAM_BOT_TOKEN') || '').trim();
     if (!botToken) {
@@ -1528,13 +1937,26 @@ Deno.serve(async (req: Request) => {
   try {
     const supabaseUrl = Deno.env.get('SUPABASE_URL') || '';
     const supabaseAnonKey = Deno.env.get('SUPABASE_ANON_KEY') || '';
-    const geminiApiKey = (Deno.env.get('GEMINI_API_KEY') || Deno.env.get('GOOGLE_API_KEY') || '').trim();
+    const geminiApiKey = (Deno.env.get('GEMINI_API_KEY') || Deno.env.get('GOOGLE_API_KEY') || '')
+      .trim()
+      .replace(/^['"]|['"]$/g, '')
+      .trim();
+    const anthropicApiKey = (Deno.env.get('ANTHROPIC_API_KEY') || '')
+      .trim()
+      .replace(/^['"]|['"]$/g, '')
+      .trim();
 
     if (!supabaseUrl || !supabaseAnonKey) {
       return jsonResponse({ error: 'Supabase environment variables are missing in Edge Function.' }, 500);
     }
-    if (!geminiApiKey) {
-      return jsonResponse({ error: 'GEMINI_API_KEY secret is not configured in Supabase Edge Function Secrets.' }, 500);
+    if (!geminiApiKey && !anthropicApiKey) {
+      return jsonResponse(
+        {
+          error:
+            'GEMINI_API_KEY and ANTHROPIC_API_KEY are not configured in Supabase Edge Function Secrets.',
+        },
+        500
+      );
     }
 
     const authHeader = req.headers.get('Authorization') || '';
@@ -1717,10 +2139,12 @@ Deno.serve(async (req: Request) => {
       recentDeltas: deltasRes.data ?? [],
     };
 
-    const ai = new GoogleGenAI({
-      apiKey: geminiApiKey,
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-    });
+    const ai = geminiApiKey
+      ? new GoogleGenAI({
+          apiKey: geminiApiKey,
+          httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+        })
+      : null;
 
     const authInstruction = allowWriteActions
       ? [
@@ -1774,7 +2198,7 @@ Deno.serve(async (req: Request) => {
     let stepsExecuted = 0;
     let serverSelfRepair: {
       repaired: boolean;
-      errorCategory: 'transient_model';
+      errorCategory: 'transient_model' | 'provider_fallback';
       originalError: string;
       diagnosis: string;
       fixApplied: string;
@@ -1797,6 +2221,9 @@ Deno.serve(async (req: Request) => {
       includeTools: boolean,
       capMs = STEP_TIMEOUT_MS
     ) => {
+      if (!ai) {
+        throw new Error('GEMINI_API_KEY is not configured.');
+      }
       const budget = Math.max(2000, Math.min(capMs, remainingBudgetMs()));
       modelUsed = m;
       return ai.models.generateContent({
@@ -1811,26 +2238,71 @@ Deno.serve(async (req: Request) => {
       });
     };
 
-    for (let step = 0; step < 5; step++) {
-      if (remainingBudgetMs() <= 2000) break;
-      stepsExecuted = step + 1;
-      const useFastFallbackDirectly =
-        selectedModel === 'gemini-4-hydrogen' && Date.now() < primaryModelCooldownUntil;
-      const firstModel = useFastFallbackDirectly ? DEFAULT_FAST_MODEL : selectedModel;
-      const candidateChain = Array.from(new Set([firstModel, ...FALLBACK_MODELS]));
+    const runClaudeFallback = async (reasonMsg: string) => {
+      const decls = allowWriteActions
+        ? [...AGENT_READ_TOOLS, ...AGENT_WRITE_TOOLS]
+        : AGENT_READ_TOOLS;
+      const claudeRes = await runAnthropicAgentTurn({
+        apiKey: anthropicApiKey,
+        systemInstruction,
+        history: formattedHistory.map((h) => ({
+          role: h.role === 'model' ? 'model' : 'user',
+          text: String((h.parts?.[0] as { text?: string } | undefined)?.text || ''),
+        })),
+        userMessage,
+        attachments: validatedAttachments,
+        tools: toAnthropicTools(decls),
+        turnDeadlineMs: Math.max(12_000, remainingBudgetMs()),
+        executeTool: (toolName, args) =>
+          executeTool({
+            client: dbClient,
+            operatorUserId,
+            operatorName,
+            allowWriteActions,
+            toolName,
+            args,
+            executedActions,
+          }),
+      });
+      finalResponseText = claudeRes.replyText;
+      modelUsed = claudeRes.modelUsed;
+      stepsExecuted = Math.max(stepsExecuted, claudeRes.steps);
+      serverSelfRepair = {
+        repaired: true,
+        errorCategory: 'provider_fallback',
+        originalError: redactSecretTokens(reasonMsg),
+        diagnosis: geminiApiKey
+          ? 'Primary Gemini provider was unavailable or failed authentication.'
+          : 'GEMINI_API_KEY is not configured; using Anthropic Claude directly.',
+        fixApplied: `Routed turn to Anthropic Claude (${claudeRes.modelUsed}).`,
+        checksRun: [`Completed turn via Anthropic Claude (${claudeRes.modelUsed})`],
+      };
+    };
 
-      let stepResponse;
-      let lastStepErr: unknown;
-      for (let ci = 0; ci < candidateChain.length; ci++) {
-        const candidate = candidateChain[ci];
-        if (remainingBudgetMs() <= 2000) break;
-        try {
-          stepResponse = await callEdgeModel(
-            candidate,
-            ci === 0 ? contents : contents.slice(-4),
-            true,
-            STEP_TIMEOUT_MS
-          );
+    if (!geminiApiKey && anthropicApiKey) {
+      await runClaudeFallback('GEMINI_API_KEY is not configured.');
+    } else {
+      try {
+        for (let step = 0; step < 5; step++) {
+          if (remainingBudgetMs() <= 2000) break;
+          stepsExecuted = step + 1;
+          const useFastFallbackDirectly =
+            selectedModel === 'gemini-4-hydrogen' && Date.now() < primaryModelCooldownUntil;
+          const firstModel = useFastFallbackDirectly ? DEFAULT_FAST_MODEL : selectedModel;
+          const candidateChain = Array.from(new Set([firstModel, ...FALLBACK_MODELS]));
+
+          let stepResponse;
+          let lastStepErr: unknown;
+          for (let ci = 0; ci < candidateChain.length; ci++) {
+            const candidate = candidateChain[ci];
+            if (remainingBudgetMs() <= 2000) break;
+            try {
+              stepResponse = await callEdgeModel(
+                candidate,
+                ci === 0 ? contents : contents.slice(-4),
+                true,
+                STEP_TIMEOUT_MS
+              );
           if (ci > 0 && !serverSelfRepair) {
             const origMsg = lastStepErr instanceof Error ? lastStepErr.message : 'Primary model slow or unavailable.';
             serverSelfRepair = {
@@ -2008,29 +2480,57 @@ Deno.serve(async (req: Request) => {
         });
       }
 
-      contents.push({ role: 'user', parts: responseParts });
-    }
-    const llmMs = Date.now() - llmStartedAt;
-
-    if (!finalResponseText.trim() && executedActions.length > 0 && remainingBudgetMs() > 3500) {
-      try {
-        const wrapUpRes = await callEdgeModel(
-          DEFAULT_FAST_MODEL,
-          [
-            ...contents,
-            {
-              role: 'user',
-              parts: [{ text: 'Summarize your findings and completed actions concisely for the operator.' }],
-            },
-          ],
-          false,
-          8_000
-        );
-        finalResponseText = (wrapUpRes.text || '').trim();
-      } catch {
-        // ignore and fall back to executedActions bullet list
+          contents.push({ role: 'user', parts: responseParts });
+        }
+        if (!finalResponseText.trim() && executedActions.length > 0 && remainingBudgetMs() > 3500) {
+          try {
+            const wrapUpRes = await callEdgeModel(
+              DEFAULT_FAST_MODEL,
+              [
+                ...contents,
+                {
+                  role: 'user',
+                  parts: [{ text: 'Summarize your findings and completed actions concisely for the operator.' }],
+                },
+              ],
+              false,
+              8_000
+            );
+            finalResponseText = (wrapUpRes.text || '').trim();
+          } catch {
+            // ignore and fall back to executedActions bullet list
+          }
+        }
+      } catch (geminiErr) {
+        const rawErrMsg = geminiErr instanceof Error ? geminiErr.message : String(geminiErr || '');
+        const lowerErr = rawErrMsg.toLowerCase();
+        const shouldFallbackToClaude =
+          Boolean(anthropicApiKey) &&
+          executedActions.length === 0 &&
+          (lowerErr.includes('api key') ||
+            lowerErr.includes('api_key_invalid') ||
+            lowerErr.includes('unauthenticated') ||
+            lowerErr.includes('permission_denied') ||
+            lowerErr.includes('service account') ||
+            lowerErr.includes('deleted or disabled') ||
+            lowerErr.includes('401') ||
+            lowerErr.includes('403') ||
+            lowerErr.includes('429') ||
+            lowerErr.includes('quota') ||
+            lowerErr.includes('resource_exhausted') ||
+            lowerErr.includes('503') ||
+            lowerErr.includes('unavailable') ||
+            lowerErr.includes('timed out') ||
+            lowerErr.includes('timeout') ||
+            lowerErr.includes('overloaded'));
+        if (shouldFallbackToClaude) {
+          await runClaudeFallback(redactSecretTokens(rawErrMsg.slice(0, 240)));
+        } else {
+          throw geminiErr;
+        }
       }
     }
+    const llmMs = Date.now() - llmStartedAt;
 
     const reply =
       finalResponseText ||
@@ -2062,7 +2562,12 @@ Deno.serve(async (req: Request) => {
       ...(serverSelfRepair ? { selfRepair: serverSelfRepair } : {}),
     });
   } catch (err) {
-    const rawMsg = err instanceof Error ? err.message : 'Unexpected agent-chat Edge Function error.';
+    if (err instanceof AnthropicApiError) {
+      return jsonResponse({ error: redactSecretTokens(err.message) }, err.status);
+    }
+    const rawMsg = redactSecretTokens(
+      err instanceof Error ? err.message : 'Unexpected agent-chat Edge Function error.'
+    );
     const lower = rawMsg.toLowerCase();
     const isKeyAuthErr =
       lower.includes('api key') ||

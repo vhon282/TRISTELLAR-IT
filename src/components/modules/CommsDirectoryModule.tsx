@@ -2598,6 +2598,7 @@ export const CommsDirectoryModule: React.FC<CommsDirectoryModuleProps> = ({
         filteredVouchers={filteredVouchers}
         initialVoucher={printTargetVoucher}
         defaultGroupFilter={voucherGroupFilter}
+        onSaveVoucher={onSaveVoucher}
       />
     </div>
   );

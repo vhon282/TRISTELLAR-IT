@@ -553,13 +553,19 @@ export function applySheetRowsToCmmsPayload(
       const prev = matchIdx !== undefined ? existingAssets[matchIdx] : undefined;
 
       const rawCat = pickField(row, ['Category', 'ASSET GROUP', 'Type']);
-      const category: AssetCategory = rawCat.toLowerCase().includes('print')
+      const rawCatLower = rawCat.toLowerCase();
+      const category: AssetCategory = rawCatLower.includes('print')
         ? 'Printer'
-        : rawCat.toLowerCase().includes('periph') ||
-          rawCat.toLowerCase().includes('pherip') ||
-          rawCat.toLowerCase().includes('switch') ||
-          rawCat.toLowerCase().includes('ups') ||
-          rawCat.toLowerCase().includes('scanner')
+        : rawCatLower.includes('periph') ||
+          rawCatLower.includes('pherip') ||
+          rawCatLower.includes('switch') ||
+          rawCatLower.includes('ups') ||
+          rawCatLower.includes('scanner') ||
+          rawCatLower.includes('tool') ||
+          rawCatLower.includes('consum') ||
+          rawCatLower.includes('cunsum') ||
+          rawCatLower.includes('storage') ||
+          rawCatLower.includes('memory')
         ? 'Peripherals'
         : prev?.category || 'Computer';
 
@@ -569,9 +575,23 @@ export function applySheetRowsToCmmsPayload(
         : prev?.condition || 'GOOD';
 
       const rawOpRaw = pickField(row, ['Operational Status', 'Op Status', 'Status']).toUpperCase();
-      const rawOp = (rawOpRaw === 'USABLE' ? 'OPERATIONAL' : rawOpRaw) as OperationalStatus;
+      const rawOp = (
+        rawOpRaw === 'USABLE'
+          ? 'OPERATIONAL'
+          : rawOpRaw.includes('DISPOSAL')
+          ? 'RETIRED'
+          : rawOpRaw.includes('DEFFECT') ||
+            rawOpRaw.includes('DEFECT') ||
+            rawOpRaw.includes('NOT WORKING')
+          ? 'DOWN'
+          : rawOpRaw
+      ) as OperationalStatus;
       const operationalStatus: OperationalStatus = VALID_OP_STATUS.has(rawOp)
         ? rawOp
+        : !rawOpRaw && condition === 'BAD'
+        ? 'DOWN'
+        : !rawOpRaw && condition === 'POOR'
+        ? 'DEGRADED'
         : prev?.operationalStatus || 'OPERATIONAL';
 
       const brand = pickField(row, ['Brand', 'Manufacturer']) || prev?.brand || '';
@@ -582,6 +602,16 @@ export function applySheetRowsToCmmsPayload(
         '';
       const notes = pickField(row, ['Notes / Remarks', 'Notes', 'Remarks']) || prev?.notes || '';
       const rawPhoto = pickField(row, ['Photo URL', 'Photo', 'Image URL']);
+      const rawBranch = pickField(row, ['Branch Location', 'Branch', 'Location']);
+      const rawBranchUpper = rawBranch.replace(/\s+/g, ' ').trim().toUpperCase();
+      const normalizedBranch =
+        rawBranchUpper === 'CONCHU'
+          ? 'Conchu'
+          : rawBranchUpper === 'TANZA MAIN' || rawBranchUpper === 'TANZA'
+          ? 'Main'
+          : rawBranchUpper === 'JACK' || rawBranchUpper === 'JACK BUILDING'
+          ? 'Jack Building'
+          : rawBranch || prev?.branchLocation || 'Main';
       const resolvedName = equipmentName || prev?.equipmentName || 'Unnamed Equipment';
       const resolvedCode =
         assetCode || prev?.assetCode || `IMP-${Math.floor(10000 + Math.random() * 89999)}`;
@@ -595,8 +625,7 @@ export function applySheetRowsToCmmsPayload(
         brand,
         model,
         specification,
-        branchLocation:
-          pickField(row, ['Branch Location', 'Branch', 'Location']) || prev?.branchLocation || 'Main',
+        branchLocation: normalizedBranch,
         assignedTo:
           pickField(row, ['Assigned To / Bound To', 'Assigned To', 'Bound To', 'bound to', 'User']) ||
           prev?.assignedTo ||

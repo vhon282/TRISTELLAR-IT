@@ -25,6 +25,7 @@ interface AiAgentOfficeModuleProps {
   onOpenDeltaAlertsForStation?: (stationId: string | null) => void;
   onNavigate: (module: ActiveModule, subTab?: string) => void;
   onDataMutated?: () => Promise<void> | void;
+  onSaveVoucher?: (entry: CmmsDatabase['wifiVouchers'][number]) => void;
 }
 
 export const AiAgentOfficeModule: React.FC<AiAgentOfficeModuleProps> = ({
@@ -40,6 +41,7 @@ export const AiAgentOfficeModule: React.FC<AiAgentOfficeModuleProps> = ({
   onOpenDeltaAlertsForStation,
   onNavigate,
   onDataMutated,
+  onSaveVoucher,
 }) => {
   return (
     <Suspense
@@ -61,6 +63,7 @@ export const AiAgentOfficeModule: React.FC<AiAgentOfficeModuleProps> = ({
         onTriggerSync={onTriggerDeltaSync}
         onOpenModule={onNavigate}
         onDataMutated={onDataMutated}
+        onSaveVoucher={onSaveVoucher}
         onSelectStation={(stationId) => {
           if (onOpenDeltaAlertsForStation) {
             onOpenDeltaAlertsForStation(stationId);

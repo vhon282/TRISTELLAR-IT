@@ -57,7 +57,15 @@ import {
 import { mergeConchuAndTopologyAssets } from './data/conchuTopologyAssets';
 import { generateUid } from './utils/csv';
 import { fetchSeedHelpdeskTickets } from './utils/helpdeskTickets';
-import { fetchSeedWifiVouchers, mergeWifiVouchers } from './utils/wifiVouchers';
+import {
+  fetchSeedWifiVouchers,
+  mergeWifiVouchers,
+  removeExpiredWifiVouchers,
+} from './utils/wifiVouchers';
+import {
+  fetchSeedAssetInventory,
+  mergeAssetInventoryRows,
+} from './utils/assetInventorySeed';
 import { decodeBundleFromQueryParam } from './utils/assetBundles';
 import {
   applyDefaultPhotoMatchesToAssets,
@@ -332,9 +340,10 @@ export default function App() {
   const remoteLoadedDbRef = useRef<CmmsDatabase | null>(null);
 
   const HELPDESK_SEED_KEY = 'tristellar_helpdesk_tickets_seeded_v6';
-  const WIFI_VOUCHER_SEED_KEY = 'tristellar_wifi_vouchers_seeded_v4';
+  const WIFI_VOUCHER_SEED_KEY = 'tristellar_wifi_vouchers_seeded_v5';
   const DISPOSAL_MOUSE_BATCH_SEED_KEY = 'tristellar_disposal_mouse_batch_v2';
   const CONCHU_TOPOLOGY_SYNC_KEY = 'tristellar_conchu_topology_assets_v2';
+  const ASSET_INVENTORY_SYNC_KEY = 'tristellar_asset_inventory_e79f7d87_v1';
   const ASSET_PHOTO_HYDRATE_KEY = 'tristellar_asset_photos_v1';
 
   const handleReloadInitialVouchers = async () => {
@@ -366,9 +375,10 @@ export default function App() {
               ? mergeWifiVouchers(cleanedPrev, seededVouchers)
               : cleanedPrev;
           const applied = applyVoucherSubmissions(mergedSeed, allSubs);
+          const cleanedActive = removeExpiredWifiVouchers(applied.vouchers).vouchers;
           return {
             ...prev,
-            wifiVouchers: applied.vouchers,
+            wifiVouchers: cleanedActive,
           };
         });
         try {
@@ -482,10 +492,18 @@ export default function App() {
         }
 
         const existingVoucherCount = loaded.wifiVouchers?.length ?? 0;
-        if (existingVoucherCount === 0 || !alreadySeededVouchersV1) {
+        const hasExpiredVouchers = (loaded.wifiVouchers ?? []).some(
+          (v) =>
+            v.status === 'Expired' ||
+            (v.portalStatus || '').trim().toLowerCase() === 'expired'
+        );
+        if (existingVoucherCount === 0 || !alreadySeededVouchersV1 || hasExpiredVouchers) {
           try {
-            const seededVouchers = await fetchSeedWifiVouchers();
-            if (!cancelled && seededVouchers.length > 0) {
+            const seededVouchers =
+              existingVoucherCount === 0 || !alreadySeededVouchersV1
+                ? await fetchSeedWifiVouchers()
+                : [];
+            if (!cancelled) {
               updateDb((prev) => {
                 const seededCodes = new Set(
                   seededVouchers.map((v) => v.voucherCode.trim().toLowerCase())
@@ -497,9 +515,21 @@ export default function App() {
                   }
                   return true;
                 });
+                const merged =
+                  seededVouchers.length > 0
+                    ? mergeWifiVouchers(cleanedPrev, seededVouchers)
+                    : cleanedPrev;
+                const activeOnly = removeExpiredWifiVouchers(merged);
+                if (
+                  seededVouchers.length === 0 &&
+                  activeOnly.removedCount === 0 &&
+                  cleanedPrev.length === prev.wifiVouchers.length
+                ) {
+                  return prev;
+                }
                 return {
                   ...prev,
-                  wifiVouchers: mergeWifiVouchers(cleanedPrev, seededVouchers),
+                  wifiVouchers: activeOnly.vouchers,
                 };
               });
               try {
@@ -509,7 +539,13 @@ export default function App() {
               }
             }
           } catch {
-            // ignore if asset unavailable
+            if (!cancelled && hasExpiredVouchers) {
+              updateDb((prev) => {
+                const activeOnly = removeExpiredWifiVouchers(prev.wifiVouchers);
+                if (activeOnly.removedCount === 0) return prev;
+                return { ...prev, wifiVouchers: activeOnly.vouchers };
+              });
+            }
           }
         }
 
@@ -634,6 +670,37 @@ export default function App() {
             window.localStorage.setItem(CONCHU_TOPOLOGY_SYNC_KEY, '1');
           } catch {
             // ignore
+          }
+        }
+
+        // One-time idempotent sync from uploaded IT ASSET INVENTORY CSV (ASSET_INVENTORY_e79f7d87)
+        let alreadySyncedAssetInventory = false;
+        try {
+          alreadySyncedAssetInventory =
+            window.localStorage.getItem(ASSET_INVENTORY_SYNC_KEY) === '1';
+        } catch {
+          alreadySyncedAssetInventory = false;
+        }
+        if (!alreadySyncedAssetInventory && !cancelled) {
+          try {
+            const inventoryAssets = await fetchSeedAssetInventory();
+            if (!cancelled && inventoryAssets.length > 0) {
+              updateDb((prev) => {
+                const merged = mergeAssetInventoryRows(prev.assets, inventoryAssets);
+                if (!merged.changed) return prev;
+                return {
+                  ...prev,
+                  assets: merged.assets,
+                };
+              });
+              try {
+                window.localStorage.setItem(ASSET_INVENTORY_SYNC_KEY, '1');
+              } catch {
+                // ignore
+              }
+            }
+          } catch {
+            // ignore if asset CSV unavailable
           }
         }
 
@@ -2221,6 +2288,12 @@ export default function App() {
                   }}
                   onNavigate={handleNavigate}
                   onDataMutated={refreshWorkspaceAfterAgentMutation}
+                  onSaveVoucher={(entry: WifiVoucher) =>
+                    updateDb((prev) => ({
+                      ...prev,
+                      wifiVouchers: upsertById(prev.wifiVouchers, entry),
+                    }))
+                  }
                 />
               )}
 

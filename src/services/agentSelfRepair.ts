@@ -41,11 +41,14 @@ export function analyzeAgentError(rawError: string): AnalyzedAgentError {
 
   if (
     lower.includes('gemini_api_key is missing') ||
+    lower.includes('anthropic_api_key') ||
+    lower.includes('credit balance') ||
     lower.includes('api key not valid') ||
     lower.includes('api_key_invalid') ||
     lower.includes('secret is not configured') ||
     lower.includes('supabase is not configured') ||
     lower.includes('gemini api authentication failed') ||
+    lower.includes('anthropic api') ||
     lower.includes('bound service account') ||
     lower.includes('deleted or disabled') ||
     lower.includes('unauthenticated') ||
@@ -54,11 +57,15 @@ export function analyzeAgentError(rawError: string): AnalyzedAgentError {
     return {
       category: 'configuration',
       diagnosis:
-        lower.includes('service account') || lower.includes('deleted or disabled')
+        lower.includes('credit balance')
+          ? 'The Anthropic Claude account has no remaining API billing credits ($0.00).'
+          : lower.includes('service account') || lower.includes('deleted or disabled')
           ? 'The Gemini API key in Settings > Secrets is bound to a deleted or disabled Google Cloud service account.'
-          : 'The backend or Edge Function is missing a valid GEMINI_API_KEY configuration.',
+          : 'The backend or Edge Function needs an active GEMINI_API_KEY or ANTHROPIC_API_KEY secret.',
       fixHint:
-        'Update GEMINI_API_KEY in Settings > Secrets (hosted server) or Supabase Edge Function Secrets (agent-chat) with an active Gemini API key.',
+        lower.includes('credit balance')
+          ? 'Add billing credits in platform.claude.com/settings/billing or provide an active GEMINI_API_KEY in Settings > Secrets.'
+          : 'Update GEMINI_API_KEY or add ANTHROPIC_API_KEY in Settings > Secrets (hosted server) or Supabase Edge Function Secrets (agent-chat).',
     };
   }
 

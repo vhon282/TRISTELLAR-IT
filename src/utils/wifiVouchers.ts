@@ -181,3 +181,19 @@ export function mergeWifiVouchers(
     .map((k) => byCode.get(k)!)
     .filter(Boolean);
 }
+
+export function isExpiredWifiVoucher(v: WifiVoucher): boolean {
+  if (v.status === 'Expired') return true;
+  return (v.portalStatus || '').trim().toLowerCase() === 'expired';
+}
+
+export function removeExpiredWifiVouchers(vouchers: WifiVoucher[]): {
+  vouchers: WifiVoucher[];
+  removedCount: number;
+} {
+  const next = vouchers.filter((v) => !isExpiredWifiVoucher(v));
+  return {
+    vouchers: next,
+    removedCount: vouchers.length - next.length,
+  };
+}
