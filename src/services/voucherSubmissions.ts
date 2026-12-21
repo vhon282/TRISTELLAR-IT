@@ -87,6 +87,8 @@ export function readLocalVoucherSubmissions(): WifiVoucherSubmission[] {
   }
 }
 
+const VOUCHER_SUB_BC = 'tristellar-voucher-submissions-bc';
+
 export function saveLocalVoucherSubmission(submission: WifiVoucherSubmission): void {
   try {
     const existing = readLocalVoucherSubmissions();
@@ -100,6 +102,11 @@ export function saveLocalVoucherSubmission(submission: WifiVoucherSubmission): v
       LOCAL_SUBMISSIONS_KEY,
       JSON.stringify([submission, ...filtered].slice(0, 300))
     );
+    if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
+      const bc = new BroadcastChannel(VOUCHER_SUB_BC);
+      bc.postMessage(submission);
+      bc.close();
+    }
   } catch {
     // ignore storage errors
   }
@@ -225,6 +232,9 @@ export async function deleteRemoteVoucherSubmission(id: string): Promise<void> {
 export function subscribeVoucherSubmissions(
   onInsert: (submission: WifiVoucherSubmission) => void
 ): () => void {
+  let disposed = false;
+  let supabaseUnsub = () => undefined;
+
   try {
     const supabase = getSupabaseClient();
     const channel = supabase
@@ -233,6 +243,7 @@ export function subscribeVoucherSubmissions(
         'postgres_changes',
         { event: 'INSERT', schema: 'public', table: 'wifi_voucher_submissions' },
         (payload) => {
+          if (disposed) return;
           const row = payload.new as Record<string, unknown> | null;
           if (!row || !row.full_name) return;
           const mapped = mapRowToSubmission(row);
@@ -243,17 +254,57 @@ export function subscribeVoucherSubmissions(
       )
       .subscribe();
 
-    return () => {
+    supabaseUnsub = () => {
       void supabase.removeChannel(channel).catch(() => undefined);
     };
   } catch {
-    return () => undefined;
+    // ignore realtime init failure; BroadcastChannel & polling fallback still run
   }
+
+  let bc: BroadcastChannel | null = null;
+  if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
+    try {
+      bc = new BroadcastChannel(VOUCHER_SUB_BC);
+      bc.onmessage = (event) => {
+        if (disposed) return;
+        const sub = event.data as WifiVoucherSubmission | null;
+        if (sub && sub.fullName) {
+          onInsert(sub);
+        }
+      };
+    } catch {
+      bc = null;
+    }
+  }
+
+  const onStorage = (event: StorageEvent) => {
+    if (disposed || event.key !== LOCAL_SUBMISSIONS_KEY) return;
+    const latest = readLocalVoucherSubmissions()[0];
+    if (latest && latest.fullName) {
+      onInsert(latest);
+    }
+  };
+  if (typeof window !== 'undefined') {
+    window.addEventListener('storage', onStorage);
+  }
+
+  return () => {
+    disposed = true;
+    supabaseUnsub();
+    if (bc) bc.close();
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('storage', onStorage);
+    }
+  };
+}
+
+function normalizeVoucherLookupKey(raw: string): string {
+  return raw.replace(/[\s-]+/g, '').trim().toLowerCase();
 }
 
 /**
  * Merges submitted Ruijie registrations that carry a voucher code into wifiVouchers.
- * Submissions without a voucher code remain visible in the Ruijie Check-In log.
+ * Automatically marks matching vouchers as Used ('In use') upon post-login submission.
  */
 export function applyVoucherSubmissions(
   existing: WifiVoucher[],
@@ -265,13 +316,19 @@ export function applyVoucherSubmissions(
   }
 
   const latestByCode = new Map<string, WifiVoucherSubmission>();
+  const latestByNormCode = new Map<string, WifiVoucherSubmission>();
   const sorted = [...codedSubs].sort(
     (a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime()
   );
   for (const sub of sorted) {
     const key = sub.voucherCode.trim().toLowerCase();
-    if (!key || latestByCode.has(key)) continue;
-    latestByCode.set(key, sub);
+    const normKey = normalizeVoucherLookupKey(sub.voucherCode);
+    if (key && !latestByCode.has(key)) {
+      latestByCode.set(key, sub);
+    }
+    if (normKey && !latestByNormCode.has(normKey)) {
+      latestByNormCode.set(normKey, sub);
+    }
   }
 
   let changed = false;
@@ -279,9 +336,10 @@ export function applyVoucherSubmissions(
 
   const next = existing.map((v) => {
     const key = v.voucherCode.trim().toLowerCase();
-    const sub = latestByCode.get(key);
+    const normKey = normalizeVoucherLookupKey(v.voucherCode);
+    const sub = latestByCode.get(key) ?? latestByNormCode.get(normKey);
     if (!sub) return v;
-    matchedKeys.add(key);
+    matchedKeys.add(sub.voucherCode.trim().toLowerCase());
 
     const nextDate = sub.submittedAt.slice(0, 10) || v.date;
     const nextActivated = v.activatedAt || formatPortalTimestamp(sub.submittedAt);

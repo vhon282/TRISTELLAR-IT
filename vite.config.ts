@@ -37,6 +37,7 @@ export default defineConfig(() => {
         input: {
           main: path.resolve(__dirname, 'index.html'),
           'voucher-post-login': path.resolve(__dirname, 'voucher-post-login.html'),
+          'ticket-submit': path.resolve(__dirname, 'ticket-submit.html'),
         },
         output: {
           manualChunks(id: string) {

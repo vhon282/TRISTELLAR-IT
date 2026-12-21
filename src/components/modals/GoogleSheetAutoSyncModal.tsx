@@ -64,8 +64,14 @@ export const GoogleSheetAutoSyncModal: React.FC<GoogleSheetAutoSyncModalProps> =
   const [syncTarget, setSyncTarget] = useState<SheetSyncTarget>('auto');
   const [tabFilter, setTabFilter] = useState('');
   const [pulling, setPulling] = useState(false);
+  const [pullingAll, setPullingAll] = useState(false);
   const [pullResult, setPullResult] = useState<SheetPullResponse | null>(null);
   const [pullError, setPullError] = useState<string | null>(null);
+
+  const autoPullLinks = useMemo(
+    () => links.filter((l) => Boolean(l.autoSyncEnabled)),
+    [links]
+  );
 
   useEffect(() => {
     if (!isOpen) return;
@@ -149,6 +155,57 @@ export const GoogleSheetAutoSyncModal: React.FC<GoogleSheetAutoSyncModalProps> =
     });
   };
 
+  const handlePullAllEnabled = async () => {
+    if (autoPullLinks.length === 0) return;
+    setPullingAll(true);
+    setPullError(null);
+    setPullResult(null);
+    let totalProcessed = 0;
+    let totalUpdated = 0;
+    let totalCreated = 0;
+    let lastSyncedAt = new Date().toISOString();
+    const errors: string[] = [];
+    try {
+      for (const link of autoPullLinks) {
+        try {
+          const res = await pullGoogleSheetNow({
+            sheetUrl: link.url,
+            csvUrl: link.csvUrl,
+            moduleTarget: link.moduleTarget === 'dashboard' ? undefined : link.moduleTarget,
+          });
+          totalProcessed += res.processed;
+          totalUpdated += res.updated;
+          totalCreated += res.created;
+          lastSyncedAt = res.syncedAt;
+          onUpdateLink({
+            ...link,
+            lastSyncedAt: res.syncedAt,
+            lastSyncSummary: res.summary,
+          });
+        } catch (err) {
+          errors.push(
+            `${link.label}: ${err instanceof Error ? err.message : 'pull failed'}`
+          );
+        }
+      }
+      await onSyncedReload();
+      setPullResult({
+        ok: errors.length === 0,
+        moduleResolved: 'all',
+        processed: totalProcessed,
+        created: totalCreated,
+        updated: totalUpdated,
+        summary:
+          errors.length > 0
+            ? `Synced ${autoPullLinks.length - errors.length}/${autoPullLinks.length} auto-pull sheet(s) (${totalProcessed} rows). Issues: ${errors.join('; ')}`
+            : `Synced ${autoPullLinks.length} auto-pull sheet(s): ${totalProcessed} rows (${totalCreated} added, ${totalUpdated} updated).`,
+        syncedAt: lastSyncedAt,
+      });
+    } finally {
+      setPullingAll(false);
+    }
+  };
+
   return (
     <Modal
       isOpen={isOpen}
@@ -167,6 +224,37 @@ export const GoogleSheetAutoSyncModal: React.FC<GoogleSheetAutoSyncModalProps> =
       }
     >
       <div className="space-y-4">
+        {/* Auto-Pull Schedule Banner */}
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-stone-900">
+          <div className="flex items-center gap-2 text-xs text-stone-700 dark:text-stone-300">
+            <span
+              className={`w-2 h-2 rounded-full ${
+                autoPullLinks.length > 0 ? 'bg-emerald-500 animate-pulse' : 'bg-stone-300 dark:bg-stone-700'
+              }`}
+            />
+            <span>
+              {autoPullLinks.length > 0
+                ? `${autoPullLinks.length} sheet(s) set to Auto-Pull on load & every 2m`
+                : 'No sheets enabled for background Auto-Pull yet'}
+            </span>
+          </div>
+          {autoPullLinks.length > 0 && (
+            <button
+              type="button"
+              onClick={handlePullAllEnabled}
+              disabled={pullingAll || pulling}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-semibold rounded-lg border border-orange-200 dark:border-orange-900/60 bg-orange-50 dark:bg-orange-950/40 text-orange-700 dark:text-orange-300 hover:bg-orange-100 dark:hover:bg-orange-900/40 transition-colors disabled:opacity-60"
+            >
+              <RefreshCw className={`w-3 h-3 ${pullingAll ? 'animate-spin' : ''}`} />
+              <span>
+                {pullingAll
+                  ? 'Syncing Auto-Pull Sheets…'
+                  : `Sync All Auto-Pull (${autoPullLinks.length})`}
+              </span>
+            </button>
+          )}
+        </div>
+
         {/* Sheet & Module Picker */}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3.5 rounded-xl border border-stone-200 dark:border-stone-800 bg-stone-50/70 dark:bg-stone-900/50">
           <div>

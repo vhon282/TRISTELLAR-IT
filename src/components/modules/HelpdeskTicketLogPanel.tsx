@@ -1,15 +1,21 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Check,
   CheckCircle2,
   ClipboardPaste,
   Clock,
+  Copy,
   Download,
+  ExternalLink,
   Eye,
   Filter,
+  Headset,
+  LayoutGrid,
   Pencil,
   Plus,
   RefreshCw,
   Search,
+  Table2,
   Tag,
   Trash2,
   Upload,
@@ -29,6 +35,10 @@ import {
   suggestHelpdeskCategory,
   summarizeHelpdeskCategories,
 } from '../../utils/helpdeskTickets';
+import {
+  buildCurrentHostTicketFormUrl,
+  buildStaffTicketFormUrl,
+} from '../../services/publicTicketSubmissions';
 import { Modal } from '../ui/Modal';
 
 interface HelpdeskTicketLogPanelProps {
@@ -92,6 +102,21 @@ export const HelpdeskTicketLogPanel: React.FC<HelpdeskTicketLogPanelProps> = ({
   const [attendedFilter, setAttendedFilter] = useState('ALL');
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [page, setPage] = useState(1);
+  const [layoutMode, setLayoutMode] = useState<'table' | 'cards'>('table');
+  const [copiedPortalUrl, setCopiedPortalUrl] = useState(false);
+
+  const staffTicketPortalAppUrl = useMemo(() => buildCurrentHostTicketFormUrl(), []);
+  const staffTicketPortalPublicUrl = useMemo(() => buildStaffTicketFormUrl(), []);
+
+  const handleCopyPortalUrl = async () => {
+    try {
+      await navigator.clipboard.writeText(staffTicketPortalAppUrl);
+      setCopiedPortalUrl(true);
+      window.setTimeout(() => setCopiedPortalUrl(false), 2000);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
 
   useEffect(() => {
     if (!requestedFilter) return;
@@ -559,6 +584,82 @@ export const HelpdeskTicketLogPanel: React.FC<HelpdeskTicketLogPanelProps> = ({
                 <span>Reload 2026 Log</span>
               </button>
             )}
+
+            <div className="inline-flex items-center p-0.5 rounded-lg border border-stone-200 dark:border-stone-700 bg-stone-100 dark:bg-stone-800">
+              <button
+                type="button"
+                onClick={() => setLayoutMode('table')}
+                title="Table view (desktop)"
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors ${
+                  layoutMode === 'table'
+                    ? 'bg-white dark:bg-stone-900 text-stone-900 dark:text-stone-100 shadow-xs'
+                    : 'text-stone-500 dark:text-stone-400'
+                }`}
+              >
+                <Table2 className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Table</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setLayoutMode('cards')}
+                title="Card view"
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors ${
+                  layoutMode === 'cards'
+                    ? 'bg-white dark:bg-stone-900 text-stone-900 dark:text-stone-100 shadow-xs'
+                    : 'text-stone-500 dark:text-stone-400'
+                }`}
+              >
+                <LayoutGrid className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Cards</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Public Staff Ticket Portal (No Login) Bar */}
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 rounded-lg border border-orange-200/80 dark:border-orange-900/50 bg-orange-50/70 dark:bg-orange-950/20 text-xs">
+          <div className="flex items-center gap-2 min-w-0">
+            <Headset className="w-4 h-4 text-orange-600 dark:text-orange-400 shrink-0" />
+            <div className="min-w-0">
+              <span className="font-semibold text-stone-900 dark:text-stone-100">
+                Staff Ticket Intake Page (No Login)
+              </span>
+              <span className="hidden sm:inline text-stone-600 dark:text-stone-400">
+                {' '}
+                — Branch staff can submit IT requests directly into this queue as PENDING tickets.
+              </span>
+              <div className="font-mono text-[10px] text-stone-500 dark:text-stone-400 truncate max-w-md">
+                {staffTicketPortalPublicUrl}
+              </div>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <a
+              href={staffTicketPortalAppUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-[11px] font-semibold bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-700 text-stone-800 dark:text-stone-200 hover:bg-stone-50 dark:hover:bg-stone-800 transition-colors"
+            >
+              <ExternalLink className="w-3 h-3" />
+              <span>Open Intake Page</span>
+            </a>
+            <button
+              type="button"
+              onClick={handleCopyPortalUrl}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-[11px] font-semibold bg-orange-600 text-white hover:bg-orange-700 transition-colors"
+            >
+              {copiedPortalUrl ? (
+                <>
+                  <Check className="w-3 h-3" />
+                  <span>Copied Link</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3 h-3" />
+                  <span>Copy Staff Link</span>
+                </>
+              )}
+            </button>
           </div>
         </div>
 
@@ -729,9 +830,135 @@ export const HelpdeskTicketLogPanel: React.FC<HelpdeskTicketLogPanelProps> = ({
         )}
       </div>
 
-      {/* Ticket Log Table */}
+      {/* Ticket Log Table / Mobile Cards */}
       <section className="bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 rounded-xl overflow-hidden">
-        <div className="overflow-x-auto">
+        {/* Card List (always visible on <md screens, and on desktop when Cards view is active) */}
+        <div
+          className={
+            layoutMode === 'cards'
+              ? 'p-3 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3'
+              : 'md:hidden p-3 space-y-3'
+          }
+        >
+          {pagedTickets.length === 0 ? (
+            <div className="col-span-full py-10 px-4 text-center text-xs text-stone-500 dark:text-stone-400">
+              {tickets.length === 0
+                ? 'No helpdesk tickets loaded yet. Click "Reload 2026 Log" or "Log Ticket".'
+                : 'No tickets match your current search and filter criteria.'}
+            </div>
+          ) : (
+            pagedTickets.map((t) => {
+              const isDone =
+                t.status.toUpperCase().includes('DONE') ||
+                t.status.toUpperCase().includes('RESOLVED');
+              const isUrgent =
+                t.remarks.toUpperCase().includes('URGENT') ||
+                t.description.toUpperCase().includes('URGENT');
+              const resDays = getTicketResolutionDays(t);
+              return (
+                <div
+                  key={t.id}
+                  className={`rounded-xl border p-3.5 space-y-2.5 transition-colors ${
+                    isUrgent && !isDone
+                      ? 'border-rose-300 dark:border-rose-800 bg-rose-50/40 dark:bg-rose-950/15'
+                      : 'border-stone-200 dark:border-stone-800 bg-stone-50/40 dark:bg-stone-950/40'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-mono text-xs font-bold text-stone-900 dark:text-stone-100">
+                        #{t.ticketNo}
+                      </span>
+                      <span
+                        className={`inline-block font-mono text-[10px] font-bold px-2 py-0.5 rounded ${
+                          isDone
+                            ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                            : t.status.toUpperCase().includes('PENDING')
+                            ? 'bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300'
+                            : 'bg-amber-50 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300'
+                        }`}
+                      >
+                        {t.status}
+                      </span>
+                      {isUrgent && !isDone && (
+                        <span className="font-mono text-[10px] font-bold px-1.5 py-0.5 rounded bg-rose-600 text-white">
+                          URGENT
+                        </span>
+                      )}
+                      {resDays !== null && resDays >= 1 && (
+                        <span className="font-mono text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
+                          {resDays}d
+                        </span>
+                      )}
+                    </div>
+                    <span className="text-[11px] text-stone-500 dark:text-stone-400 whitespace-nowrap">
+                      {t.date}
+                    </span>
+                  </div>
+
+                  <div>
+                    <div className="text-xs font-semibold text-stone-900 dark:text-stone-100">
+                      {t.branchLocation} ·{' '}
+                      <span className="font-normal text-stone-500 dark:text-stone-400">
+                        {t.department}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-xs text-stone-800 dark:text-stone-200 line-clamp-2">
+                      {t.description}
+                    </p>
+                    {t.solution && (
+                      <p className="mt-1 text-[11px] text-stone-500 dark:text-stone-400 line-clamp-1">
+                        Solution: {t.solution}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-stone-200/70 dark:border-stone-800 text-[11px]">
+                    <div className="flex flex-wrap items-center gap-2 text-stone-600 dark:text-stone-400">
+                      <span className="font-semibold text-stone-700 dark:text-stone-300">
+                        {t.category || 'General'}
+                      </span>
+                      <span>·</span>
+                      <span className="capitalize">Req: {t.notedBy || '—'}</span>
+                      <span>·</span>
+                      <span className="font-mono font-semibold text-orange-700 dark:text-orange-400">
+                        IT: {t.attendedBy || 'Unassigned'}
+                      </span>
+                    </div>
+                    <div className="inline-flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setViewingTicket(t)}
+                        aria-label={`View ticket ${t.ticketNo}`}
+                        className="p-1.5 rounded text-stone-500 hover:text-stone-900 hover:bg-stone-100 dark:hover:text-stone-100 dark:hover:bg-stone-800"
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openEditTicketModal(t)}
+                        aria-label={`Edit ticket ${t.ticketNo}`}
+                        className="p-1.5 rounded text-stone-500 hover:text-orange-600 hover:bg-stone-100 dark:hover:bg-stone-800"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteTicket(t.id)}
+                        aria-label={`Delete ticket ${t.ticketNo}`}
+                        className="p-1.5 rounded text-stone-400 hover:text-rose-600 hover:bg-stone-100 dark:hover:bg-stone-800"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        <div className={layoutMode === 'table' ? 'hidden md:block overflow-x-auto' : 'hidden'}>
           <table className="w-full text-left border-collapse text-xs">
             <thead>
               <tr className="bg-stone-50 dark:bg-stone-950/70 border-b border-stone-200 dark:border-stone-800 text-stone-500 dark:text-stone-400 uppercase tracking-wider text-[11px]">

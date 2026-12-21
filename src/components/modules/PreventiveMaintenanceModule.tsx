@@ -150,6 +150,7 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
   const [yearFilter, setYearFilter] = useState<'ALL' | number>('ALL');
   const [techFilter, setTechFilter] = useState<'ALL' | Technician>('ALL');
   const [statusFilter, setStatusFilter] = useState<'ALL' | MaintenanceStatus>('ALL');
+  const [overdueOnly, setOverdueOnly] = useState(false);
   const [searchQuery, setSearchQuery] = useState(initialSearch);
 
   // Calendar month cursor (defaults to current local month)
@@ -278,6 +279,19 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
     }));
   };
 
+  const todayIso = getLocalDateStr();
+
+  const overdueCount = useMemo(
+    () =>
+      tasks.filter(
+        (t) =>
+          t.status === 'Pending' &&
+          Boolean(t.scheduledDate) &&
+          t.scheduledDate < todayIso
+      ).length,
+    [tasks, todayIso]
+  );
+
   const filteredTasks = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return tasks.filter((t) => {
@@ -285,6 +299,12 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
       if (yearFilter !== 'ALL' && getTaskYear(t) !== yearFilter) return false;
       if (techFilter !== 'ALL' && t.technician !== techFilter) return false;
       if (statusFilter !== 'ALL' && t.status !== statusFilter) return false;
+      if (
+        overdueOnly &&
+        !(t.status === 'Pending' && Boolean(t.scheduledDate) && t.scheduledDate < todayIso)
+      ) {
+        return false;
+      }
       if (!q) return true;
       return (
         t.assetCode.toLowerCase().includes(q) ||
@@ -296,7 +316,7 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
         t.technician.toLowerCase().includes(q)
       );
     });
-  }, [tasks, quarterFilter, yearFilter, techFilter, statusFilter, searchQuery]);
+  }, [tasks, quarterFilter, yearFilter, techFilter, statusFilter, overdueOnly, todayIso, searchQuery]);
 
   const summary = useMemo(() => {
     const done = filteredTasks.filter((t) => t.status === 'Done').length;
@@ -1038,6 +1058,28 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
             <option value="Pending">Pending</option>
             <option value="Done">Done</option>
           </select>
+
+          <button
+            type="button"
+            onClick={() => setOverdueOnly((v) => !v)}
+            className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap ${
+              overdueOnly
+                ? 'bg-rose-600 text-white border-rose-600'
+                : overdueCount > 0
+                ? 'bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border-rose-300 dark:border-rose-800 hover:bg-rose-100 dark:hover:bg-rose-900/50'
+                : 'bg-white dark:bg-stone-900 text-stone-600 dark:text-stone-400 border-stone-200 dark:border-stone-700 hover:bg-stone-50 dark:hover:bg-stone-800'
+            }`}
+          >
+            <AlertTriangle className="w-3.5 h-3.5" />
+            <span>Overdue Only</span>
+            <span
+              className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono tabular-nums ${
+                overdueOnly ? 'bg-white/20 text-white' : 'bg-rose-600 text-white'
+              }`}
+            >
+              {overdueCount}
+            </span>
+          </button>
         </div>
 
         <div className="relative w-full sm:w-64">
@@ -1065,7 +1107,94 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
               </p>
             </div>
           ) : (
-            <div className="overflow-x-auto">
+            <>
+              {/* Mobile Card View (< md) */}
+              <div className="md:hidden p-3 space-y-3">
+                {filteredTasks.map((task) => {
+                  const checkedCount = task.checklistItems.filter((c) => c.checked).length;
+                  const isOverdue =
+                    task.status === 'Pending' &&
+                    Boolean(task.scheduledDate) &&
+                    task.scheduledDate < todayIso;
+                  return (
+                    <div
+                      key={task.id}
+                      className={`rounded-xl border p-3.5 space-y-2.5 ${
+                        isOverdue
+                          ? 'border-rose-300 dark:border-rose-800 bg-rose-50/40 dark:bg-rose-950/15'
+                          : 'border-stone-200 dark:border-stone-800 bg-stone-50/40 dark:bg-stone-950/40'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-mono text-xs font-bold text-stone-900 dark:text-stone-100">
+                            {task.seqNumber || task.assetCode}
+                          </span>
+                          <span className="px-1.5 py-0.5 rounded font-mono text-[10px] font-bold bg-stone-100 dark:bg-stone-800 text-stone-700 dark:text-stone-300">
+                            {task.quarter} {task.year}
+                          </span>
+                          {isOverdue && (
+                            <span className="px-1.5 py-0.5 rounded font-mono text-[10px] font-bold bg-rose-600 text-white">
+                              OVERDUE
+                            </span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleQuickToggleStatus(task)}
+                          className="cursor-pointer"
+                        >
+                          <StatusBadge value={task.status} />
+                        </button>
+                      </div>
+
+                      <div>
+                        <div className="text-xs font-semibold text-stone-900 dark:text-stone-100">
+                          {task.equipmentName}
+                        </div>
+                        <div className="text-[11px] font-mono text-stone-500 dark:text-stone-400">
+                          {task.assetCode} · {task.branchLocation}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-stone-600 dark:text-stone-400">
+                        <span>
+                          Tech: <strong className="text-stone-800 dark:text-stone-200">{task.technician}</strong> · {checkedCount}/{task.checklistItems.length} steps
+                        </span>
+                        <span className="font-mono">
+                          Sched: {task.scheduledDate || '—'}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center justify-end gap-1.5 pt-2 border-t border-stone-200/70 dark:border-stone-800">
+                        <button
+                          type="button"
+                          onClick={() => setPrintingTask(task)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium rounded-md border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200"
+                        >
+                          <Printer className="w-3.5 h-3.5" />
+                          <span>Print</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setLoggingTask({
+                              ...structuredClone(task),
+                              checklistItems: ensureFullChecklist(task.checklistItems),
+                            })
+                          }
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold rounded-md bg-orange-600 text-white hover:bg-orange-700"
+                        >
+                          <ClipboardCheck className="w-3.5 h-3.5" />
+                          <span>Checklist</span>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="hidden md:block overflow-x-auto">
               <table className="w-full text-left border-collapse">
                 <thead>
                   <tr className="border-b border-stone-200 dark:border-stone-800 bg-stone-50 dark:bg-stone-800/50 text-[11px] font-semibold uppercase tracking-wider text-stone-500 dark:text-stone-400">
@@ -1237,6 +1366,7 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
                 </tbody>
               </table>
             </div>
+            </>
           )}
         </div>
       ) : (

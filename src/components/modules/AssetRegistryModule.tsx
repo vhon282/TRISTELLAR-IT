@@ -16,6 +16,8 @@ import {
   UploadCloud,
   X,
   Loader2,
+  LayoutGrid,
+  Table2,
 } from 'lucide-react';
 import {
   Asset,
@@ -155,6 +157,7 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
   React.useEffect(() => {
     setViewModeState(initialViewMode);
   }, [initialViewMode]);
+  const [inventoryLayout, setInventoryLayout] = useState<'table' | 'cards'>('table');
   const [searchQuery, setSearchQuery] = useState('');
   const [branchFilter, setBranchFilter] = useState(initialBranchFilter);
   const [categoryFilter, setCategoryFilter] = useState('ALL');
@@ -735,6 +738,37 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
                 <Plus className="w-3.5 h-3.5" />
                 <span>Add Asset</span>
               </button>
+
+              {viewMode === 'inventory' && (
+                <div className="inline-flex items-center p-0.5 rounded-lg border border-stone-200 dark:border-stone-700 bg-stone-100 dark:bg-stone-800">
+                  <button
+                    type="button"
+                    onClick={() => setInventoryLayout('table')}
+                    title="Table view (desktop)"
+                    className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors ${
+                      inventoryLayout === 'table'
+                        ? 'bg-white dark:bg-stone-900 text-stone-900 dark:text-stone-100 shadow-xs'
+                        : 'text-stone-500 dark:text-stone-400'
+                    }`}
+                  >
+                    <Table2 className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Table</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setInventoryLayout('cards')}
+                    title="Card view"
+                    className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors ${
+                      inventoryLayout === 'cards'
+                        ? 'bg-white dark:bg-stone-900 text-stone-900 dark:text-stone-100 shadow-xs'
+                        : 'text-stone-500 dark:text-stone-400'
+                    }`}
+                  >
+                    <LayoutGrid className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Cards</span>
+                  </button>
+                </div>
+              )}
             </>
           )}
 
@@ -1037,7 +1071,136 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
             </button>
           </div>
         ) : (
-          <div className="overflow-x-auto">
+          <>
+            {viewMode === 'inventory' && (
+              <div
+                className={
+                  inventoryLayout === 'cards'
+                    ? 'p-4 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5'
+                    : 'md:hidden p-3 space-y-3'
+                }
+              >
+                {filteredAssets.map((asset) => {
+                  const resolvedUrl = !brokenPhotoIds[asset.id]
+                    ? resolveAssetPhotoDisplayUrl(asset.photoUrl)
+                    : null;
+                  return (
+                    <div
+                      key={asset.id}
+                      className="rounded-xl border border-stone-200 dark:border-stone-800 bg-stone-50/40 dark:bg-stone-950/40 p-3.5 space-y-3"
+                    >
+                      <div className="flex items-start gap-3">
+                        {resolvedUrl ? (
+                          <button
+                            type="button"
+                            onClick={() => setPhotoPreviewAsset(asset)}
+                            className="w-14 h-12 rounded-lg overflow-hidden border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-950 shrink-0"
+                          >
+                            <img
+                              src={resolvedUrl}
+                              alt={asset.equipmentName}
+                              loading="lazy"
+                              referrerPolicy="no-referrer"
+                              onError={() =>
+                                setBrokenPhotoIds((prev) => ({ ...prev, [asset.id]: true }))
+                              }
+                              className="w-full h-full object-cover"
+                            />
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => openEditModal(asset)}
+                            className="inline-flex items-center justify-center w-14 h-12 rounded-lg border border-dashed border-stone-200 dark:border-stone-700 bg-stone-100/70 dark:bg-stone-900 font-mono text-[10px] font-semibold text-stone-400 shrink-0"
+                          >
+                            N/A
+                          </button>
+                        )}
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-mono text-xs font-bold text-stone-900 dark:text-stone-100 truncate">
+                              {asset.assetCode}
+                            </span>
+                            <StatusBadge value={asset.operationalStatus} />
+                          </div>
+                          <p className="text-xs font-semibold text-stone-900 dark:text-stone-100 mt-0.5 truncate">
+                            {asset.equipmentName}
+                          </p>
+                          <p className="text-[11px] text-stone-500 dark:text-stone-400 truncate">
+                            {[asset.brand, asset.model].filter(Boolean).join(' ') || asset.category}
+                            {asset.serialNumber ? ` · SN: ${asset.serialNumber}` : ''}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-stone-600 dark:text-stone-400">
+                        <div>
+                          <span className="font-semibold text-stone-800 dark:text-stone-200">
+                            {asset.branchLocation}
+                          </span>
+                          {' · '}
+                          <span>{asset.assignedTo || 'Unassigned'}</span>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <StatusBadge value={asset.condition} />
+                          <span className="font-mono text-[10px]">
+                            PM: {asset.lastMaintenanceDate || '—'}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-end gap-1.5 pt-2 border-t border-stone-200/70 dark:border-stone-800">
+                        <button
+                          type="button"
+                          onClick={() => setLabelAsset(asset)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold rounded-md border border-orange-200 dark:border-orange-900/60 bg-orange-50 dark:bg-orange-950/40 text-orange-700 dark:text-orange-300"
+                        >
+                          <QrCode className="w-3.5 h-3.5" />
+                          <span>QR Label</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openEditModal(asset)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium rounded-md border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                          <span>Edit</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (confirmDeleteId === asset.id) {
+                              onDeleteAsset(asset.id);
+                              setConfirmDeleteId(null);
+                            } else {
+                              setConfirmDeleteId(asset.id);
+                            }
+                          }}
+                          className={`p-1.5 rounded-md transition-colors ${
+                            confirmDeleteId === asset.id
+                              ? 'bg-rose-600 text-white'
+                              : 'text-stone-500 hover:text-rose-600 hover:bg-rose-50 dark:text-stone-400 dark:hover:bg-rose-950/40'
+                          }`}
+                          aria-label={`Delete ${asset.assetCode}`}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+          <div
+            className={
+              viewMode === 'inventory'
+                ? inventoryLayout === 'table'
+                  ? 'hidden md:block overflow-x-auto'
+                  : 'hidden'
+                : 'overflow-x-auto'
+            }
+          >
             {viewMode === 'inventory' ? (
               <table className="w-full text-left border-collapse">
                 <thead>
@@ -1279,6 +1442,7 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
               </table>
             )}
           </div>
+          </>
         )}
       </div>
       )}

@@ -102,6 +102,7 @@ import {
 import { applySheetRowsToCmmsPayload } from './utils/sheetSyncMapper';
 import { ScannedBundlePage } from './components/bundles/ScannedBundlePage';
 import { VoucherRegistrationPage } from './components/vouchers/VoucherRegistrationPage';
+import { StaffTicketSubmissionPage } from './components/tickets/StaffTicketSubmissionPage';
 import { LoginScreen } from './components/auth/LoginScreen';
 import {
   AuthUser,
@@ -129,6 +130,13 @@ import {
   readLocalVoucherSubmissions,
   subscribeVoucherSubmissions,
 } from './services/voucherSubmissions';
+import {
+  fetchRemoteStaffTicketSubmissions,
+  isStaffTicketFormRoute,
+  mergeStaffTicketSubmissionsIntoHelpdesk,
+  readLocalStaffTicketSubmissions,
+  subscribeStaffTicketSubmissions,
+} from './services/publicTicketSubmissions';
 import { getSupabaseClient } from './services/supabaseClient';
 
 interface NavItem {
@@ -236,6 +244,8 @@ export default function App() {
     return { active: false, bundle: null };
   });
   const [voucherFormRoute] = useState<boolean>(() => isVoucherFormRoute());
+  const [ticketFormRoute] = useState<boolean>(() => isStaffTicketFormRoute());
+  const publicPortalRoute = voucherFormRoute || ticketFormRoute;
   const [previewBundle, setPreviewBundle] = useState<AssetBundle | null>(null);
   const [voucherSubmissions, setVoucherSubmissions] = useState<WifiVoucherSubmission[]>(
     () => readLocalVoucherSubmissions()
@@ -322,7 +332,7 @@ export default function App() {
   const remoteLoadedDbRef = useRef<CmmsDatabase | null>(null);
 
   const HELPDESK_SEED_KEY = 'tristellar_helpdesk_tickets_seeded_v6';
-  const WIFI_VOUCHER_SEED_KEY = 'tristellar_wifi_vouchers_seeded_v3';
+  const WIFI_VOUCHER_SEED_KEY = 'tristellar_wifi_vouchers_seeded_v4';
   const DISPOSAL_MOUSE_BATCH_SEED_KEY = 'tristellar_disposal_mouse_batch_v2';
   const CONCHU_TOPOLOGY_SYNC_KEY = 'tristellar_conchu_topology_assets_v2';
   const ASSET_PHOTO_HYDRATE_KEY = 'tristellar_asset_photos_v1';
@@ -341,10 +351,20 @@ export default function App() {
       setVoucherSubmissions(allSubs);
       if (seededVouchers.length > 0 || allSubs.length > 0) {
         updateDb((prev) => {
+          const seededCodes = new Set(
+            seededVouchers.map((v) => v.voucherCode.trim().toLowerCase())
+          );
+          const cleanedPrev = prev.wifiVouchers.filter((v) => {
+            const code = v.voucherCode.trim().toLowerCase();
+            if ((code === 'f48rb8' || code === 'kgcz47') && !seededCodes.has(code) && !v.employeeName) {
+              return false;
+            }
+            return true;
+          });
           const mergedSeed =
             seededVouchers.length > 0
-              ? mergeWifiVouchers(prev.wifiVouchers, seededVouchers)
-              : prev.wifiVouchers;
+              ? mergeWifiVouchers(cleanedPrev, seededVouchers)
+              : cleanedPrev;
           const applied = applyVoucherSubmissions(mergedSeed, allSubs);
           return {
             ...prev,
@@ -392,7 +412,7 @@ export default function App() {
 
   // Load persisted CMMS data once authenticated and hydrate 2026 Helpdesk Ticket Log + Portal Vouchers if needed
   useEffect(() => {
-    if (!authUser || voucherFormRoute) return;
+    if (!authUser || publicPortalRoute) return;
     let cancelled = false;
 
     storageAdapter
@@ -466,10 +486,22 @@ export default function App() {
           try {
             const seededVouchers = await fetchSeedWifiVouchers();
             if (!cancelled && seededVouchers.length > 0) {
-              updateDb((prev) => ({
-                ...prev,
-                wifiVouchers: mergeWifiVouchers(prev.wifiVouchers, seededVouchers),
-              }));
+              updateDb((prev) => {
+                const seededCodes = new Set(
+                  seededVouchers.map((v) => v.voucherCode.trim().toLowerCase())
+                );
+                const cleanedPrev = prev.wifiVouchers.filter((v) => {
+                  const code = v.voucherCode.trim().toLowerCase();
+                  if ((code === 'f48rb8' || code === 'kgcz47') && !seededCodes.has(code) && !v.employeeName) {
+                    return false;
+                  }
+                  return true;
+                });
+                return {
+                  ...prev,
+                  wifiVouchers: mergeWifiVouchers(cleanedPrev, seededVouchers),
+                };
+              });
               try {
                 window.localStorage.setItem(WIFI_VOUCHER_SEED_KEY, '1');
               } catch {
@@ -503,6 +535,29 @@ export default function App() {
           }
         } catch {
           // ignore if submissions table is not yet created
+        }
+
+        // Sync any public Staff Helpdesk Ticket submissions into helpdeskTickets
+        try {
+          const remoteTicketSubs = await fetchRemoteStaffTicketSubmissions();
+          const localTicketSubs = readLocalStaffTicketSubmissions();
+          const subMap = new Map([...remoteTicketSubs, ...localTicketSubs].map((s) => [s.id, s]));
+          const allTicketSubs = Array.from(subMap.values());
+          if (!cancelled && allTicketSubs.length > 0) {
+            updateDb((prev) => {
+              const merged = mergeStaffTicketSubmissionsIntoHelpdesk(
+                prev.helpdeskTickets,
+                allTicketSubs
+              );
+              if (merged.addedCount === 0) return prev;
+              return {
+                ...prev,
+                helpdeskTickets: merged.tickets,
+              };
+            });
+          }
+        } catch {
+          // ignore if staff_ticket_submissions table is not yet created
         }
 
         // One-time idempotent merge of the 9 cataloged defective mouse turnover logs
@@ -662,12 +717,36 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [authUser, voucherFormRoute]);
+  }, [authUser, publicPortalRoute]);
 
-  // Listen for live Ruijie voucher registrations while signed into CMMS
+  // Listen for live Ruijie voucher registrations + visibility/polling fallback so Used status auto-updates reliably
   useEffect(() => {
-    if (!authUser || voucherFormRoute) return;
-    return subscribeVoucherSubmissions((submission) => {
+    if (!authUser || publicPortalRoute) return;
+    let disposed = false;
+
+    const syncVouchers = async () => {
+      try {
+        const remoteSubs = await fetchRemoteVoucherSubmissions();
+        const allSubs = mergeVoucherSubmissionLists(
+          remoteSubs,
+          readLocalVoucherSubmissions()
+        );
+        if (disposed || allSubs.length === 0) return;
+        setVoucherSubmissions((prev) => mergeVoucherSubmissionLists(allSubs, prev));
+        updateDb((prev) => {
+          const applied = applyVoucherSubmissions(prev.wifiVouchers, allSubs);
+          if (!applied.changed) return prev;
+          return {
+            ...prev,
+            wifiVouchers: applied.vouchers,
+          };
+        });
+      } catch {
+        // ignore transient errors
+      }
+    };
+
+    const unsub = subscribeVoucherSubmissions((submission) => {
       setVoucherSubmissions((prev) => mergeVoucherSubmissionLists([submission], prev));
       updateDb((prev) => {
         const applied = applyVoucherSubmissions(prev.wifiVouchers, [submission]);
@@ -678,11 +757,96 @@ export default function App() {
         };
       });
     });
-  }, [authUser, voucherFormRoute]);
+
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void syncVouchers();
+      }
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    const pollTimer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void syncVouchers();
+      }
+    }, 25_000);
+
+    return () => {
+      disposed = true;
+      unsub();
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+      window.clearInterval(pollTimer);
+    };
+  }, [authUser, publicPortalRoute]);
+
+  // Listen for live Staff Ticket submissions (no-login portal) + visibility/polling fallback
+  useEffect(() => {
+    if (!authUser || publicPortalRoute) return;
+    let disposed = false;
+
+    const syncTicketSubmissions = async () => {
+      try {
+        const remoteTicketSubs = await fetchRemoteStaffTicketSubmissions();
+        const localTicketSubs = readLocalStaffTicketSubmissions();
+        const subMap = new Map([...remoteTicketSubs, ...localTicketSubs].map((s) => [s.id, s]));
+        const allTicketSubs = Array.from(subMap.values());
+        if (disposed || allTicketSubs.length === 0) return;
+        updateDb((prev) => {
+          const merged = mergeStaffTicketSubmissionsIntoHelpdesk(
+            prev.helpdeskTickets,
+            allTicketSubs
+          );
+          if (merged.addedCount === 0) return prev;
+          return {
+            ...prev,
+            helpdeskTickets: merged.tickets,
+          };
+        });
+      } catch {
+        // ignore transient errors
+      }
+    };
+
+    const unsub = subscribeStaffTicketSubmissions((submission) => {
+      updateDb((prev) => {
+        const merged = mergeStaffTicketSubmissionsIntoHelpdesk(
+          prev.helpdeskTickets,
+          [submission]
+        );
+        if (merged.addedCount === 0) return prev;
+        return {
+          ...prev,
+          helpdeskTickets: merged.tickets,
+        };
+      });
+    });
+
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void syncTicketSubmissions();
+      }
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    const pollTimer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void syncTicketSubmissions();
+      }
+    }, 25_000);
+
+    return () => {
+      disposed = true;
+      unsub();
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+      window.clearInterval(pollTimer);
+    };
+  }, [authUser, publicPortalRoute]);
 
   // Live cross-tab & cross-device CMMS state sync (Realtime broadcast, postgres_changes, focus & polling)
   useEffect(() => {
-    if (!authUser || voucherFormRoute) return;
+    if (!authUser || publicPortalRoute) return;
     return subscribeCmmsStateSync((freshDb) => {
       remoteLoadedDbRef.current = freshDb;
       dbItNotesRef.current = freshDb.itNotes ?? [];
@@ -693,7 +857,7 @@ export default function App() {
         );
       }
     });
-  }, [authUser, voucherFormRoute]);
+  }, [authUser, publicPortalRoute]);
 
   useEffect(() => {
     const onOpenAutoSync = (ev: Event) => {
@@ -710,7 +874,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!authUser || voucherFormRoute || !isLoaded) return;
+    if (!authUser || publicPortalRoute || !isLoaded) return;
     const autoLinks = (db.googleSheetLinks || []).filter((l) => Boolean(l.autoSyncEnabled));
     if (autoLinks.length === 0) return;
 
@@ -721,6 +885,7 @@ export default function App() {
       if (cancelled || running || document.visibilityState === 'hidden') return;
       running = true;
       let anyMutated = false;
+      const syncUpdates = new Map<string, { lastSyncedAt: string; lastSyncSummary: string }>();
       try {
         for (const link of autoLinks) {
           if (cancelled) break;
@@ -732,6 +897,15 @@ export default function App() {
             });
             if (res.processed > 0) {
               anyMutated = true;
+              syncUpdates.set(link.id, {
+                lastSyncedAt: res.syncedAt,
+                lastSyncSummary: res.summary,
+              });
+            } else if (!link.lastSyncedAt) {
+              syncUpdates.set(link.id, {
+                lastSyncedAt: res.syncedAt,
+                lastSyncSummary: res.summary,
+              });
             }
           } catch {
             // Skip transient sheet pull errors during background auto-poll
@@ -739,6 +913,17 @@ export default function App() {
         }
         if (anyMutated && !cancelled) {
           await refreshWorkspaceAfterAgentMutation();
+        }
+        if (syncUpdates.size > 0 && !cancelled) {
+          updateDb((prev) => ({
+            ...prev,
+            googleSheetLinks: (prev.googleSheetLinks || []).map((l) => {
+              const upd = syncUpdates.get(l.id);
+              return upd
+                ? { ...l, lastSyncedAt: upd.lastSyncedAt, lastSyncSummary: upd.lastSyncSummary }
+                : l;
+            }),
+          }));
         }
       } finally {
         running = false;
@@ -752,11 +937,11 @@ export default function App() {
       window.clearTimeout(initialTimer);
       window.clearInterval(timer);
     };
-  }, [authUser, voucherFormRoute, isLoaded, JSON.stringify((db.googleSheetLinks || []).filter((l) => l.autoSyncEnabled).map((l) => `${l.id}:${l.url}:${l.csvUrl || ''}`))]);
+  }, [authUser, publicPortalRoute, isLoaded, JSON.stringify((db.googleSheetLinks || []).filter((l) => l.autoSyncEnabled).map((l) => `${l.id}:${l.url}:${l.csvUrl || ''}`))]);
 
   // Load recent unacknowledged deltas & monitor_state on mount + subscribe to INSERT/UPDATE Realtime
   useEffect(() => {
-    if (!authUser || voucherFormRoute) {
+    if (!authUser || publicPortalRoute) {
       setCmmsDeltas([]);
       setMonitorState(null);
       setSelectedDeltaStationId(null);
@@ -818,7 +1003,7 @@ export default function App() {
       unsubscribeDeltas();
       unsubscribeMonitor();
     };
-  }, [authUser, voucherFormRoute]);
+  }, [authUser, publicPortalRoute]);
 
   const unacknowledgedDeltaCount = useMemo(
     () => cmmsDeltas.filter((d) => d.status === 'unacknowledged').length,
@@ -937,7 +1122,7 @@ export default function App() {
 
   // Initial Team Chat/Notes load + Supabase Realtime subscription & Presence when signed in
   useEffect(() => {
-    if (!authUser || voucherFormRoute) {
+    if (!authUser || publicPortalRoute) {
       teamSocket.disconnect();
       setOnlineUsers([]);
       return;
@@ -1623,6 +1808,10 @@ export default function App() {
 
   if (voucherFormRoute) {
     return <VoucherRegistrationPage />;
+  }
+
+  if (ticketFormRoute) {
+    return <StaffTicketSubmissionPage />;
   }
 
   if (previewBundle || scannedRoute.active) {

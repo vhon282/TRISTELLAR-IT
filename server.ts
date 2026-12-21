@@ -4437,6 +4437,12 @@ async function startServer(): Promise<void> {
         res.sendFile(path.join(distDir, 'voucher-post-login.html'));
       }
     );
+    app.get(
+      ['/ticket-submit', '/TRISTELLAR-IT/ticket-submit'],
+      (_req: Request, res: Response) => {
+        res.sendFile(path.join(distDir, 'ticket-submit.html'));
+      }
+    );
     app.get('*', (_req: Request, res: Response) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
