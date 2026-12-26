@@ -2076,7 +2076,7 @@ export const WALLBOARD_VIEWS: WallboardViewMeta[] = [
     presetId: 'wallinfra',
     shortLabel: 'Infra & Wi-Fi',
     title: 'Infrastructure & Wi-Fi Portal',
-    subtitle: 'AnyDesk remotes, CCTV feeds, radios, and Wi-Fi voucher pool',
+    subtitle: 'AnyDesk remotes, radios, and Wi-Fi voucher pool',
     canvasWidth: 768,
     canvasHeight: 512,
     moduleTarget: 'comms',

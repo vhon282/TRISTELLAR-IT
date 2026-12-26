@@ -207,10 +207,9 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
       usedVouchers,
       totalVouchers: db.wifiVouchers.length,
       anydeskCount: db.anydeskEntries.length,
-      cctvCount: db.cctvEntries.length,
       radioCount: db.radioEntries.length,
     };
-  }, [db.wifiVouchers, db.anydeskEntries, db.cctvEntries, db.radioEntries]);
+  }, [db.wifiVouchers, db.anydeskEntries, db.radioEntries]);
 
   const activeAlerts = useMemo(
     () => deltas.filter((d) => d.status === 'unacknowledged').slice(0, 5),
@@ -369,7 +368,7 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
             {commsAndWifiStats.availableVouchers}
           </div>
           <div className="mt-1 text-[11px] font-mono tabular-nums text-stone-500 dark:text-stone-400">
-            vouchers free · {commsAndWifiStats.anydeskCount} AnyDesk · {commsAndWifiStats.cctvCount} CCTV
+            vouchers free · {commsAndWifiStats.anydeskCount} AnyDesk · {commsAndWifiStats.radioCount} Radios
           </div>
         </button>
 

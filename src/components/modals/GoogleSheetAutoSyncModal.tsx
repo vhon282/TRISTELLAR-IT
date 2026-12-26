@@ -42,7 +42,7 @@ const SYNC_TARGET_OPTIONS: { value: SheetSyncTarget; label: string }[] = [
   { value: 'maintenance', label: 'Preventive Maintenance' },
   { value: 'helpdesk', label: 'Helpdesk Tickets' },
   { value: 'parts', label: 'Spare Parts & Disposal' },
-  { value: 'comms', label: 'IT Comms (AnyDesk / CCTV / Radio / Wi-Fi)' },
+  { value: 'comms', label: 'IT Comms (AnyDesk / Radio / Wi-Fi)' },
 ];
 
 export const GoogleSheetAutoSyncModal: React.FC<GoogleSheetAutoSyncModalProps> = ({

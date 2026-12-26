@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import {
   LayoutDashboard,
   Server,
@@ -21,6 +21,7 @@ import {
   Bot,
   CalendarDays,
   FileSpreadsheet,
+  ExternalLink,
 } from 'lucide-react';
 import {
   ActiveModule,
@@ -28,7 +29,6 @@ import {
   AnyDeskEntry,
   Asset,
   AssetBundle,
-  CctvEntry,
   CmmsDatabase,
   CmmsDelta,
   DeltaStatus,
@@ -49,6 +49,7 @@ import {
   WifiVoucherSubmission,
 } from './types/cmms';
 import {
+  DEFAULT_ANYDESK_ENTRIES,
   DEFAULT_CHECKLIST,
   DEFAULT_GOOGLE_SHEET_LINKS,
   SEED_DATABASE,
@@ -87,7 +88,6 @@ import {
   teamSocket,
 } from './services/teamSocket';
 import { ExecutiveDashboard } from './components/modules/ExecutiveDashboard';
-import { AiAgentOfficeModule } from './components/modules/AiAgentOfficeModule';
 import { AssetRegistryModule } from './components/modules/AssetRegistryModule';
 import { PreventiveMaintenanceModule } from './components/modules/PreventiveMaintenanceModule';
 import { PartsDisposalModule } from './components/modules/PartsDisposalModule';
@@ -108,10 +108,28 @@ import {
   pullGoogleSheetNow,
 } from './services/googleSheetsSync';
 import { applySheetRowsToCmmsPayload } from './utils/sheetSyncMapper';
-import { ScannedBundlePage } from './components/bundles/ScannedBundlePage';
-import { VoucherRegistrationPage } from './components/vouchers/VoucherRegistrationPage';
-import { StaffTicketSubmissionPage } from './components/tickets/StaffTicketSubmissionPage';
 import { LoginScreen } from './components/auth/LoginScreen';
+
+const AiAgentOfficeModule = lazy(() =>
+  import('./components/modules/AiAgentOfficeModule').then((m) => ({
+    default: m.AiAgentOfficeModule,
+  }))
+);
+const ScannedBundlePage = lazy(() =>
+  import('./components/bundles/ScannedBundlePage').then((m) => ({
+    default: m.ScannedBundlePage,
+  }))
+);
+const VoucherRegistrationPage = lazy(() =>
+  import('./components/vouchers/VoucherRegistrationPage').then((m) => ({
+    default: m.VoucherRegistrationPage,
+  }))
+);
+const StaffTicketSubmissionPage = lazy(() =>
+  import('./components/tickets/StaffTicketSubmissionPage').then((m) => ({
+    default: m.StaffTicketSubmissionPage,
+  }))
+);
 import {
   AuthUser,
   clearAuthSession,
@@ -153,12 +171,32 @@ interface NavItem {
   icon: React.ReactNode;
 }
 
+const VALID_ACTIVE_MODULES: ReadonlySet<ActiveModule> = new Set([
+  'dashboard',
+  'ai-office',
+  'assets',
+  'maintenance',
+  'calendar',
+  'parts',
+  'comms',
+  'helpdesk',
+  'team',
+]);
+
+function getInitialActiveModule(): ActiveModule {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const raw = params.get('page') as ActiveModule | null;
+    if (raw && VALID_ACTIVE_MODULES.has(raw)) {
+      return raw;
+    }
+  } catch {
+    // ignore URL errors
+  }
+  return 'ai-office';
+}
+
 const NAV_ITEMS: NavItem[] = [
-  {
-    id: 'ai-office',
-    label: 'AI Agent Office',
-    icon: <Bot className="w-4 h-4 shrink-0" />,
-  },
   {
     id: 'dashboard',
     label: 'Dashboard',
@@ -209,7 +247,9 @@ export default function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  const [activeModule, setActiveModule] = useState<ActiveModule>('ai-office');
+  const [activeModule, setActiveModule] = useState<ActiveModule>(() =>
+    getInitialActiveModule()
+  );
   const [commsSubTab, setCommsSubTab] = useState<CommsSubTab>('anydesk');
   const [assetViewMode, setAssetViewMode] = useState<
     'inventory' | 'schedule' | 'bundles'
@@ -344,6 +384,7 @@ export default function App() {
   const DISPOSAL_MOUSE_BATCH_SEED_KEY = 'tristellar_disposal_mouse_batch_v2';
   const CONCHU_TOPOLOGY_SYNC_KEY = 'tristellar_conchu_topology_assets_v2';
   const ASSET_INVENTORY_SYNC_KEY = 'tristellar_asset_inventory_e79f7d87_v1';
+  const ANYDESK_DIRECTORY_SYNC_KEY = 'tristellar_anydesk_roster_v1';
   const ASSET_PHOTO_HYDRATE_KEY = 'tristellar_asset_photos_v1';
 
   const handleReloadInitialVouchers = async () => {
@@ -701,6 +742,59 @@ export default function App() {
             }
           } catch {
             // ignore if asset CSV unavailable
+          }
+        }
+
+        // One-time idempotent sync for real AnyDesk directory (removes old placeholder samples)
+        let alreadySyncedAnydesk = false;
+        try {
+          alreadySyncedAnydesk =
+            window.localStorage.getItem(ANYDESK_DIRECTORY_SYNC_KEY) === '1';
+        } catch {
+          alreadySyncedAnydesk = false;
+        }
+        if (!alreadySyncedAnydesk && !cancelled) {
+          const legacyPlaceholderIds = new Set([
+            '412889501',
+            '793204118',
+            '658912340',
+            '309445812',
+            '882109443',
+            '519002774',
+            '940118265',
+          ]);
+          updateDb((prev) => {
+            const cleaned = prev.anydeskEntries.filter(
+              (entry) => !legacyPlaceholderIds.has(entry.anydeskId.trim().toLowerCase())
+            );
+            const byKey = new Map<string, number>();
+            cleaned.forEach((entry, idx) =>
+              byKey.set(entry.anydeskId.trim().toLowerCase(), idx)
+            );
+            const nextEntries = [...cleaned];
+            for (const incoming of DEFAULT_ANYDESK_ENTRIES) {
+              const key = incoming.anydeskId.trim().toLowerCase();
+              const existingIdx = byKey.get(key);
+              if (existingIdx !== undefined) {
+                nextEntries[existingIdx] = {
+                  ...nextEntries[existingIdx],
+                  ...incoming,
+                  id: nextEntries[existingIdx].id,
+                };
+              } else {
+                byKey.set(key, nextEntries.length);
+                nextEntries.push(incoming);
+              }
+            }
+            return {
+              ...prev,
+              anydeskEntries: nextEntries,
+            };
+          });
+          try {
+            window.localStorage.setItem(ANYDESK_DIRECTORY_SYNC_KEY, '1');
+          } catch {
+            // ignore
           }
         }
 
@@ -1336,24 +1430,6 @@ export default function App() {
       }
     }
 
-    for (const cam of db.cctvEntries) {
-      if (
-        cam.cameraNo.toLowerCase().includes(q) ||
-        cam.ipAddress.toLowerCase().includes(q) ||
-        cam.locationArea.toLowerCase().includes(q) ||
-        cam.branch.toLowerCase().includes(q)
-      ) {
-        results.push({
-          id: cam.id,
-          module: 'comms',
-          subTab: 'cctv',
-          title: `CCTV ${cam.cameraNo} (${cam.branch})`,
-          subtitle: cam.locationArea,
-          code: cam.ipAddress,
-        });
-      }
-    }
-
     for (const rad of db.radioEntries) {
       if (
         rad.callsign.toLowerCase().includes(q) ||
@@ -1513,6 +1589,17 @@ export default function App() {
     }
     if (module === 'assets' && subTab) {
       setAssetViewMode(subTab as 'inventory' | 'schedule' | 'bundles');
+    }
+    try {
+      const url = new URL(window.location.href);
+      if (module === 'ai-office') {
+        url.searchParams.delete('page');
+      } else {
+        url.searchParams.set('page', module);
+      }
+      window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+    } catch {
+      // ignore history errors
     }
     setMobileMenuOpen(false);
   };
@@ -1874,24 +1961,34 @@ export default function App() {
   };
 
   if (voucherFormRoute) {
-    return <VoucherRegistrationPage />;
+    return (
+      <Suspense fallback={<div className="min-h-screen bg-stone-50 dark:bg-stone-950" />}>
+        <VoucherRegistrationPage />
+      </Suspense>
+    );
   }
 
   if (ticketFormRoute) {
-    return <StaffTicketSubmissionPage />;
+    return (
+      <Suspense fallback={<div className="min-h-screen bg-stone-50 dark:bg-stone-950" />}>
+        <StaffTicketSubmissionPage />
+      </Suspense>
+    );
   }
 
   if (previewBundle || scannedRoute.active) {
     return (
-      <ScannedBundlePage
-        bundle={previewBundle || scannedRoute.bundle}
-        error={previewBundle ? undefined : scannedRoute.error}
-        liveAssets={authUser ? db.assets : []}
-        isAuthenticated={Boolean(authUser)}
-        theme={theme}
-        onToggleTheme={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
-        onBackToPortal={handleCloseScannedView}
-      />
+      <Suspense fallback={<div className="min-h-screen bg-stone-50 dark:bg-stone-950" />}>
+        <ScannedBundlePage
+          bundle={previewBundle || scannedRoute.bundle}
+          error={previewBundle ? undefined : scannedRoute.error}
+          liveAssets={authUser ? db.assets : []}
+          isAuthenticated={Boolean(authUser)}
+          theme={theme}
+          onToggleTheme={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
+          onBackToPortal={handleCloseScannedView}
+        />
+      </Suspense>
     );
   }
 
@@ -1903,7 +2000,7 @@ export default function App() {
         onLoginSuccess={(user) => {
           saveAuthSession(user);
           setAuthUser(user);
-          setActiveModule('ai-office');
+          setActiveModule(getInitialActiveModule());
         }}
       />
     );
@@ -1972,8 +2069,7 @@ export default function App() {
           {NAV_ITEMS.map((item) => {
             const active = activeModule === item.id;
             const showUnread = item.id === 'team' && unreadChatCount > 0;
-            const showDeltaBadge = item.id === 'ai-office' && unacknowledgedDeltaCount > 0;
-            const badgeCount = showUnread ? unreadChatCount : showDeltaBadge ? unacknowledgedDeltaCount : 0;
+            const badgeCount = showUnread ? unreadChatCount : 0;
             return (
               <button
                 key={item.id}
@@ -1990,7 +2086,7 @@ export default function App() {
                   {item.icon}
                   {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
                 </span>
-                {(showUnread || showDeltaBadge) && (
+                {showUnread && (
                   <span
                     className={`font-mono tabular-nums text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-orange-600 text-white ${
                       sidebarCollapsed ? 'absolute top-1.5 right-1.5 px-1 py-0' : ''
@@ -2002,6 +2098,50 @@ export default function App() {
               </button>
             );
           })}
+
+          {/* Separated AI Agent Office page link (lazy-loaded on demand) */}
+          <div className="pt-3 mt-3 border-t border-stone-200 dark:border-stone-800">
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => handleNavigate('ai-office')}
+                title={sidebarCollapsed ? 'AI Agent Office (3D)' : undefined}
+                className={`relative flex-1 min-w-0 flex items-center justify-between gap-2 px-3 py-2.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+                  activeModule === 'ai-office'
+                    ? 'bg-orange-50 text-orange-700 dark:bg-orange-950/60 dark:text-orange-300'
+                    : 'text-stone-600 dark:text-stone-400 hover:text-stone-900 dark:hover:text-stone-100 hover:bg-stone-100/70 dark:hover:bg-stone-800/60'
+                } ${sidebarCollapsed ? 'lg:justify-center lg:px-0' : ''}`}
+              >
+                <span className="flex items-center gap-3 min-w-0">
+                  <Bot className="w-4 h-4 shrink-0" />
+                  {!sidebarCollapsed && (
+                    <span className="truncate">AI Agent Office</span>
+                  )}
+                </span>
+                {unacknowledgedDeltaCount > 0 && (
+                  <span
+                    className={`font-mono tabular-nums text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-orange-600 text-white ${
+                      sidebarCollapsed ? 'absolute top-1.5 right-1.5 px-1 py-0' : ''
+                    }`}
+                  >
+                    {unacknowledgedDeltaCount > 9 ? '9+' : unacknowledgedDeltaCount}
+                  </span>
+                )}
+              </button>
+              {!sidebarCollapsed && (
+                <a
+                  href={`${import.meta.env.BASE_URL}?page=ai-office`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  title="Open AI Agent Office in a new tab"
+                  aria-label="Open AI Agent Office in a new tab"
+                  className="p-2 rounded-lg text-stone-400 hover:text-orange-600 dark:hover:text-orange-400 hover:bg-stone-100/70 dark:hover:bg-stone-800/60 transition-colors shrink-0"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </a>
+              )}
+            </div>
+          </div>
         </nav>
 
         {/* Mobile Operator & Sign Out Footer */}
@@ -2066,7 +2206,7 @@ export default function App() {
                   setGlobalQuery(e.target.value);
                   setSearchFocused(true);
                 }}
-                placeholder="Global search: asset code, AnyDesk ID, CCTV IP, callsign, voucher..."
+                placeholder="Global search: asset code, AnyDesk ID, callsign, voucher..."
                 className="w-full pl-9 pr-3 py-1.5 text-xs rounded-lg border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-950 text-stone-900 dark:text-stone-100 focus:outline-none focus:ring-2 focus:ring-orange-500/40"
               />
 
@@ -2267,34 +2407,42 @@ export default function App() {
               )}
 
               {activeModule === 'ai-office' && (
-                <AiAgentOfficeModule
-                  db={db}
-                  deltas={cmmsDeltas}
-                  monitorState={monitorState}
-                  voucherSubmissions={voucherSubmissions}
-                  itNotes={itNotes}
-                  deltaSyncing={deltaSyncing}
-                  operatorName={authUser.displayName}
-                  onTriggerDeltaSync={handleTriggerDeltaSync}
-                  onOpenDeltaAlerts={() => {
-                    setDeltaSyncError(null);
-                    setSelectedDeltaStationId(null);
-                    setDeltaModalOpen(true);
-                  }}
-                  onOpenDeltaAlertsForStation={(stationId) => {
-                    setDeltaSyncError(null);
-                    setSelectedDeltaStationId(stationId);
-                    setDeltaModalOpen(true);
-                  }}
-                  onNavigate={handleNavigate}
-                  onDataMutated={refreshWorkspaceAfterAgentMutation}
-                  onSaveVoucher={(entry: WifiVoucher) =>
-                    updateDb((prev) => ({
-                      ...prev,
-                      wifiVouchers: upsertById(prev.wifiVouchers, entry),
-                    }))
+                <Suspense
+                  fallback={
+                    <div className="h-[calc(100vh-7.5rem)] min-h-[580px] rounded-xl border border-slate-800 bg-[#0b1220] flex items-center justify-center text-xs text-slate-400">
+                      Loading AI Agent Office...
+                    </div>
                   }
-                />
+                >
+                  <AiAgentOfficeModule
+                    db={db}
+                    deltas={cmmsDeltas}
+                    monitorState={monitorState}
+                    voucherSubmissions={voucherSubmissions}
+                    itNotes={itNotes}
+                    deltaSyncing={deltaSyncing}
+                    operatorName={authUser.displayName}
+                    onTriggerDeltaSync={handleTriggerDeltaSync}
+                    onOpenDeltaAlerts={() => {
+                      setDeltaSyncError(null);
+                      setSelectedDeltaStationId(null);
+                      setDeltaModalOpen(true);
+                    }}
+                    onOpenDeltaAlertsForStation={(stationId) => {
+                      setDeltaSyncError(null);
+                      setSelectedDeltaStationId(stationId);
+                      setDeltaModalOpen(true);
+                    }}
+                    onNavigate={handleNavigate}
+                    onDataMutated={refreshWorkspaceAfterAgentMutation}
+                    onSaveVoucher={(entry: WifiVoucher) =>
+                      updateDb((prev) => ({
+                        ...prev,
+                        wifiVouchers: upsertById(prev.wifiVouchers, entry),
+                      }))
+                    }
+                  />
+                </Suspense>
               )}
 
               {activeModule === 'assets' && (
@@ -2418,7 +2566,6 @@ export default function App() {
                   onAddSheetLink={handleOpenAddSheetLink}
                   onEditSheetLink={handleOpenEditSheetLink}
                   anydeskEntries={db.anydeskEntries}
-                  cctvEntries={db.cctvEntries}
                   radioEntries={db.radioEntries}
                   wifiAuthorizedDevices={db.wifiAuthorizedDevices}
                   wifiVouchers={db.wifiVouchers}
@@ -2443,24 +2590,6 @@ export default function App() {
                     updateDb((prev) => ({
                       ...prev,
                       anydeskEntries: [...items, ...prev.anydeskEntries],
-                    }))
-                  }
-                  onSaveCctv={(entry: CctvEntry) =>
-                    updateDb((prev) => ({
-                      ...prev,
-                      cctvEntries: upsertById(prev.cctvEntries, entry),
-                    }))
-                  }
-                  onDeleteCctv={(id) =>
-                    updateDb((prev) => ({
-                      ...prev,
-                      cctvEntries: prev.cctvEntries.filter((x) => x.id !== id),
-                    }))
-                  }
-                  onBulkImportCctv={(items) =>
-                    updateDb((prev) => ({
-                      ...prev,
-                      cctvEntries: [...items, ...prev.cctvEntries],
                     }))
                   }
                   onSaveRadio={(entry: RadioEntry) =>

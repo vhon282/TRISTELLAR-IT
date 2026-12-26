@@ -1,7 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
   MonitorSmartphone,
-  Camera,
   Radio,
   Wifi,
   Copy,
@@ -19,7 +18,6 @@ import {
 } from 'lucide-react';
 import {
   AnyDeskEntry,
-  CctvEntry,
   GoogleSheetLink,
   GoogleSheetTargetModule,
   RadioEntry,
@@ -42,7 +40,7 @@ import {
   buildRuijieVoucherFormUrl,
 } from '../../services/voucherSubmissions';
 
-export type CommsSubTab = 'anydesk' | 'cctv' | 'radio' | 'wifi';
+export type CommsSubTab = 'anydesk' | 'radio' | 'wifi';
 
 interface CommsDirectoryModuleProps {
   initialSubTab?: CommsSubTab;
@@ -50,7 +48,6 @@ interface CommsDirectoryModuleProps {
   onAddSheetLink: (defaultTarget: GoogleSheetTargetModule) => void;
   onEditSheetLink: (link: GoogleSheetLink) => void;
   anydeskEntries: AnyDeskEntry[];
-  cctvEntries: CctvEntry[];
   radioEntries: RadioEntry[];
   wifiAuthorizedDevices: WifiAuthorizedDevice[];
   wifiVouchers: WifiVoucher[];
@@ -58,9 +55,6 @@ interface CommsDirectoryModuleProps {
   onSaveAnydesk: (entry: AnyDeskEntry) => void;
   onDeleteAnydesk: (id: string) => void;
   onBulkImportAnydesk: (entries: AnyDeskEntry[]) => void;
-  onSaveCctv: (entry: CctvEntry) => void;
-  onDeleteCctv: (id: string) => void;
-  onBulkImportCctv: (entries: CctvEntry[]) => void;
   onSaveRadio: (entry: RadioEntry) => void;
   onDeleteRadio: (id: string) => void;
   onBulkImportRadio: (entries: RadioEntry[]) => void;
@@ -81,7 +75,6 @@ export const CommsDirectoryModule: React.FC<CommsDirectoryModuleProps> = ({
   onAddSheetLink,
   onEditSheetLink,
   anydeskEntries,
-  cctvEntries,
   radioEntries,
   wifiAuthorizedDevices,
   wifiVouchers,
@@ -89,9 +82,6 @@ export const CommsDirectoryModule: React.FC<CommsDirectoryModuleProps> = ({
   onSaveAnydesk,
   onDeleteAnydesk,
   onBulkImportAnydesk,
-  onSaveCctv,
-  onDeleteCctv,
-  onBulkImportCctv,
   onSaveRadio,
   onDeleteRadio,
   onBulkImportRadio,
@@ -111,7 +101,6 @@ export const CommsDirectoryModule: React.FC<CommsDirectoryModuleProps> = ({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   // Filters
-  const [cctvBranchFilter, setCctvBranchFilter] = useState('ALL');
   const [radioDeptFilter, setRadioDeptFilter] = useState('ALL');
   const [voucherStatusFilter, setVoucherStatusFilter] = useState<'ALL' | VoucherStatus>('ALL');
   const [voucherGroupFilter, setVoucherGroupFilter] = useState<'ALL' | 'Employee' | 'GUEST'>('ALL');
@@ -126,16 +115,6 @@ export const CommsDirectoryModule: React.FC<CommsDirectoryModuleProps> = ({
     branchDescription: '',
     categoryStatus: 'Workstation',
     isFavorite: false,
-  });
-
-  const [cctvModalOpen, setCctvModalOpen] = useState(false);
-  const [editingCctv, setEditingCctv] = useState<CctvEntry | null>(null);
-  const [cctvForm, setCctvForm] = useState<Omit<CctvEntry, 'id'>>({
-    branch: 'Conchu',
-    cameraNo: '',
-    ipAddress: '192.168.110.',
-    locationArea: '',
-    statusNotes: 'Online',
   });
 
   const [radioModalOpen, setRadioModalOpen] = useState(false);
@@ -239,21 +218,6 @@ export const CommsDirectoryModule: React.FC<CommsDirectoryModuleProps> = ({
         );
       });
   }, [anydeskEntries, searchQuery]);
-
-  const filteredCctv = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return cctvEntries.filter((c) => {
-      if (cctvBranchFilter !== 'ALL' && c.branch !== cctvBranchFilter) return false;
-      if (!q) return true;
-      return (
-        c.cameraNo.toLowerCase().includes(q) ||
-        c.ipAddress.toLowerCase().includes(q) ||
-        c.locationArea.toLowerCase().includes(q) ||
-        c.statusNotes.toLowerCase().includes(q) ||
-        c.branch.toLowerCase().includes(q)
-      );
-    });
-  }, [cctvEntries, cctvBranchFilter, searchQuery]);
 
   const filteredRadio = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -431,18 +395,6 @@ export const CommsDirectoryModule: React.FC<CommsDirectoryModuleProps> = ({
         ],
         filteredAnydesk
       );
-    } else if (subTab === 'cctv') {
-      exportToCsv(
-        `cctv-ip-directory-${stamp}.csv`,
-        [
-          { key: 'branch', label: 'Branch' },
-          { key: 'cameraNo', label: 'Camera No' },
-          { key: 'ipAddress', label: 'IP Address' },
-          { key: 'locationArea', label: 'Location / Area' },
-          { key: 'statusNotes', label: 'Ping / Status Notes' },
-        ],
-        filteredCctv
-      );
     } else if (subTab === 'radio') {
       exportToCsv(
         `radio-callsigns-${stamp}.csv`,
@@ -497,19 +449,6 @@ export const CommsDirectoryModule: React.FC<CommsDirectoryModuleProps> = ({
       });
       onBulkImportAnydesk(items);
       return { importedCount: items.length, summary: `Imported ${items.length} AnyDesk hosts.` };
-    }
-
-    if (subTab === 'cctv') {
-      const items: CctvEntry[] = rows.map((row) => ({
-        id: generateUid('cam'),
-        branch: pickField(row, ['Branch']) || 'Conchu',
-        cameraNo: pickField(row, ['Camera No', 'Camera', 'Cam']),
-        ipAddress: pickField(row, ['IP Address', 'IP']),
-        locationArea: pickField(row, ['Location / Area', 'Area', 'Location']),
-        statusNotes: pickField(row, ['Ping / Status Notes', 'Status Notes', 'Notes']) || 'Online',
-      }));
-      onBulkImportCctv(items);
-      return { importedCount: items.length, summary: `Imported ${items.length} CCTV camera IPs.` };
     }
 
     if (subTab === 'radio') {
@@ -599,7 +538,7 @@ export const CommsDirectoryModule: React.FC<CommsDirectoryModuleProps> = ({
             IT Network, Remote Access &amp; Comms Directory
           </h1>
           <p className="text-sm text-stone-500 dark:text-stone-400 mt-0.5">
-            Daily support lookups for AnyDesk hosts, branch CCTV IPs, radio callsigns, and corporate Wi-Fi vouchers.
+            Daily support lookups for AnyDesk hosts, radio callsigns, and corporate Wi-Fi vouchers.
           </p>
         </div>
 
@@ -635,16 +574,6 @@ export const CommsDirectoryModule: React.FC<CommsDirectoryModuleProps> = ({
                     isFavorite: false,
                   });
                   setAnydeskModalOpen(true);
-                } else if (subTab === 'cctv') {
-                  setEditingCctv(null);
-                  setCctvForm({
-                    branch: 'Conchu',
-                    cameraNo: '',
-                    ipAddress: '192.168.110.',
-                    locationArea: '',
-                    statusNotes: 'Online',
-                  });
-                  setCctvModalOpen(true);
                 } else if (subTab === 'radio') {
                   setEditingRadio(null);
                   setRadioForm({
@@ -661,11 +590,7 @@ export const CommsDirectoryModule: React.FC<CommsDirectoryModuleProps> = ({
             >
               <Plus className="w-3.5 h-3.5" />
               <span>
-                {subTab === 'anydesk'
-                  ? 'Add AnyDesk Host'
-                  : subTab === 'cctv'
-                  ? 'Add Camera IP'
-                  : 'Add Radio Entry'}
+                {subTab === 'anydesk' ? 'Add AnyDesk Host' : 'Add Radio Entry'}
               </span>
             </button>
           ) : (
@@ -740,7 +665,7 @@ export const CommsDirectoryModule: React.FC<CommsDirectoryModuleProps> = ({
         </div>
       </div>
 
-      {/* 4 Sub-tabs + Search */}
+      {/* Sub-tabs + Search */}
       <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-xl bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800">
         <div className="flex flex-wrap items-center gap-1 p-1 bg-stone-100 dark:bg-stone-800 rounded-lg">
           <button
@@ -757,21 +682,6 @@ export const CommsDirectoryModule: React.FC<CommsDirectoryModuleProps> = ({
           >
             <MonitorSmartphone className="w-3.5 h-3.5" />
             <span>AnyDesk Directory</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setSubTab('cctv');
-              setSearchQuery('');
-            }}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-              subTab === 'cctv'
-                ? 'bg-white dark:bg-stone-900 text-stone-900 dark:text-stone-100 shadow-xs'
-                : 'text-stone-600 dark:text-stone-400 hover:text-stone-900 dark:hover:text-stone-200'
-            }`}
-          >
-            <Camera className="w-3.5 h-3.5" />
-            <span>CCTV IP Directory</span>
           </button>
           <button
             type="button"
@@ -806,21 +716,6 @@ export const CommsDirectoryModule: React.FC<CommsDirectoryModuleProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
-          {subTab === 'cctv' && (
-            <select
-              value={cctvBranchFilter}
-              onChange={(e) => setCctvBranchFilter(e.target.value)}
-              aria-label="Filter CCTV by Branch"
-              className="px-3 py-2 text-xs rounded-lg border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-950 text-stone-900 dark:text-stone-100"
-            >
-              <option value="ALL">All Branches</option>
-              {BRANCHES.map((b) => (
-                <option key={b} value={b}>
-                  {b}
-                </option>
-              ))}
-            </select>
-          )}
           {subTab === 'radio' && (
             <select
               value={radioDeptFilter}
@@ -1004,101 +899,7 @@ export const CommsDirectoryModule: React.FC<CommsDirectoryModuleProps> = ({
         </div>
       )}
 
-      {/* Sub-tab 2: CCTV IP Directory */}
-      {subTab === 'cctv' && (
-        <div className="bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 rounded-xl overflow-hidden">
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse">
-              <thead>
-                <tr className="border-b border-stone-200 dark:border-stone-800 bg-stone-50 dark:bg-stone-800/50 text-[11px] font-semibold uppercase tracking-wider text-stone-500 dark:text-stone-400">
-                  <th className="px-4 py-3 whitespace-nowrap">Branch</th>
-                  <th className="px-4 py-3 whitespace-nowrap">Camera No</th>
-                  <th className="px-4 py-3 whitespace-nowrap">IP Address</th>
-                  <th className="px-4 py-3 whitespace-nowrap">Location / Area</th>
-                  <th className="px-4 py-3 whitespace-nowrap">Ping / Status Notes</th>
-                  <th className="px-4 py-3 text-right whitespace-nowrap">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-stone-200 dark:divide-stone-800 text-xs">
-                {filteredCctv.map((cam) => (
-                  <tr
-                    key={cam.id}
-                    className="hover:bg-stone-50/80 dark:hover:bg-stone-800/40 transition-colors"
-                  >
-                    <td className="px-4 py-3 font-medium text-stone-900 dark:text-stone-100 whitespace-nowrap">
-                      {cam.branch}
-                    </td>
-                    <td className="px-4 py-3 font-mono font-bold text-stone-900 dark:text-stone-100 whitespace-nowrap">
-                      {cam.cameraNo}
-                    </td>
-                    <td className="px-4 py-3 whitespace-nowrap">
-                      <div className="inline-flex items-center gap-2">
-                        <span className="font-mono font-medium tabular-nums text-orange-700 dark:text-orange-400">
-                          {cam.ipAddress}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => copyText(cam.ipAddress, `ip-${cam.id}`)}
-                          className="p-1 rounded hover:bg-stone-100 dark:hover:bg-stone-800 text-stone-400 hover:text-stone-700 dark:hover:text-stone-200"
-                          title="Copy IP Address"
-                        >
-                          {copiedId === `ip-${cam.id}` ? (
-                            <Check className="w-3.5 h-3.5 text-emerald-600" />
-                          ) : (
-                            <Copy className="w-3.5 h-3.5" />
-                          )}
-                        </button>
-                      </div>
-                    </td>
-                    <td className="px-4 py-3 text-stone-700 dark:text-stone-300">
-                      {cam.locationArea || '—'}
-                    </td>
-                    <td className="px-4 py-3 text-stone-600 dark:text-stone-300">
-                      {cam.statusNotes || '—'}
-                    </td>
-                    <td className="px-4 py-3 text-right whitespace-nowrap">
-                      <div className="inline-flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEditingCctv(cam);
-                            const { id: _ignored, ...rest } = cam;
-                            setCctvForm(rest);
-                            setCctvModalOpen(true);
-                          }}
-                          className="p-1.5 rounded-md text-stone-400 hover:text-stone-900 dark:hover:text-stone-100"
-                        >
-                          <Pencil className="w-4 h-4" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (confirmDeleteId === cam.id) {
-                              onDeleteCctv(cam.id);
-                              setConfirmDeleteId(null);
-                            } else {
-                              setConfirmDeleteId(cam.id);
-                            }
-                          }}
-                          className={`p-1.5 rounded-md ${
-                            confirmDeleteId === cam.id
-                              ? 'bg-rose-600 text-white'
-                              : 'text-stone-400 hover:text-rose-600'
-                          }`}
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
-
-      {/* Sub-tab 3: Radio Callsigns & Channels */}
+      {/* Sub-tab 2: Radio Callsigns & Channels */}
       {subTab === 'radio' && (
         <div className="bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 rounded-xl overflow-hidden">
           <div className="overflow-x-auto">
@@ -2191,95 +1992,6 @@ export const CommsDirectoryModule: React.FC<CommsDirectoryModuleProps> = ({
         </form>
       </Modal>
 
-      {/* CCTV Modal */}
-      <Modal
-        isOpen={cctvModalOpen}
-        onClose={() => setCctvModalOpen(false)}
-        title={editingCctv ? 'Edit Camera IP' : 'Add CCTV Camera IP'}
-        maxWidthClass="max-w-md"
-      >
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            onSaveCctv({
-              id: editingCctv ? editingCctv.id : generateUid('cam'),
-              ...cctvForm,
-            });
-            setCctvModalOpen(false);
-          }}
-          className="space-y-3.5"
-        >
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs font-medium mb-1">Branch</label>
-              <select
-                value={cctvForm.branch}
-                onChange={(e) => setCctvForm({ ...cctvForm, branch: e.target.value })}
-                className="w-full px-3 py-2 text-xs rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-950"
-              >
-                {BRANCHES.map((b) => (
-                  <option key={b} value={b}>
-                    {b}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label className="block text-xs font-medium mb-1">Camera No *</label>
-              <input
-                type="text"
-                required
-                value={cctvForm.cameraNo}
-                onChange={(e) => setCctvForm({ ...cctvForm, cameraNo: e.target.value })}
-                placeholder="D1"
-                className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-950"
-              />
-            </div>
-          </div>
-          <div>
-            <label className="block text-xs font-medium mb-1">IP Address *</label>
-            <input
-              type="text"
-              required
-              value={cctvForm.ipAddress}
-              onChange={(e) => setCctvForm({ ...cctvForm, ipAddress: e.target.value })}
-              placeholder="192.168.110.11"
-              className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-950"
-            />
-          </div>
-          <div>
-            <label className="block text-xs font-medium mb-1">Location / Area</label>
-            <input
-              type="text"
-              value={cctvForm.locationArea}
-              onChange={(e) => setCctvForm({ ...cctvForm, locationArea: e.target.value })}
-              className="w-full px-3 py-2 text-xs rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-950"
-            />
-          </div>
-          <div>
-            <label className="block text-xs font-medium mb-1">Ping / Status Notes</label>
-            <input
-              type="text"
-              value={cctvForm.statusNotes}
-              onChange={(e) => setCctvForm({ ...cctvForm, statusNotes: e.target.value })}
-              className="w-full px-3 py-2 text-xs rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-950"
-            />
-          </div>
-          <div className="flex justify-end gap-2 pt-3 border-t border-stone-200 dark:border-stone-800">
-            <button
-              type="button"
-              onClick={() => setCctvModalOpen(false)}
-              className="px-4 py-2 text-xs rounded-lg border border-stone-200 dark:border-stone-700"
-            >
-              Cancel
-            </button>
-            <button type="submit" className="px-4 py-2 text-xs rounded-lg bg-orange-600 hover:bg-orange-700 text-white">
-              Save Camera
-            </button>
-          </div>
-        </form>
-      </Modal>
-
       {/* Radio Modal */}
       <Modal
         isOpen={radioModalOpen}
@@ -2446,8 +2158,6 @@ export const CommsDirectoryModule: React.FC<CommsDirectoryModuleProps> = ({
         title={
           subTab === 'anydesk'
             ? 'Import AnyDesk Directory CSV'
-            : subTab === 'cctv'
-            ? 'Import CCTV IP Directory CSV'
             : subTab === 'radio'
             ? 'Import Radio Callsigns CSV'
             : 'Bulk Upload Wi-Fi Vouchers or Authorized Devices CSV'
@@ -2456,8 +2166,6 @@ export const CommsDirectoryModule: React.FC<CommsDirectoryModuleProps> = ({
         sampleHeaders={
           subTab === 'anydesk'
             ? ['AnyDesk ID / Address', 'Server / PC Name', 'Branch Description', 'Category / Status', 'Favorite']
-            : subTab === 'cctv'
-            ? ['Branch', 'Camera No', 'IP Address', 'Location / Area', 'Ping / Status Notes']
             : subTab === 'radio'
             ? ['Personnel / Unit', 'Department / Role', 'Callsign', 'Channel #', 'Notes']
             : ['Date', 'Voucher Code', 'Employee Name', 'Employee #', 'Device Type', 'Status']
@@ -2465,8 +2173,6 @@ export const CommsDirectoryModule: React.FC<CommsDirectoryModuleProps> = ({
         sampleRow={
           subTab === 'anydesk'
             ? ['551908321', 'Bulacan Backup Server', 'Bulacan — Local Sync Node', 'Server', 'No']
-            : subTab === 'cctv'
-            ? ['Conchu', 'D5', '192.168.110.15', 'Exit Gate', 'Online · 4MP Bullet']
             : subTab === 'radio'
             ? ['Warehouse Supervisor', 'Warehouse', 'Tango', 'CH 07', '2 Radio']
             : ['2026-11-15', '84920-1190', '', '', 'Company Laptop', 'Available']
