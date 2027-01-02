@@ -2,6 +2,7 @@ import React from 'react';
 import { ExternalLink, FileSpreadsheet, Pencil, Plus, RefreshCw } from 'lucide-react';
 import { GoogleSheetLink, GoogleSheetTargetModule } from '../../types/cmms';
 import { dispatchOpenSheetsAutoSync } from '../../services/googleSheetsSync';
+import { safeExternalUrl } from '../../utils/safeUrl';
 
 interface ModuleGoogleSheetsBarProps {
   links: GoogleSheetLink[];
@@ -36,7 +37,7 @@ export const ModuleGoogleSheetsBar: React.FC<ModuleGoogleSheetsBarProps> = ({
           className="inline-flex items-center rounded-lg border border-emerald-200 dark:border-emerald-800/80 bg-emerald-50/70 dark:bg-emerald-950/30 overflow-hidden shrink-0"
         >
           <a
-            href={link.url}
+            href={safeExternalUrl(link.url)}
             target="_blank"
             rel="noopener noreferrer"
             title={

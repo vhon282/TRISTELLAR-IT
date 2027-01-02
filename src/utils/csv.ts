@@ -72,7 +72,11 @@ export function parseCsv(text: string): ParsedCsv {
 }
 
 export function escapeCsvCell(value: string | number | boolean | undefined | null): string {
-  const str = value === undefined || value === null ? '' : String(value);
+  let str = value === undefined || value === null ? '' : String(value);
+  const isPlainNumber = typeof value === 'number' || /^[-+]?\d+(?:\.\d+)?$/.test(str.trim());
+  if (!isPlainNumber && /^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
   if (/[",\r\n]/.test(str)) {
     return `"${str.replace(/"/g, '""')}"`;
   }

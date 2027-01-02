@@ -4,9 +4,11 @@ import {
   ArrowRight,
   BellRing,
   Bot,
+  Boxes,
   CheckCircle2,
   ClipboardCheck,
   Headset,
+  KeyRound,
   MapPin,
   PackageSearch,
   RefreshCw,
@@ -25,6 +27,12 @@ import {
 import { BRANCHES, QUARTERS, TECHNICIANS } from '../../data/seedData';
 import { ModuleGoogleSheetsBar } from '../ui/ModuleGoogleSheetsBar';
 import { StatusBadge } from '../ui/StatusBadge';
+import {
+  countExpiringLicenses,
+  countLowStockConsumables,
+  countOverdueAssets,
+  countOverdueBundles,
+} from '../../utils/itamHelpers';
 
 interface ExecutiveDashboardProps {
   db: CmmsDatabase;
@@ -216,6 +224,21 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
     [deltas]
   );
 
+  const itamAlerts = useMemo(() => {
+    const overdueAssets = countOverdueAssets(db.assets);
+    const overdueBundles = countOverdueBundles(db.assetBundles || []);
+    const licenseAlerts = countExpiringLicenses(db.softwareLicenses || []);
+    const lowStock = countLowStockConsumables(db.consumables || []);
+    return {
+      overdueTotal: overdueAssets + overdueBundles,
+      overdueAssets,
+      overdueBundles,
+      expiringLicenses: licenseAlerts.totalAlert,
+      expiredLicenses: licenseAlerts.expired,
+      lowStock,
+    };
+  }, [db.assets, db.assetBundles, db.softwareLicenses, db.consumables]);
+
   return (
     <div className="space-y-6">
       {/* Executive Header & Quick Actions */}
@@ -272,6 +295,53 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
           </button>
         </div>
       </div>
+
+      {/* ITAM Action Alerts (Overdue Returns, Expiring Licenses, Low-Stock Supplies) */}
+      {(itamAlerts.overdueTotal > 0 ||
+        itamAlerts.expiringLicenses > 0 ||
+        itamAlerts.lowStock > 0) && (
+        <div className="flex flex-wrap items-center gap-2.5">
+          {itamAlerts.overdueTotal > 0 && (
+            <button
+              type="button"
+              onClick={() => onNavigate('assets')}
+              className="inline-flex items-center gap-2 px-3 py-2 rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-xs font-semibold text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-950/60 transition-colors"
+            >
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                Overdue Returns: {itamAlerts.overdueTotal}{' '}
+                <span className="font-normal opacity-80">
+                  ({itamAlerts.overdueAssets} asset{itamAlerts.overdueAssets === 1 ? '' : 's'}
+                  {itamAlerts.overdueBundles > 0 ? `, ${itamAlerts.overdueBundles} kit${itamAlerts.overdueBundles === 1 ? '' : 's'}` : ''})
+                </span>
+              </span>
+            </button>
+          )}
+          {itamAlerts.expiringLicenses > 0 && (
+            <button
+              type="button"
+              onClick={() => onNavigate('licenses')}
+              className="inline-flex items-center gap-2 px-3 py-2 rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-xs font-semibold text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-950/60 transition-colors"
+            >
+              <KeyRound className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                Licenses Expiring (&lt;30d): {itamAlerts.expiringLicenses}
+                {itamAlerts.expiredLicenses > 0 ? ` (${itamAlerts.expiredLicenses} expired)` : ''}
+              </span>
+            </button>
+          )}
+          {itamAlerts.lowStock > 0 && (
+            <button
+              type="button"
+              onClick={() => onNavigate('licenses')}
+              className="inline-flex items-center gap-2 px-3 py-2 rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-xs font-semibold text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-950/60 transition-colors"
+            >
+              <Boxes className="w-3.5 h-3.5 shrink-0" />
+              <span>Low-Stock Consumables: {itamAlerts.lowStock}</span>
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Top KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-3.5">

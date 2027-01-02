@@ -13,7 +13,7 @@ interface AssetLabelModalProps {
  * Generates deterministic linear barcode bar widths for an alphanumeric asset code
  * (Code-39 inspired visual encoding so thermal labels include both QR + linear barcode).
  */
-function buildBarcodeBars(code: string): { x: number; w: number }[] {
+export function buildBarcodeBars(code: string): { x: number; w: number }[] {
   const clean = (code || '00000-00').toUpperCase();
   const bars: { x: number; w: number }[] = [];
   let cursor = 4;

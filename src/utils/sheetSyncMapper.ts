@@ -24,6 +24,7 @@ import type {
   WifiVoucher,
 } from '../types/cmms.ts';
 import { matchHardwarePhotoLocally } from './assetPhotos.ts';
+import { classifyAssetCategory } from './assetCategorizer.ts';
 import { generateUid, pickField } from './csv.ts';
 
 export type ResolvedSyncModule =
@@ -553,21 +554,20 @@ export function applySheetRowsToCmmsPayload(
       const prev = matchIdx !== undefined ? existingAssets[matchIdx] : undefined;
 
       const rawCat = pickField(row, ['Category', 'ASSET GROUP', 'Type']);
-      const rawCatLower = rawCat.toLowerCase();
-      const category: AssetCategory = rawCatLower.includes('print')
-        ? 'Printer'
-        : rawCatLower.includes('periph') ||
-          rawCatLower.includes('pherip') ||
-          rawCatLower.includes('switch') ||
-          rawCatLower.includes('ups') ||
-          rawCatLower.includes('scanner') ||
-          rawCatLower.includes('tool') ||
-          rawCatLower.includes('consum') ||
-          rawCatLower.includes('cunsum') ||
-          rawCatLower.includes('storage') ||
-          rawCatLower.includes('memory')
-        ? 'Peripherals'
-        : prev?.category || 'Computer';
+      const brandPreview = pickField(row, ['Brand', 'Manufacturer']);
+      const modelPreview = pickField(row, ['Model']);
+      const specPreview = pickField(row, ['Specification', 'Specs', 'Spec']);
+      const category: AssetCategory = classifyAssetCategory(
+        {
+          equipmentName: equipmentName || prev?.equipmentName || '',
+          assetCode: assetCode || prev?.assetCode || '',
+          brand: brandPreview || prev?.brand || '',
+          model: modelPreview || prev?.model || '',
+          specification: specPreview || prev?.specification || '',
+          category: prev?.category,
+        },
+        rawCat
+      ).category;
 
       const rawCond = pickField(row, ['Condition']).toUpperCase() as AssetCondition;
       const condition: AssetCondition = VALID_CONDITIONS.has(rawCond)

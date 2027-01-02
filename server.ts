@@ -3438,13 +3438,117 @@ async function startServer(): Promise<void> {
     next();
   });
 
+  const configuredAllowedOrigins = new Set<string>();
+  const addConfiguredOrigin = (raw: string | undefined) => {
+    if (!raw) return;
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        configuredAllowedOrigins.add(parsed.origin.toLowerCase());
+      }
+    } catch {
+      // ignore invalid origin entries
+    }
+  };
+  addConfiguredOrigin(process.env.APP_URL);
+  for (const part of String(process.env.ALLOWED_ORIGINS || '').split(',')) {
+    addConfiguredOrigin(part);
+  }
+
+  const isAllowedOrigin = (originHeader: string | undefined, req: http.IncomingMessage): boolean => {
+    if (!originHeader) return true;
+    try {
+      const parsed = new URL(originHeader);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+      const originLower = parsed.origin.toLowerCase();
+      if (configuredAllowedOrigins.has(originLower)) return true;
+
+      const forwardedHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
+      const requestHost = (forwardedHost || String(req.headers.host || '')).toLowerCase();
+      if (requestHost && parsed.host.toLowerCase() === requestHost) return true;
+
+      if (process.env.NODE_ENV !== 'production') {
+        const host = parsed.hostname.toLowerCase();
+        if (host === 'localhost' || host === '127.0.0.1' || host === '::1') return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  };
+
+  type VerifiedTeamAuth = {
+    label: string;
+    role: string;
+    dbClient: SupabaseClient | null;
+  };
+
+  const verifyTeamRequestAuth = async (req: http.IncomingMessage): Promise<VerifiedTeamAuth | null> => {
+    const authHeader = String(req.headers.authorization || '').trim();
+    const bearerFromHeader = authHeader.toLowerCase().startsWith('bearer ')
+      ? authHeader.slice(7).trim()
+      : '';
+    const secretHeader = String(req.headers['x-monitor-secret'] || '').trim();
+    let tokenFromQuery = '';
+    try {
+      const reqUrl = new URL(req.url || '/', 'http://localhost');
+      tokenFromQuery = (reqUrl.searchParams.get('token') || '').trim();
+    } catch {
+      tokenFromQuery = '';
+    }
+    const bearerToken = bearerFromHeader || tokenFromQuery;
+
+    if (
+      Boolean(MONITOR_SYNC_SECRET) &&
+      (constantTimeMatch(MONITOR_SYNC_SECRET, secretHeader) ||
+        constantTimeMatch(MONITOR_SYNC_SECRET, bearerToken))
+    ) {
+      return {
+        label: 'IT Automation',
+        role: 'TRISTELLAR IT',
+        dbClient: serviceRoleSupabase || serverSupabase,
+      };
+    }
+
+    if (bearerToken && serverSupabase) {
+      try {
+        const { data: userData, error: authError } = await serverSupabase.auth.getUser(
+          bearerToken
+        );
+        if (!authError && userData.user) {
+          const email = userData.user.email || '';
+          const fallbackName = email ? email.split('@')[0] : 'IT Tech';
+          const metaName =
+            typeof userData.user.user_metadata?.full_name === 'string' &&
+            userData.user.user_metadata.full_name.trim()
+              ? userData.user.user_metadata.full_name.trim().slice(0, 48)
+              : fallbackName.slice(0, 48);
+          return {
+            label: metaName,
+            role: 'TRISTELLAR IT',
+            dbClient: createUserScopedSupabase(bearerToken),
+          };
+        }
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  };
+
   app.use('/api', (req, res, next) => {
-    const origin = req.headers.origin;
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
     if (origin) {
+      if (!isAllowedOrigin(origin, req)) {
+        if (req.method === 'OPTIONS') {
+          return res.status(403).end();
+        }
+        return res.status(403).json({ error: 'Origin not allowed.' });
+      }
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
-    } else {
-      res.setHeader('Access-Control-Allow-Origin', '*');
     }
     res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
     res.setHeader(
@@ -3458,9 +3562,33 @@ async function startServer(): Promise<void> {
   });
 
   const httpServer = http.createServer(app);
-  const wss = new WebSocketServer({ server: httpServer, path: '/ws/team' });
+  const wsAuthByRequest = new WeakMap<http.IncomingMessage, VerifiedTeamAuth>();
+  const wss = new WebSocketServer({
+    server: httpServer,
+    path: '/ws/team',
+    verifyClient: (info, done) => {
+      const origin = typeof info.req.headers.origin === 'string' ? info.req.headers.origin : undefined;
+      if (origin && !isAllowedOrigin(origin, info.req)) {
+        done(false, 403, 'Forbidden');
+        return;
+      }
+      verifyTeamRequestAuth(info.req)
+        .then((auth) => {
+          if (!auth) {
+            done(false, 401, 'Unauthorized');
+            return;
+          }
+          wsAuthByRequest.set(info.req, auth);
+          done(true);
+        })
+        .catch(() => {
+          done(false, 401, 'Unauthorized');
+        });
+    },
+  });
 
   const clients = new Map<WebSocket, OnlinePresenceUser>();
+  const socketDbClients = new Map<WebSocket, SupabaseClient | null>();
 
   const getOnlineUsers = (): OnlinePresenceUser[] => {
     const unique = new Map<string, OnlinePresenceUser>();
@@ -3486,15 +3614,22 @@ async function startServer(): Promise<void> {
     });
   };
 
-  wss.on('connection', (socket: WebSocket) => {
+  wss.on('connection', (socket: WebSocket, req: http.IncomingMessage) => {
+    const auth = wsAuthByRequest.get(req);
+    if (!auth) {
+      socket.close(1008, 'Unauthorized');
+      return;
+    }
+
     const defaultClient: OnlinePresenceUser = {
       clientId: makeId('cli'),
-      userName: 'IT Tech',
-      role: 'TRISTELLAR IT',
+      userName: auth.label,
+      role: auth.role,
     };
     clients.set(socket, defaultClient);
+    socketDbClients.set(socket, auth.dbClient);
 
-    // Send authoritative state immediately upon WebSocket connect
+    // Send authoritative state only after successful authentication
     socket.send(
       JSON.stringify({
         type: 'team:init',
@@ -3572,8 +3707,9 @@ async function startServer(): Promise<void> {
 
           store.messages = [...store.messages, created].slice(-400);
           saveStore(store);
-          if (serverSupabase) {
-            serverSupabase
+          const wsDb = socketDbClients.get(socket);
+          if (wsDb) {
+            wsDb
               .from('team_chat_messages')
               .upsert(
                 {
@@ -3601,8 +3737,9 @@ async function startServer(): Promise<void> {
           store.messages = store.messages.filter((m) => m.id !== id);
           if (store.messages.length !== prevLen) {
             saveStore(store);
-            if (serverSupabase) {
-              serverSupabase
+            const wsDb = socketDbClients.get(socket);
+            if (wsDb) {
+              wsDb
                 .from('team_chat_messages')
                 .delete()
                 .eq('id', id)
@@ -3656,8 +3793,9 @@ async function startServer(): Promise<void> {
             store.notes = [upserted, ...store.notes];
           }
           saveStore(store);
-          if (serverSupabase) {
-            serverSupabase
+          const wsDb = socketDbClients.get(socket);
+          if (wsDb) {
+            wsDb
               .from('it_notes')
               .upsert(
                 {
@@ -3687,8 +3825,9 @@ async function startServer(): Promise<void> {
           store.notes = store.notes.filter((n) => n.id !== id);
           if (store.notes.length !== prevLen) {
             saveStore(store);
-            if (serverSupabase) {
-              serverSupabase
+            const wsDb = socketDbClients.get(socket);
+            if (wsDb) {
+              wsDb
                 .from('it_notes')
                 .delete()
                 .eq('id', id)
@@ -3704,22 +3843,22 @@ async function startServer(): Promise<void> {
 
     socket.on('close', () => {
       clients.delete(socket);
+      socketDbClients.delete(socket);
       broadcastPresence();
     });
   });
 
   // REST Endpoints
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({
-      ok: true,
-      onlineCount: getOnlineUsers().length,
-      messagesCount: store.messages.length,
-      notesCount: store.notes.length,
-    });
+    res.json({ ok: true });
   });
 
-  app.get('/api/team/state', (_req: Request, res: Response) => {
-    res.json({
+  app.get('/api/team/state', async (req: Request, res: Response) => {
+    const auth = await verifyTeamRequestAuth(req);
+    if (!auth) {
+      return res.status(401).json({ error: 'Unauthorized: sign in to CMMS first.' });
+    }
+    return res.json({
       messages: store.messages,
       notes: store.notes,
       onlineUsers: getOnlineUsers(),
@@ -4927,11 +5066,39 @@ async function startServer(): Promise<void> {
       const timeout = setTimeout(() => fetchCtrl.abort(), 12_000);
       let csvText = '';
       try {
-        const sheetRes = await fetch(exportUrl, {
-          method: 'GET',
-          signal: fetchCtrl.signal,
-          redirect: 'follow',
-        });
+        const isAllowedGoogleSheetHost = (hostname: string): boolean => {
+          const h = hostname.toLowerCase();
+          return h === 'docs.google.com' || h.endsWith('.googleusercontent.com');
+        };
+        let nextUrl = exportUrl;
+        let sheetRes: globalThis.Response | null = null;
+        for (let hop = 0; hop < 5; hop++) {
+          const candidate = new URL(nextUrl);
+          if (candidate.protocol !== 'https:' || !isAllowedGoogleSheetHost(candidate.hostname)) {
+            return res.status(422).json({
+              error:
+                'Google Sheet redirected outside allowed Google domains. Make sure the sheet is shared as "Anyone with the link (Viewer)" or use Google Apps Script live push.',
+            });
+          }
+          const resp = await fetch(candidate.toString(), {
+            method: 'GET',
+            signal: fetchCtrl.signal,
+            redirect: 'manual',
+          });
+          if (resp.status >= 300 && resp.status < 400) {
+            const location = resp.headers.get('location');
+            if (!location) {
+              return res.status(422).json({ error: 'Google Sheet returned an invalid redirect.' });
+            }
+            nextUrl = new URL(location, candidate).toString();
+            continue;
+          }
+          sheetRes = resp;
+          break;
+        }
+        if (!sheetRes) {
+          return res.status(422).json({ error: 'Too many redirects while fetching Google Sheet.' });
+        }
         if (!sheetRes.ok) {
           return res.status(422).json({
             error: `Google Sheet returned HTTP ${sheetRes.status}. Make sure the sheet is shared as "Anyone with the link" or "Published to web", or use Google Apps Script live push instead.`,
@@ -4975,7 +5142,9 @@ async function startServer(): Promise<void> {
         syncedAt: new Date().toISOString(),
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to pull Google Sheet CSV.';
+      const msg = redactSecretTokens(
+        err instanceof Error ? err.message : 'Failed to pull Google Sheet CSV.'
+      );
       return res.status(400).json({ error: msg });
     }
   });
@@ -5008,6 +5177,12 @@ async function startServer(): Promise<void> {
       ['/ticket-submit', '/TRISTELLAR-IT/ticket-submit'],
       (_req: Request, res: Response) => {
         res.sendFile(path.join(distDir, 'ticket-submit.html'));
+      }
+    );
+    app.get(
+      ['/calendar', '/TRISTELLAR-IT/calendar'],
+      (_req: Request, res: Response) => {
+        res.sendFile(path.join(distDir, 'calendar.html'));
       }
     );
     app.get('*', (_req: Request, res: Response) => {

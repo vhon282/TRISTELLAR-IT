@@ -823,7 +823,38 @@ Deno.serve(async (req: Request) => {
           400
         );
       }
-      const sheetRes = await fetch(exportUrl, { method: 'GET', redirect: 'follow' });
+      const isAllowedGoogleSheetHost = (hostname: string): boolean => {
+        const h = hostname.toLowerCase();
+        return h === 'docs.google.com' || h.endsWith('.googleusercontent.com');
+      };
+      let nextUrl = exportUrl;
+      let sheetRes: Response | null = null;
+      for (let hop = 0; hop < 5; hop++) {
+        const candidate = new URL(nextUrl);
+        if (candidate.protocol !== 'https:' || !isAllowedGoogleSheetHost(candidate.hostname)) {
+          return jsonResponse(
+            {
+              error:
+                'Google Sheet redirected outside allowed Google domains. Set sharing to "Anyone with the link (Viewer)" or use Google Apps Script live push.',
+            },
+            422
+          );
+        }
+        const resp = await fetch(candidate.toString(), { method: 'GET', redirect: 'manual' });
+        if (resp.status >= 300 && resp.status < 400) {
+          const location = resp.headers.get('location');
+          if (!location) {
+            return jsonResponse({ error: 'Google Sheet returned an invalid redirect.' }, 422);
+          }
+          nextUrl = new URL(location, candidate).toString();
+          continue;
+        }
+        sheetRes = resp;
+        break;
+      }
+      if (!sheetRes) {
+        return jsonResponse({ error: 'Too many redirects while fetching Google Sheet.' }, 422);
+      }
       if (!sheetRes.ok) {
         return jsonResponse(
           {
@@ -834,6 +865,9 @@ Deno.serve(async (req: Request) => {
       }
       const ct = (sheetRes.headers.get('content-type') || '').toLowerCase();
       csvText = await sheetRes.text();
+      if (csvText.length > 5 * 1024 * 1024) {
+        return jsonResponse({ error: 'Google Sheet CSV exceeds 5MB sync limit.' }, 413);
+      }
       if (
         ct.includes('text/html') ||
         csvText.trimStart().toLowerCase().startsWith('<!doctype html') ||

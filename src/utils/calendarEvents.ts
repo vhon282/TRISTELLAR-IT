@@ -295,25 +295,62 @@ export function buildUnifiedCalendarEvents(
   const events: UnifiedCalendarEvent[] = [];
   const pmAssetDateKeys = new Set<string>();
 
-  // 1. Preventive Maintenance Work Orders
+  // 1. Preventive Maintenance Work Orders (supports single-day and multi-day branch ranges)
   const pmTasks = maintenanceTasksOverride ?? db.maintenanceTasks ?? [];
   for (const task of pmTasks) {
     const actualIso = normalizeToIsoDate(task.actualDate);
     const schedIso = normalizeToIsoDate(task.scheduledDate);
-    const date = actualIso || schedIso;
-    if (!date) continue;
-
-    if (task.assetId) pmAssetDateKeys.add(`${task.assetId}|${date}`);
-    if (task.assetCode) pmAssetDateKeys.add(`${task.assetCode.toLowerCase()}|${date}`);
+    const endIso = normalizeToIsoDate(task.endDate);
+    const startDate = actualIso || schedIso;
+    if (!startDate) continue;
 
     const isDone = task.status === 'Done';
+    const isRange = Boolean(!actualIso && schedIso && endIso && endIso > schedIso);
+    const displayTitle =
+      task.assetCode === 'BRANCH-PM'
+        ? `${task.branchLocation} Branch PM`
+        : `${task.assetCode} · ${task.equipmentName}`;
+
+    if (isRange && schedIso && endIso) {
+      const [sy, sm, sd] = schedIso.split('-').map(Number);
+      const [ey, em, ed] = endIso.split('-').map(Number);
+      const cursor = new Date(sy, sm - 1, sd);
+      const endObj = new Date(ey, em - 1, ed);
+      const dates: string[] = [];
+      const MAX_SPAN_DAYS = 62;
+      while (cursor <= endObj && dates.length < MAX_SPAN_DAYS) {
+        dates.push(getLocalIsoDate(cursor));
+        cursor.setDate(cursor.getDate() + 1);
+      }
+      const totalDays = dates.length;
+      dates.forEach((d, idx) => {
+        if (task.assetId) pmAssetDateKeys.add(`${task.assetId}|${d}`);
+        if (task.assetCode) pmAssetDateKeys.add(`${task.assetCode.toLowerCase()}|${d}`);
+        events.push({
+          id: `pm-${task.id}-${d}`,
+          date: d,
+          category: isDone ? 'pm_done' : 'pm_pending',
+          title: displayTitle,
+          subtitle: `${schedIso} → ${endIso} (Day ${idx + 1} of ${totalDays}) · ${task.technician} · ${task.branchLocation}`,
+          badgeText: `D${idx + 1}/${totalDays}`,
+          searchHaystack: `${task.assetCode} ${task.equipmentName} ${task.branchLocation} ${task.technician} ${task.seqNumber ?? ''} ${task.incharge ?? ''} ${task.remarks} ${schedIso} ${endIso}`.toLowerCase(),
+          targetModule: 'maintenance',
+          pmTask: task,
+        });
+      });
+      continue;
+    }
+
+    if (task.assetId) pmAssetDateKeys.add(`${task.assetId}|${startDate}`);
+    if (task.assetCode) pmAssetDateKeys.add(`${task.assetCode.toLowerCase()}|${startDate}`);
+
     events.push({
       id: `pm-${task.id}`,
-      date,
+      date: startDate,
       category: isDone ? 'pm_done' : 'pm_pending',
-      title: `${task.assetCode} · ${task.equipmentName}`,
+      title: displayTitle,
       subtitle: `${task.quarter} ${task.year} · ${task.technician} · ${task.branchLocation}`,
-      badgeText: task.quarter,
+      badgeText: task.assetCode === 'BRANCH-PM' ? 'BRANCH' : task.quarter,
       searchHaystack: `${task.assetCode} ${task.equipmentName} ${task.branchLocation} ${task.technician} ${task.seqNumber ?? ''} ${task.incharge ?? ''} ${task.remarks}`.toLowerCase(),
       targetModule: 'maintenance',
       pmTask: task,

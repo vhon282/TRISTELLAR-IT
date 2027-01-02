@@ -5,6 +5,7 @@ import {
   OperationalStatus,
 } from '../types/cmms';
 import { matchHardwarePhotoLocally } from '../utils/assetPhotos';
+import { classifyAssetCategory } from '../utils/assetCategorizer';
 
 type ConchuSheetStatus = 'deployed' | 'available' | 'Defective';
 
@@ -60,7 +61,17 @@ function buildConchuAsset(row: ConchuRawRow): Asset {
     equipmentName: row.equipmentName,
     assetCode: row.assetCode,
     serialNumber: row.serialNumber || 'N/A',
-    category: row.category,
+    category: classifyAssetCategory(
+      {
+        equipmentName: row.equipmentName,
+        assetCode: row.assetCode,
+        brand: row.brand || 'N/A',
+        model: row.model || 'N/A',
+        specification: row.specification,
+        category: row.category,
+      },
+      row.category
+    ).category,
     brand: row.brand || 'N/A',
     model: row.model || 'N/A',
     specification: row.specification,
@@ -684,7 +695,16 @@ function buildTopologyAsset(node: TopologyRawNode): Asset {
     equipmentName: node.equipmentName,
     assetCode: node.assetCode,
     serialNumber: node.serialNumber || 'N/A',
-    category: 'Peripherals',
+    category: classifyAssetCategory(
+      {
+        equipmentName: node.equipmentName,
+        assetCode: node.assetCode,
+        brand: node.brand,
+        model: node.model,
+        specification: node.specification,
+      },
+      'Networking'
+    ).category,
     brand: node.brand,
     model: node.model,
     specification: node.specification,

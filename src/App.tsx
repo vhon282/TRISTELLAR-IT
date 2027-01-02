@@ -22,6 +22,7 @@ import {
   CalendarDays,
   FileSpreadsheet,
   ExternalLink,
+  KeyRound,
 } from 'lucide-react';
 import {
   ActiveModule,
@@ -29,8 +30,12 @@ import {
   AnyDeskEntry,
   Asset,
   AssetBundle,
+  AssetCategory,
+  AuditSession,
   CmmsDatabase,
   CmmsDelta,
+  ConsumableItem,
+  CustodyEvent,
   DeltaStatus,
   DisposalKeepItem,
   GlobalSearchResult,
@@ -42,6 +47,7 @@ import {
   MonitorState,
   OnlinePresenceUser,
   RadioEntry,
+  SoftwareLicense,
   SparePartRequest,
   TeamChatMessage,
   WifiAuthorizedDevice,
@@ -72,6 +78,8 @@ import {
   applyDefaultPhotoMatchesToAssets,
   matchHardwarePhotoLocally,
 } from './utils/assetPhotos';
+import { applyAutoTrashToDisposalItems } from './utils/itamHelpers';
+import { classifyAssetCategory } from './utils/assetCategorizer';
 import { resolveAssetPhotosViaApi } from './services/assetPhotoLookup';
 import {
   loadThemePreference,
@@ -98,7 +106,9 @@ import {
 import { TeamNotesModule } from './components/modules/TeamNotesModule';
 import { HelpdeskReportModule } from './components/modules/HelpdeskReportModule';
 import { OperationsCalendarModule } from './components/modules/OperationsCalendarModule';
+import { LicensesConsumablesModule } from './components/modules/LicensesConsumablesModule';
 import { BackupRestoreModal } from './components/modals/BackupRestoreModal';
+import { CheckoutSubmission } from './components/modals/CheckoutHandoverModal';
 import { DeltaAlertModal } from './components/modals/DeltaAlertModal';
 import { GoogleSheetLinkModal } from './components/modals/GoogleSheetLinkModal';
 import { GoogleSheetAutoSyncModal } from './components/modals/GoogleSheetAutoSyncModal';
@@ -178,6 +188,7 @@ const VALID_ACTIVE_MODULES: ReadonlySet<ActiveModule> = new Set([
   'maintenance',
   'calendar',
   'parts',
+  'licenses',
   'comms',
   'helpdesk',
   'team',
@@ -223,6 +234,11 @@ const NAV_ITEMS: NavItem[] = [
     icon: <PackageSearch className="w-4 h-4 shrink-0" />,
   },
   {
+    id: 'licenses',
+    label: 'Licenses & Supplies',
+    icon: <KeyRound className="w-4 h-4 shrink-0" />,
+  },
+  {
     id: 'comms',
     label: 'IT Comms Hub',
     icon: <RadioTower className="w-4 h-4 shrink-0" />,
@@ -252,11 +268,17 @@ export default function App() {
   );
   const [commsSubTab, setCommsSubTab] = useState<CommsSubTab>('anydesk');
   const [assetViewMode, setAssetViewMode] = useState<
-    'inventory' | 'schedule' | 'bundles'
+    'inventory' | 'schedule' | 'bundles' | 'audit'
   >('inventory');
   const [assetBranchJump, setAssetBranchJump] = useState<string>('ALL');
   const [pmSearchJump, setPmSearchJump] = useState<string>('');
   const [pmPresetScheduleDate, setPmPresetScheduleDate] = useState<string | null>(null);
+  const [requestedNewTicket, setRequestedNewTicket] = useState<{
+    branchLocation?: string;
+    description?: string;
+    department?: string;
+    nonce: number;
+  } | null>(null);
 
   const [globalQuery, setGlobalQuery] = useState('');
   const [searchFocused, setSearchFocused] = useState(false);
@@ -383,9 +405,10 @@ export default function App() {
   const WIFI_VOUCHER_SEED_KEY = 'tristellar_wifi_vouchers_seeded_v5';
   const DISPOSAL_MOUSE_BATCH_SEED_KEY = 'tristellar_disposal_mouse_batch_v2';
   const CONCHU_TOPOLOGY_SYNC_KEY = 'tristellar_conchu_topology_assets_v2';
-  const ASSET_INVENTORY_SYNC_KEY = 'tristellar_asset_inventory_e79f7d87_v1';
-  const ANYDESK_DIRECTORY_SYNC_KEY = 'tristellar_anydesk_roster_v1';
-  const ASSET_PHOTO_HYDRATE_KEY = 'tristellar_asset_photos_v1';
+  const ASSET_INVENTORY_SYNC_KEY = 'tristellar_asset_inventory_e79f7d87_v2';
+  const ANYDESK_DIRECTORY_SYNC_KEY = 'tristellar_anydesk_roster_v3';
+  const ASSET_PHOTO_HYDRATE_KEY = 'tristellar_asset_photos_v2';
+  const ASSET_SMART_CATEGORY_KEY = 'tristellar_smart_categories_v1';
 
   const handleReloadInitialVouchers = async () => {
     setReloadingVouchers(true);
@@ -690,6 +713,18 @@ export default function App() {
           }
         }
 
+        // Auto-move any Defective disposal items aged >= 3 months (90 days) to Trash / Disposed
+        if (!cancelled) {
+          updateDb((prev) => {
+            const auto = applyAutoTrashToDisposalItems(prev.disposalItems || []);
+            if (!auto.changed) return prev;
+            return {
+              ...prev,
+              disposalItems: auto.items,
+            };
+          });
+        }
+
         // One-time idempotent cross-reference update & insert for Conchu (Cattaleya Building) + Network Topology assets
         let alreadySyncedConchuTopology = false;
         try {
@@ -775,20 +810,39 @@ export default function App() {
             for (const incoming of DEFAULT_ANYDESK_ENTRIES) {
               const key = incoming.anydeskId.trim().toLowerCase();
               const existingIdx = byKey.get(key);
-              if (existingIdx !== undefined) {
-                nextEntries[existingIdx] = {
-                  ...nextEntries[existingIdx],
-                  ...incoming,
-                  id: nextEntries[existingIdx].id,
-                };
-              } else {
+              if (existingIdx === undefined) {
                 byKey.set(key, nextEntries.length);
                 nextEntries.push(incoming);
               }
             }
+            const kioskIds = new Set([
+              '1964929791',
+              '1269461266',
+              '1418031561',
+              '1202392938',
+            ]);
+            const kioskEntries: AnyDeskEntry[] = [];
+            const otherEntries: AnyDeskEntry[] = [];
+            for (const entry of nextEntries) {
+              if (kioskIds.has(entry.anydeskId.trim().toLowerCase())) {
+                kioskEntries.push({
+                  ...entry,
+                  categoryStatus: 'Favorite',
+                  isFavorite: true,
+                });
+              } else {
+                otherEntries.push(entry);
+              }
+            }
+            kioskEntries.sort((a, b) =>
+              a.serverOrPcName.localeCompare(b.serverOrPcName, undefined, {
+                numeric: true,
+                sensitivity: 'base',
+              })
+            );
             return {
               ...prev,
-              anydeskEntries: nextEntries,
+              anydeskEntries: [...kioskEntries, ...otherEntries],
             };
           });
           try {
@@ -866,6 +920,33 @@ export default function App() {
             } catch {
               // ignore
             }
+          }
+        }
+
+        // One-time idempotent smart categorization pass across all existing assets
+        let alreadyCategorized = false;
+        try {
+          alreadyCategorized =
+            window.localStorage.getItem(ASSET_SMART_CATEGORY_KEY) === '1';
+        } catch {
+          alreadyCategorized = false;
+        }
+        if (!alreadyCategorized && !cancelled) {
+          updateDb((prev) => {
+            let changed = false;
+            const nextAssets = prev.assets.map((asset) => {
+              const nextCat = classifyAssetCategory(asset).category;
+              if (nextCat === asset.category) return asset;
+              changed = true;
+              return { ...asset, category: nextCat };
+            });
+            if (!changed) return prev;
+            return { ...prev, assets: nextAssets };
+          });
+          try {
+            window.localStorage.setItem(ASSET_SMART_CATEGORY_KEY, '1');
+          } catch {
+            // ignore
           }
         }
       })
@@ -1642,6 +1723,104 @@ export default function App() {
     });
   };
 
+  const handleBatchUpdateAssetCategories = (updates: Record<string, AssetCategory>) => {
+    updateDb((prev) => {
+      let changed = false;
+      const nextAssets = prev.assets.map((asset) => {
+        const nextCat = updates[asset.id];
+        if (!nextCat || asset.category === nextCat) return asset;
+        changed = true;
+        return { ...asset, category: nextCat };
+      });
+      if (!changed) return prev;
+      return {
+        ...prev,
+        assets: nextAssets,
+      };
+    });
+  };
+
+  const handleBatchUpdateAssets = (
+    assetIds: string[],
+    patch: Partial<Pick<Asset, 'category' | 'condition' | 'operationalStatus' | 'assignedTo'>>
+  ) => {
+    if (assetIds.length === 0 || Object.keys(patch).length === 0) return;
+    const idSet = new Set(assetIds);
+    updateDb((prev) => {
+      let changed = false;
+      const nextAssets = prev.assets.map((asset) => {
+        if (!idSet.has(asset.id)) return asset;
+        changed = true;
+        return {
+          ...asset,
+          ...(patch.category !== undefined ? { category: patch.category } : {}),
+          ...(patch.condition !== undefined ? { condition: patch.condition } : {}),
+          ...(patch.operationalStatus !== undefined
+            ? { operationalStatus: patch.operationalStatus }
+            : {}),
+          ...(patch.assignedTo !== undefined ? { assignedTo: patch.assignedTo } : {}),
+        };
+      });
+      if (!changed) return prev;
+      return {
+        ...prev,
+        assets: nextAssets,
+      };
+    });
+  };
+
+  const handleBatchTransferAssets = (
+    assetIds: string[],
+    payload: {
+      toBranch: string;
+      assignedTo?: string;
+      department?: string;
+      notes?: string;
+      signatureDataUrl?: string;
+    }
+  ) => {
+    if (assetIds.length === 0 || !payload.toBranch.trim()) return;
+    const idSet = new Set(assetIds);
+    const nowIso = new Date().toISOString();
+    const operatorLabel = authUser?.displayName || 'IT Operator';
+    updateDb((prev) => {
+      let changed = false;
+      const nextAssets = prev.assets.map((asset) => {
+        if (!idSet.has(asset.id)) return asset;
+        changed = true;
+        const nextAssignee =
+          payload.assignedTo !== undefined && payload.assignedTo.trim()
+            ? payload.assignedTo.trim()
+            : asset.assignedTo;
+        const event: CustodyEvent = {
+          id: generateUid('cst'),
+          action: 'transfer',
+          assignedTo: nextAssignee || 'Branch Stock',
+          department: payload.department?.trim() || '',
+          notes: payload.notes?.trim() || undefined,
+          signatureDataUrl: payload.signatureDataUrl,
+          operatorName: operatorLabel,
+          timestamp: nowIso,
+          fromBranch: asset.branchLocation,
+          toBranch: payload.toBranch.trim(),
+        };
+        return {
+          ...asset,
+          branchLocation: payload.toBranch.trim(),
+          ...(payload.assignedTo !== undefined && payload.assignedTo.trim()
+            ? { assignedTo: payload.assignedTo.trim() }
+            : {}),
+          custodyHistory: [...(asset.custodyHistory || []), event],
+        };
+      });
+      if (!changed) return prev;
+      return {
+        ...prev,
+        assets: nextAssets,
+      };
+    });
+  };
+
   const handleDeleteAsset = (assetId: string) => {
     updateDb((prev) => ({
       ...prev,
@@ -1935,6 +2114,113 @@ export default function App() {
     updateDb((prev) => ({
       ...prev,
       assetBundles: (prev.assetBundles || []).filter((b) => b.id !== bundleId),
+    }));
+  };
+
+  const handleCheckoutAsset = (asset: Asset, submission: CheckoutSubmission) => {
+    const isCheckout = submission.action === 'checkout';
+    updateDb((prev) => ({
+      ...prev,
+      assets: prev.assets.map((a) => {
+        if (a.id !== asset.id) return a;
+        const nextHistory = [...(a.custodyHistory || []), submission.event];
+        return {
+          ...a,
+          custodyStatus: isCheckout ? 'checked_out' : 'available',
+          checkedOutTo: isCheckout ? submission.assignedTo : undefined,
+          checkedOutDepartment: isCheckout ? submission.department : undefined,
+          checkedOutAt: isCheckout ? submission.event.timestamp : undefined,
+          expectedReturnDate: isCheckout ? submission.expectedReturnDate || undefined : undefined,
+          checkoutNotes: isCheckout ? submission.notes || undefined : undefined,
+          checkoutSignature: isCheckout ? submission.signatureDataUrl : undefined,
+          assignedTo: isCheckout ? submission.assignedTo : a.assignedTo,
+          custodyHistory: nextHistory,
+        };
+      }),
+    }));
+  };
+
+  const handleCheckoutBundle = (bundle: AssetBundle, submission: CheckoutSubmission) => {
+    const isCheckout = submission.action === 'checkout';
+    const linkedIds = new Set((bundle.registryAssets || []).map((r) => r.assetId));
+    const linkedCodes = new Set(
+      (bundle.registryAssets || []).map((r) => (r.assetCode || '').toLowerCase()).filter(Boolean)
+    );
+    updateDb((prev) => ({
+      ...prev,
+      assetBundles: (prev.assetBundles || []).map((b) => {
+        if (b.id !== bundle.id) return b;
+        return {
+          ...b,
+          assigneeName: isCheckout ? submission.assignedTo : b.assigneeName,
+          department: isCheckout && submission.department ? submission.department : b.department,
+          custodyStatus: isCheckout ? 'checked_out' : 'available',
+          checkedOutAt: isCheckout ? submission.event.timestamp : undefined,
+          expectedReturnDate: isCheckout ? submission.expectedReturnDate || undefined : undefined,
+          checkoutNotes: isCheckout ? submission.notes || undefined : undefined,
+          checkoutSignature: isCheckout ? submission.signatureDataUrl : undefined,
+          custodyHistory: [...(b.custodyHistory || []), submission.event],
+          updatedAt: submission.event.timestamp,
+        };
+      }),
+      assets: prev.assets.map((a) => {
+        const matches =
+          linkedIds.has(a.id) ||
+          (a.assetCode && linkedCodes.has(a.assetCode.toLowerCase()));
+        if (!matches) return a;
+        const itemEvent = {
+          ...submission.event,
+          id: `${submission.event.id}-${a.id}`,
+          bundleCode: bundle.bundleCode,
+        };
+        return {
+          ...a,
+          custodyStatus: isCheckout ? 'checked_out' : 'available',
+          checkedOutTo: isCheckout ? submission.assignedTo : undefined,
+          checkedOutDepartment: isCheckout ? submission.department : undefined,
+          checkedOutAt: isCheckout ? submission.event.timestamp : undefined,
+          expectedReturnDate: isCheckout ? submission.expectedReturnDate || undefined : undefined,
+          checkoutNotes: isCheckout ? submission.notes || undefined : undefined,
+          checkoutSignature: isCheckout ? submission.signatureDataUrl : undefined,
+          assignedTo: isCheckout ? submission.assignedTo : a.assignedTo,
+          custodyHistory: [...(a.custodyHistory || []), itemEvent],
+        };
+      }),
+    }));
+  };
+
+  const handleSaveAuditSession = (session: AuditSession) => {
+    updateDb((prev) => ({
+      ...prev,
+      auditSessions: upsertById(prev.auditSessions || [], session),
+    }));
+  };
+
+  const handleSaveLicense = (item: SoftwareLicense) => {
+    updateDb((prev) => ({
+      ...prev,
+      softwareLicenses: upsertById(prev.softwareLicenses || [], item),
+    }));
+  };
+
+  const handleDeleteLicense = (id: string) => {
+    updateDb((prev) => ({
+      ...prev,
+      softwareLicenses: (prev.softwareLicenses || []).filter((l) => l.id !== id),
+    }));
+  };
+
+  const handleSaveConsumable = (item: ConsumableItem) => {
+    updateDb((prev) => ({
+      ...prev,
+      consumables: upsertById(prev.consumables || [], item),
+    }));
+  };
+
+  const handleDeleteConsumable = (id: string) => {
+    updateDb((prev) => ({
+      ...prev,
+      consumables: (prev.consumables || []).filter((c) => c.id !== id),
     }));
   };
 
@@ -2453,11 +2739,127 @@ export default function App() {
                   initialBranchFilter={assetBranchJump}
                   initialViewMode={assetViewMode}
                   onViewModeChange={setAssetViewMode}
+                  auditSessions={db.auditSessions || []}
+                  operatorName={authUser?.displayName || 'IT Operator'}
+                  onSaveAuditSession={handleSaveAuditSession}
+                  onCheckoutAsset={handleCheckoutAsset}
+                  onCheckoutBundle={handleCheckoutBundle}
+                  onLogTicketForAsset={(asset) => {
+                    setRequestedNewTicket({
+                      branchLocation: asset.branchLocation,
+                      description: `Repair / Issue for [${asset.assetCode}] ${asset.equipmentName}${asset.serialNumber ? ` (SN: ${asset.serialNumber})` : ''}`,
+                      department: asset.checkedOutDepartment || 'OPERATION',
+                      nonce: Date.now(),
+                    });
+                    setActiveModule('helpdesk');
+                  }}
+                  disposalItems={db.disposalItems}
+                  onSendAssetToDisposal={(asset) => {
+                    const today = new Date().toISOString().slice(0, 10);
+                    const normTag = (asset.assetCode || '').replace(/\s+/g, '').toUpperCase();
+                    updateDb((prev) => {
+                      const idx = prev.disposalItems.findIndex(
+                        (d) => normTag && (d.assetTag || '').replace(/\s+/g, '').toUpperCase() === normTag
+                      );
+                      if (idx >= 0) {
+                        const next = [...prev.disposalItems];
+                        next[idx] = {
+                          ...next[idx],
+                          status: 'For Disposal',
+                          defectiveSince: next[idx].defectiveSince || today,
+                        };
+                        return { ...prev, disposalItems: next };
+                      }
+                      const newEntry: DisposalKeepItem = {
+                        id: generateUid('dk'),
+                        model: asset.model || asset.equipmentName,
+                        brand: asset.brand || '',
+                        status: 'For Disposal',
+                        fromBranch: asset.branchLocation || 'Main',
+                        assetTag: asset.assetCode || '',
+                        turnoverDate: today,
+                        department: asset.checkedOutDepartment || 'IT',
+                        equipmentType: asset.category || 'Equipment',
+                        endBranch: 'Main Warehouse',
+                        assortedItem: asset.specification || asset.notes || '',
+                        qty: 1,
+                        area: asset.assignedTo || 'Asset Registry',
+                        defectiveSince: today,
+                      };
+                      return {
+                        ...prev,
+                        disposalItems: [newEntry, ...prev.disposalItems],
+                      };
+                    });
+                  }}
+                  onMoveAssetToTrash={(asset) => {
+                    const today = new Date().toISOString().slice(0, 10);
+                    const nowIso = new Date().toISOString();
+                    const normTag = (asset.assetCode || '').replace(/\s+/g, '').toUpperCase();
+                    updateDb((prev) => {
+                      const idx = prev.disposalItems.findIndex(
+                        (d) => normTag && (d.assetTag || '').replace(/\s+/g, '').toUpperCase() === normTag
+                      );
+                      let nextDisposals: DisposalKeepItem[];
+                      if (idx >= 0) {
+                        nextDisposals = [...prev.disposalItems];
+                        nextDisposals[idx] = {
+                          ...nextDisposals[idx],
+                          status: 'Disposed',
+                          isUnrepairable: true,
+                          autoTrashed: false,
+                          trashedAt: nowIso,
+                          trashReason: 'Condition BAD & Operational Status DOWN (Trashed from Asset Registry)',
+                        };
+                      } else {
+                        const newEntry: DisposalKeepItem = {
+                          id: generateUid('dk'),
+                          model: asset.model || asset.equipmentName,
+                          brand: asset.brand || '',
+                          status: 'Disposed',
+                          fromBranch: asset.branchLocation || 'Main',
+                          assetTag: asset.assetCode || '',
+                          turnoverDate: today,
+                          department: asset.checkedOutDepartment || 'IT',
+                          equipmentType: asset.category || 'Equipment',
+                          endBranch: 'Main Warehouse',
+                          assortedItem: asset.specification || asset.notes || '',
+                          qty: 1,
+                          area: asset.assignedTo || 'Asset Registry',
+                          isUnrepairable: true,
+                          defectiveSince: today,
+                          trashedAt: nowIso,
+                          trashReason: 'Condition BAD & Operational Status DOWN (Trashed from Asset Registry)',
+                          autoTrashed: false,
+                        };
+                        nextDisposals = [newEntry, ...prev.disposalItems];
+                      }
+                      const nextAssets = prev.assets.map((a) =>
+                        a.id === asset.id
+                          ? {
+                              ...a,
+                              operationalStatus: 'RETIRED' as const,
+                              notes: [a.notes, `Moved to Trash / Disposed on ${today}`]
+                                .filter(Boolean)
+                                .join(' · '),
+                            }
+                          : a
+                      );
+                      return {
+                        ...prev,
+                        assets: nextAssets,
+                        disposalItems: nextDisposals,
+                      };
+                    });
+                  }}
                   googleSheetLinks={db.googleSheetLinks || []}
                   onAddSheetLink={handleOpenAddSheetLink}
                   onEditSheetLink={handleOpenEditSheetLink}
                   onSaveAsset={handleSaveAsset}
                   onBatchUpdateAssetPhotos={handleBatchUpdateAssetPhotos}
+                  onBatchUpdateAssetCategories={handleBatchUpdateAssetCategories}
+                  onBatchUpdateAssets={handleBatchUpdateAssets}
+                  onBatchTransferAssets={handleBatchTransferAssets}
                   onDeleteAsset={handleDeleteAsset}
                   onSaveBundle={handleSaveBundle}
                   onDeleteBundle={handleDeleteBundle}
@@ -2513,6 +2915,7 @@ export default function App() {
                     setPmPresetScheduleDate(dateStr);
                     setActiveModule('maintenance');
                   }}
+                  onSaveMaintenanceTask={(task) => handleSaveMaintenanceTask(task, false)}
                 />
               )}
 
@@ -2556,6 +2959,27 @@ export default function App() {
                       disposalItems: [...items, ...prev.disposalItems],
                     }))
                   }
+                  onRunAutoTrash={() => {
+                    const auto = applyAutoTrashToDisposalItems(db.disposalItems || []);
+                    if (auto.changed) {
+                      updateDb((prev) => {
+                        const next = applyAutoTrashToDisposalItems(prev.disposalItems || []);
+                        return next.changed ? { ...prev, disposalItems: next.items } : prev;
+                      });
+                    }
+                    return auto.autoTrashedCount;
+                  }}
+                />
+              )}
+
+              {activeModule === 'licenses' && (
+                <LicensesConsumablesModule
+                  licenses={db.softwareLicenses || []}
+                  consumables={db.consumables || []}
+                  onSaveLicense={handleSaveLicense}
+                  onDeleteLicense={handleDeleteLicense}
+                  onSaveConsumable={handleSaveConsumable}
+                  onDeleteConsumable={handleDeleteConsumable}
                 />
               )}
 
@@ -2674,6 +3098,7 @@ export default function App() {
                   }
                   onReloadInitialLog={handleReloadInitialHelpdeskLog}
                   reloadingLog={reloadingHelpdeskLog}
+                  requestedNewTicket={requestedNewTicket}
                 />
               )}
 

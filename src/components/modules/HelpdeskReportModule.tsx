@@ -65,6 +65,12 @@ interface HelpdeskReportModuleProps {
   onSaveTickets: (nextTickets: HelpdeskTicket[]) => void;
   onReloadInitialLog?: () => Promise<void>;
   reloadingLog?: boolean;
+  requestedNewTicket?: {
+    branchLocation?: string;
+    description?: string;
+    department?: string;
+    nonce: number;
+  } | null;
 }
 
 function summarizeYear(report: HelpdeskYearReport) {
@@ -239,8 +245,16 @@ export const HelpdeskReportModule: React.FC<HelpdeskReportModuleProps> = ({
   onSaveTickets,
   onReloadInitialLog,
   reloadingLog = false,
+  requestedNewTicket = null,
 }) => {
-  const [activeTab, setActiveTab] = useState<'summary' | 'tickets'>('summary');
+  const [activeTab, setActiveTab] = useState<'summary' | 'tickets'>(
+    requestedNewTicket ? 'tickets' : 'summary'
+  );
+  React.useEffect(() => {
+    if (requestedNewTicket) {
+      setActiveTab('tickets');
+    }
+  }, [requestedNewTicket]);
   const [requestedFilter, setRequestedFilter] = useState<{
     category?: string;
     branch?: string;
@@ -750,6 +764,7 @@ export const HelpdeskReportModule: React.FC<HelpdeskReportModuleProps> = ({
           onReloadInitialLog={onReloadInitialLog}
           reloadingLog={reloadingLog}
           requestedFilter={requestedFilter}
+          requestedNewTicket={requestedNewTicket}
         />
       ) : (
         <>

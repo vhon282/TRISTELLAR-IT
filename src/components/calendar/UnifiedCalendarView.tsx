@@ -26,6 +26,7 @@ interface UnifiedCalendarViewProps {
   externalSearchQuery?: string;
   showSearchInput?: boolean;
   onAssignPm?: (dateStr: string) => void;
+  onAddBranchPm?: (dateStr: string) => void;
   onSelectPmTask?: (task: MaintenanceTask) => void;
   onNavigateModule?: (module: ActiveModule, subTab?: string) => void;
 }
@@ -36,6 +37,7 @@ const MODULE_LABELS: Record<ActiveModule, string> = {
   assets: 'Asset Registry',
   maintenance: 'Preventive Maint.',
   parts: 'Parts & Disposal',
+  licenses: 'Licenses & Supplies',
   comms: 'IT Comms Hub',
   helpdesk: 'Helpdesk Report',
   team: 'Team Chat & Notes',
@@ -53,6 +55,7 @@ export const UnifiedCalendarView: React.FC<UnifiedCalendarViewProps> = ({
   externalSearchQuery = '',
   showSearchInput = false,
   onAssignPm,
+  onAddBranchPm,
   onSelectPmTask,
   onNavigateModule,
 }) => {
@@ -507,23 +510,41 @@ export const UnifiedCalendarView: React.FC<UnifiedCalendarViewProps> = ({
         maxWidthClass="max-w-2xl"
       >
         <div className="space-y-3">
-          {onAssignPm && inspectedDay && (
-            <div className="flex items-center justify-between gap-3 pb-2 border-b border-stone-200 dark:border-stone-800">
+          {(onAddBranchPm || onAssignPm) && inspectedDay && (
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-stone-200 dark:border-stone-800">
               <span className="text-xs text-stone-500 dark:text-stone-400">
                 Click any item to inspect or open its source module.
               </span>
-              <button
-                type="button"
-                onClick={() => {
-                  const target = inspectedDay;
-                  setInspectedDay(null);
-                  onAssignPm(target);
-                }}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-orange-600 text-white hover:bg-orange-700 transition-colors whitespace-nowrap shrink-0"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Assign PM Work Order</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                {onAddBranchPm && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = inspectedDay;
+                      setInspectedDay(null);
+                      onAddBranchPm(target);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-orange-300 dark:border-orange-800 bg-orange-50 dark:bg-orange-950/40 text-orange-700 dark:text-orange-300 hover:bg-orange-100 dark:hover:bg-orange-950/70 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Add Branch</span>
+                  </button>
+                )}
+                {onAssignPm && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = inspectedDay;
+                      setInspectedDay(null);
+                      onAssignPm(target);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-orange-600 text-white hover:bg-orange-700 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Assign PM Work Order</span>
+                  </button>
+                )}
+              </div>
             </div>
           )}
 

@@ -52,6 +52,12 @@ interface HelpdeskTicketLogPanelProps {
     search?: string;
     nonce: number;
   } | null;
+  requestedNewTicket?: {
+    branchLocation?: string;
+    description?: string;
+    department?: string;
+    nonce: number;
+  } | null;
 }
 
 const PAGE_SIZE = 25;
@@ -94,6 +100,7 @@ export const HelpdeskTicketLogPanel: React.FC<HelpdeskTicketLogPanelProps> = ({
   onReloadInitialLog,
   reloadingLog = false,
   requestedFilter = null,
+  requestedNewTicket = null,
 }) => {
   const [search, setSearch] = useState('');
   const [branchFilter, setBranchFilter] = useState('ALL');
@@ -314,6 +321,35 @@ export const HelpdeskTicketLogPanel: React.FC<HelpdeskTicketLogPanelProps> = ({
     });
     setFormOpen(true);
   };
+
+  const lastNewTicketNonceRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!requestedNewTicket || requestedNewTicket.nonce === lastNewTicketNonceRef.current) return;
+    lastNewTicketNonceRef.current = requestedNewTicket.nonce;
+    const maxNo = tickets.reduce((m, t) => Math.max(m, t.ticketNo || 0), 0);
+    const today = todayFormatted();
+    setEditingTicketId(null);
+    setFormState({
+      ticketNo: maxNo + 1,
+      date: today,
+      branchLocation: normalizeBranchLocation(requestedNewTicket.branchLocation || 'CONCHU WAREHOUSE'),
+      department: requestedNewTicket.department || 'OPERATION',
+      description: requestedNewTicket.description || '',
+      notedBy: '',
+      dateStart: today,
+      dateFinish: '',
+      attendedBy: 'VHON',
+      detailsOfNarration: requestedNewTicket.description || '',
+      solution: '',
+      classification: 'Hardware',
+      category: 'HARDWARE',
+      natureOfWork: 'Repair',
+      remarks: '',
+      status: 'ON-GOING',
+      cost: '',
+    });
+    setFormOpen(true);
+  }, [requestedNewTicket, tickets]);
 
   const openEditTicketModal = (t: HelpdeskTicket) => {
     setEditingTicketId(t.id);

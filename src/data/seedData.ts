@@ -8,9 +8,24 @@ import {
   MaintenanceChecklistItem,
 } from '../types/cmms';
 import { mergeConchuAndTopologyAssets } from './conchuTopologyAssets';
+import { classifyAssetCategory } from '../utils/assetCategorizer';
 
 export const BRANCHES = ['Conchu', 'Main', 'Bacoor', 'Amaya', 'Bulacan'] as const;
-export const CATEGORIES = ['Computer', 'Printer', 'Peripherals'] as const;
+export const CATEGORIES = [
+  'Computer',
+  'Laptop',
+  'Server',
+  'Printer',
+  'Monitor & Display',
+  'Networking',
+  'Power & UPS',
+  'Storage & Memory',
+  'Security & CCTV',
+  'Cables & Adapters',
+  'Peripherals',
+  'Tools',
+  'Consumables',
+] as const;
 export const TECHNICIANS = ['Mac', 'Francis', 'Vhon'] as const;
 export const QUARTERS = ['Q1', 'Q2', 'Q3', 'Q4'] as const;
 export const CONDITIONS = ['GOOD', 'FAIR', 'POOR', 'BAD'] as const;
@@ -202,6 +217,10 @@ export const DEFAULT_GOOGLE_SHEET_LINKS: GoogleSheetLink[] = [
 ];
 
 export const DEFAULT_ANYDESK_ENTRIES: AnyDeskEntry[] = [
+  { id: 'ad-38', anydeskId: '1964929791', serverOrPcName: 'kiosk1', branchDescription: 'Kiosk', categoryStatus: 'Favorite', isFavorite: true },
+  { id: 'ad-39', anydeskId: '1269461266', serverOrPcName: 'kiosk2', branchDescription: 'Kiosk', categoryStatus: 'Favorite', isFavorite: true },
+  { id: 'ad-40', anydeskId: '1418031561', serverOrPcName: 'kiosk3', branchDescription: 'Kiosk', categoryStatus: 'Favorite', isFavorite: true },
+  { id: 'ad-41', anydeskId: '1202392938', serverOrPcName: 'kiosk4', branchDescription: 'Kiosk', categoryStatus: 'Favorite', isFavorite: true },
   { id: 'ad-01', anydeskId: '1399219423', serverOrPcName: 'BIS main tanza server', branchDescription: 'Main (Tanza)', categoryStatus: 'Favorite', isFavorite: true },
   { id: 'ad-02', anydeskId: '314821418', serverOrPcName: 'GV server', branchDescription: 'Grainsville', categoryStatus: 'Favorite', isFavorite: true },
   { id: 'ad-03', anydeskId: '1856779544', serverOrPcName: 'BIS server / BIS server JACK', branchDescription: 'Jack Building', categoryStatus: 'Favorite', isFavorite: true },
@@ -688,7 +707,12 @@ const BASE_SEED_ASSETS: Asset[] = [
 export const SEED_DATABASE: CmmsDatabase = {
   version: 1,
   updatedAt: '2026-11-15T08:30:00.000Z',
-  assets: mergeConchuAndTopologyAssets(BASE_SEED_ASSETS).assets,
+  assets: mergeConchuAndTopologyAssets(
+    BASE_SEED_ASSETS.map((a) => ({
+      ...a,
+      category: classifyAssetCategory(a, a.category).category,
+    }))
+  ).assets,
   maintenanceTasks: [
     {
       id: 'pm-001',
@@ -1367,4 +1391,7 @@ export const SEED_DATABASE: CmmsDatabase = {
   helpdeskTickets: [],
   googleSheetLinks: DEFAULT_GOOGLE_SHEET_LINKS,
   assetBundles: DEFAULT_ASSET_BUNDLES,
+  softwareLicenses: [],
+  consumables: [],
+  auditSessions: [],
 };

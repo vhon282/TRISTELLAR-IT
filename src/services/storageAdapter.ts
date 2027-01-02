@@ -442,6 +442,9 @@ export function normalizeDatabase(partial: Partial<CmmsDatabase>): CmmsDatabase 
       ? normalizeAssetBundles(partial.assetBundles)
       : structuredClone(DEFAULT_ASSET_BUNDLES),
     ...(Array.isArray(partial.itNotes) ? { itNotes: normalizeItNotes(partial.itNotes) } : {}),
+    softwareLicenses: Array.isArray(partial.softwareLicenses) ? partial.softwareLicenses : [],
+    consumables: Array.isArray(partial.consumables) ? partial.consumables : [],
+    auditSessions: Array.isArray(partial.auditSessions) ? partial.auditSessions : [],
   };
 }
 
@@ -505,6 +508,12 @@ function normalizeAssetBundles(raw: AssetBundle[]): AssetBundle[] {
         : [],
       notes: b.notes ? String(b.notes).trim() : '',
       updatedAt: b.updatedAt || new Date().toISOString(),
+      ...(b.custodyStatus ? { custodyStatus: b.custodyStatus } : {}),
+      ...(b.checkedOutAt ? { checkedOutAt: b.checkedOutAt } : {}),
+      ...(b.expectedReturnDate ? { expectedReturnDate: b.expectedReturnDate } : {}),
+      ...(b.checkoutNotes ? { checkoutNotes: b.checkoutNotes } : {}),
+      ...(b.checkoutSignature ? { checkoutSignature: b.checkoutSignature } : {}),
+      ...(Array.isArray(b.custodyHistory) ? { custodyHistory: b.custodyHistory } : {}),
     }));
 }
 

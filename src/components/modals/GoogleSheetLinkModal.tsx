@@ -7,6 +7,7 @@ import {
   normalizeGoogleSheetUrl,
 } from '../../utils/googleSheets';
 import { generateUid } from '../../utils/csv';
+import { safeExternalUrl } from '../../utils/safeUrl';
 import { GoogleWorkspaceSheetsPanel } from './GoogleWorkspaceSheetsPanel';
 import { Modal } from '../ui/Modal';
 
@@ -189,7 +190,7 @@ export const GoogleSheetLinkModal: React.FC<GoogleSheetLinkModalProps> = ({
                 {urlMeta.sheetId && ` · ${urlMeta.sheetId.slice(0, 10)}…`}
               </span>
               <a
-                href={urlMeta.normalizedUrl}
+                href={safeExternalUrl(urlMeta.normalizedUrl)}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-1 font-medium text-emerald-700 dark:text-emerald-400 hover:underline"

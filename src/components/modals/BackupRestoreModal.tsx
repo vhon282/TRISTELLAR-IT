@@ -1,11 +1,12 @@
 import React, { useState } from 'react';
-import { Download, Upload, RotateCcw, CheckCircle2, AlertCircle, Database } from 'lucide-react';
+import { Download, Upload, RotateCcw, CheckCircle2, AlertCircle, Database, FileSpreadsheet } from 'lucide-react';
 import { CmmsDatabase } from '../../types/cmms';
 import { Modal } from '../ui/Modal';
 import {
   normalizeDatabase,
   storageAdapter,
 } from '../../services/storageAdapter';
+import { exportToCsv } from '../../utils/csv';
 
 interface BackupRestoreModalProps {
   isOpen: boolean;
@@ -40,17 +41,63 @@ export const BackupRestoreModal: React.FC<BackupRestoreModalProps> = ({
     setStatusMsg('Full CMMS JSON backup downloaded.');
   };
 
+  const handleDownloadCsv = () => {
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    exportToCsv(
+      `tristellar-it-assets-${dateStamp}.csv`,
+      [
+        { key: 'assetCode', label: 'Asset Code' },
+        { key: 'equipmentName', label: 'Equipment Name' },
+        { key: 'serialNumber', label: 'Serial Number' },
+        { key: 'category', label: 'Category' },
+        { key: 'brand', label: 'Brand' },
+        { key: 'model', label: 'Model' },
+        { key: 'specification', label: 'Specification' },
+        { key: 'branchLocation', label: 'Branch Location' },
+        { key: 'assignedTo', label: 'Assigned To' },
+        { key: 'condition', label: 'Condition' },
+        { key: 'operationalStatus', label: 'Operational Status' },
+        {
+          key: 'custodyStatus',
+          label: 'Custody Status',
+          format: (a) => (a.custodyStatus === 'checked_out' ? 'CHECKED OUT' : 'AVAILABLE'),
+        },
+        { key: 'checkedOutTo', label: 'Checked Out To' },
+        { key: 'checkedOutDepartment', label: 'Checked Out Dept' },
+        { key: 'expectedReturnDate', label: 'Expected Return Date' },
+        { key: 'lastMaintenanceDate', label: 'Last Maintenance Date' },
+        { key: 'notes', label: 'Notes' },
+        { key: 'photoUrl', label: 'Photo URL' },
+      ],
+      db.assets
+    );
+    setErrorMsg('');
+    setStatusMsg(`Exported ${db.assets.length} asset records to CSV.`);
+  };
+
   const handleUploadJson = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     setErrorMsg('');
     setStatusMsg('');
 
+    const MAX_BACKUP_BYTES = 25 * 1024 * 1024;
+    if (file.size > MAX_BACKUP_BYTES) {
+      setErrorMsg('Backup file exceeds the 25MB safety limit.');
+      e.target.value = '';
+      return;
+    }
+
     const reader = new FileReader();
     reader.onload = () => {
       try {
-        const parsed = JSON.parse(String(reader.result ?? '')) as Partial<CmmsDatabase>;
-        if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.assets)) {
+        const parsed = JSON.parse(String(reader.result ?? ''), (key, value) => {
+          if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+            return undefined;
+          }
+          return value;
+        }) as Partial<CmmsDatabase>;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !Array.isArray(parsed.assets)) {
           throw new Error('Invalid CMMS backup schema: missing assets array.');
         }
         const normalized = normalizeDatabase(parsed);
@@ -95,24 +142,41 @@ export const BackupRestoreModal: React.FC<BackupRestoreModalProps> = ({
       maxWidthClass="max-w-xl"
     >
       <div className="space-y-5">
-        <div className="grid grid-cols-3 gap-3 p-3.5 rounded-lg bg-stone-50 dark:bg-stone-800/50 border border-stone-200 dark:border-stone-800">
+        <div className="grid grid-cols-3 sm:grid-cols-6 gap-3 p-3.5 rounded-lg bg-stone-50 dark:bg-stone-800/50 border border-stone-200 dark:border-stone-800">
           <div>
-            <p className="text-xs text-stone-500 dark:text-stone-400">Assets</p>
-            <p className="text-lg font-semibold font-mono tabular-nums text-stone-900 dark:text-stone-100">
+            <p className="text-[11px] text-stone-500 dark:text-stone-400">Assets</p>
+            <p className="text-base font-semibold font-mono tabular-nums text-stone-900 dark:text-stone-100">
               {db.assets.length}
             </p>
           </div>
           <div>
-            <p className="text-xs text-stone-500 dark:text-stone-400">PM Tasks</p>
-            <p className="text-lg font-semibold font-mono tabular-nums text-stone-900 dark:text-stone-100">
+            <p className="text-[11px] text-stone-500 dark:text-stone-400">Kits</p>
+            <p className="text-base font-semibold font-mono tabular-nums text-stone-900 dark:text-stone-100">
+              {(db.assetBundles || []).length}
+            </p>
+          </div>
+          <div>
+            <p className="text-[11px] text-stone-500 dark:text-stone-400">Licenses</p>
+            <p className="text-base font-semibold font-mono tabular-nums text-stone-900 dark:text-stone-100">
+              {(db.softwareLicenses || []).length}
+            </p>
+          </div>
+          <div>
+            <p className="text-[11px] text-stone-500 dark:text-stone-400">Supplies</p>
+            <p className="text-base font-semibold font-mono tabular-nums text-stone-900 dark:text-stone-100">
+              {(db.consumables || []).length}
+            </p>
+          </div>
+          <div>
+            <p className="text-[11px] text-stone-500 dark:text-stone-400">PM Tasks</p>
+            <p className="text-base font-semibold font-mono tabular-nums text-stone-900 dark:text-stone-100">
               {db.maintenanceTasks.length}
             </p>
           </div>
           <div>
-            <p className="text-xs text-stone-500 dark:text-stone-400">Comms & Vouchers</p>
-            <p className="text-lg font-semibold font-mono tabular-nums text-stone-900 dark:text-stone-100">
+            <p className="text-[11px] text-stone-500 dark:text-stone-400">Comms</p>
+            <p className="text-base font-semibold font-mono tabular-nums text-stone-900 dark:text-stone-100">
               {db.anydeskEntries.length +
-                db.cctvEntries.length +
                 db.radioEntries.length +
                 db.wifiVouchers.length}
             </p>
@@ -123,10 +187,29 @@ export const BackupRestoreModal: React.FC<BackupRestoreModalProps> = ({
           <div className="flex items-center justify-between gap-4 p-4 rounded-lg border border-stone-200 dark:border-stone-800">
             <div>
               <h3 className="text-sm font-semibold text-stone-900 dark:text-stone-100">
+                Export Asset Inventory CSV
+              </h3>
+              <p className="text-xs text-stone-500 dark:text-stone-400 mt-0.5">
+                Download a spreadsheet-ready CSV of all assets, custody status, and due dates.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleDownloadCsv}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-950/70 transition-colors whitespace-nowrap shrink-0"
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5" />
+              <span>Export CSV</span>
+            </button>
+          </div>
+
+          <div className="flex items-center justify-between gap-4 p-4 rounded-lg border border-stone-200 dark:border-stone-800">
+            <div>
+              <h3 className="text-sm font-semibold text-stone-900 dark:text-stone-100">
                 Export JSON Backup
               </h3>
               <p className="text-xs text-stone-500 dark:text-stone-400 mt-0.5">
-                Download every asset, PM checklist, spare part, disposal log, and comms record.
+                Download every asset, kit, license, consumable, audit, PM checklist, and comms record.
               </p>
             </div>
             <button

@@ -1,4 +1,17 @@
-export type AssetCategory = 'Computer' | 'Printer' | 'Peripherals';
+export type AssetCategory =
+  | 'Computer'
+  | 'Laptop'
+  | 'Server'
+  | 'Printer'
+  | 'Monitor & Display'
+  | 'Networking'
+  | 'Power & UPS'
+  | 'Storage & Memory'
+  | 'Security & CCTV'
+  | 'Cables & Adapters'
+  | 'Peripherals'
+  | 'Tools'
+  | 'Consumables';
 export type BranchLocation = 'Conchu' | 'Main' | 'Bacoor' | 'Amaya' | 'Bulacan';
 export type AssetCondition = 'GOOD' | 'FAIR' | 'POOR' | 'BAD';
 export type OperationalStatus =
@@ -28,6 +41,82 @@ export interface Asset {
   lastMaintenanceDate: string;
   notes: string;
   photoUrl?: string;
+  custodyStatus?: CustodyStatus;
+  checkedOutTo?: string;
+  checkedOutDepartment?: string;
+  checkedOutAt?: string;
+  expectedReturnDate?: string;
+  checkoutNotes?: string;
+  checkoutSignature?: string;
+  custodyHistory?: CustodyEvent[];
+}
+
+export type CustodyStatus = 'available' | 'checked_out';
+export type CustodyAction = 'checkout' | 'checkin' | 'transfer';
+
+export interface CustodyEvent {
+  id: string;
+  action: CustodyAction;
+  assignedTo: string;
+  department: string;
+  expectedReturnDate?: string;
+  notes?: string;
+  signatureDataUrl?: string;
+  operatorName: string;
+  timestamp: string;
+  bundleCode?: string;
+  fromBranch?: string;
+  toBranch?: string;
+}
+
+export type AuditItemStatus = 'pending' | 'found' | 'wrong_location' | 'missing';
+
+export interface AuditRecord {
+  assetId: string;
+  assetCode: string;
+  equipmentName: string;
+  expectedBranch: string;
+  observedBranch?: string;
+  status: AuditItemStatus;
+  notes?: string;
+  checkedAt: string;
+  checkedBy: string;
+}
+
+export interface AuditSession {
+  id: string;
+  name: string;
+  branchScope: string;
+  createdAt: string;
+  completedAt?: string;
+  operatorName: string;
+  records: Record<string, AuditRecord>;
+}
+
+export interface SoftwareLicense {
+  id: string;
+  softwareName: string;
+  vendor?: string;
+  licenseKey: string;
+  totalSeats: number;
+  usedSeats: number;
+  assignedUsers: string[];
+  renewalDate: string;
+  cost?: string;
+  notes?: string;
+  updatedAt: string;
+}
+
+export interface ConsumableItem {
+  id: string;
+  name: string;
+  category: string;
+  quantity: number;
+  minThreshold: number;
+  unit: string;
+  branchLocation: string;
+  notes?: string;
+  updatedAt: string;
 }
 
 export type ChecklistSection =
@@ -61,6 +150,7 @@ export interface MaintenanceTask {
   year: number;
   technician: Technician;
   scheduledDate: string;
+  endDate?: string;
   actualDate: string;
   status: MaintenanceStatus;
   checklistItems: MaintenanceChecklistItem[];
@@ -81,7 +171,7 @@ export interface SparePartRequest {
   notes?: string;
 }
 
-export type DisposalStatus = 'For Disposal' | 'Defective' | 'Keep';
+export type DisposalStatus = 'For Disposal' | 'Defective' | 'Keep' | 'Disposed';
 
 export interface DisposalKeepItem {
   id: string;
@@ -97,6 +187,11 @@ export interface DisposalKeepItem {
   assortedItem: string;
   qty: number;
   area: string;
+  isUnrepairable?: boolean;
+  defectiveSince?: string;
+  trashedAt?: string;
+  trashReason?: string;
+  autoTrashed?: boolean;
 }
 
 export interface AnyDeskEntry {
@@ -335,6 +430,12 @@ export interface AssetBundle {
   accessories: BundleAccessoryItem[];
   notes?: string;
   updatedAt: string;
+  custodyStatus?: CustodyStatus;
+  checkedOutAt?: string;
+  expectedReturnDate?: string;
+  checkoutNotes?: string;
+  checkoutSignature?: string;
+  custodyHistory?: CustodyEvent[];
 }
 
 export interface CmmsDatabase {
@@ -354,6 +455,9 @@ export interface CmmsDatabase {
   googleSheetLinks: GoogleSheetLink[];
   assetBundles: AssetBundle[];
   itNotes?: ItNote[];
+  softwareLicenses?: SoftwareLicense[];
+  consumables?: ConsumableItem[];
+  auditSessions?: AuditSession[];
 }
 
 export type ActiveModule =
@@ -362,6 +466,7 @@ export type ActiveModule =
   | 'assets'
   | 'maintenance'
   | 'parts'
+  | 'licenses'
   | 'comms'
   | 'team'
   | 'helpdesk'

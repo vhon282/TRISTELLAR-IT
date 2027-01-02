@@ -10,6 +10,9 @@ import {
   Package,
   Archive,
   ClipboardPaste,
+  RotateCcw,
+  Clock,
+  ShieldAlert,
 } from 'lucide-react';
 import {
   DisposalKeepItem,
@@ -21,6 +24,12 @@ import { StatusBadge } from '../ui/StatusBadge';
 import { Modal } from '../ui/Modal';
 import { CsvImportModal } from '../modals/CsvImportModal';
 import { exportToCsv, generateUid, pickField } from '../../utils/csv';
+import {
+  canMoveDisposalItemToTrash,
+  DEFECTIVE_AUTO_TRASH_DAYS,
+  getDefectiveAgeDays,
+  getTodayIsoDate,
+} from '../../utils/itamHelpers';
 
 interface PartsDisposalModuleProps {
   spareParts: SparePartRequest[];
@@ -31,6 +40,7 @@ interface PartsDisposalModuleProps {
   onSaveDisposalItem: (item: DisposalKeepItem) => void;
   onDeleteDisposalItem: (id: string) => void;
   onBulkImportDisposalItems: (items: DisposalKeepItem[]) => void;
+  onRunAutoTrash?: () => number;
 }
 
 const EMPTY_PART: Omit<SparePartRequest, 'id'> = {
@@ -57,6 +67,8 @@ const EMPTY_DISPOSAL: Omit<DisposalKeepItem, 'id'> = {
   assortedItem: '',
   qty: 1,
   area: '',
+  isUnrepairable: false,
+  defectiveSince: '',
 };
 
 interface ParsedDisposalPasteRow {
@@ -225,11 +237,13 @@ export const PartsDisposalModule: React.FC<PartsDisposalModuleProps> = ({
   onSaveDisposalItem,
   onDeleteDisposalItem,
   onBulkImportDisposalItems,
+  onRunAutoTrash,
 }) => {
-  const [activeTab, setActiveTab] = useState<'buy' | 'disposal'>('buy');
+  const [activeTab, setActiveTab] = useState<'buy' | 'disposal' | 'trash'>('buy');
   const [searchQuery, setSearchQuery] = useState('');
   const [buyFilter, setBuyFilter] = useState<'ALL' | 'URGENT' | 'ZERO_STOCK' | 'FROM_JACK'>('ALL');
   const [disposalStatusFilter, setDisposalStatusFilter] = useState<'ALL' | DisposalStatus>('ALL');
+  const [trashNotice, setTrashNotice] = useState<string | null>(null);
 
   const [partModalOpen, setPartModalOpen] = useState(false);
   const [editingPart, setEditingPart] = useState<SparePartRequest | null>(null);
@@ -273,9 +287,19 @@ export const PartsDisposalModule: React.FC<PartsDisposalModuleProps> = ({
     });
   }, [spareParts, buyFilter, searchQuery]);
 
+  const activeDisposalItems = useMemo(
+    () => disposalItems.filter((d) => d.status !== 'Disposed'),
+    [disposalItems]
+  );
+
+  const trashedItems = useMemo(
+    () => disposalItems.filter((d) => d.status === 'Disposed'),
+    [disposalItems]
+  );
+
   const filteredDisposals = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return disposalItems.filter((d) => {
+    return activeDisposalItems.filter((d) => {
       if (disposalStatusFilter !== 'ALL' && d.status !== disposalStatusFilter) return false;
       if (!q) return true;
       return (
@@ -289,7 +313,78 @@ export const PartsDisposalModule: React.FC<PartsDisposalModuleProps> = ({
         d.area.toLowerCase().includes(q)
       );
     });
-  }, [disposalItems, disposalStatusFilter, searchQuery]);
+  }, [activeDisposalItems, disposalStatusFilter, searchQuery]);
+
+  const filteredTrashed = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return trashedItems.filter((d) => {
+      if (!q) return true;
+      return (
+        d.model.toLowerCase().includes(q) ||
+        d.brand.toLowerCase().includes(q) ||
+        d.assetTag.toLowerCase().includes(q) ||
+        d.fromBranch.toLowerCase().includes(q) ||
+        d.equipmentType.toLowerCase().includes(q) ||
+        (d.trashReason || '').toLowerCase().includes(q)
+      );
+    });
+  }, [trashedItems, searchQuery]);
+
+  const dueAutoTrashCount = useMemo(
+    () =>
+      activeDisposalItems.filter(
+        (d) => d.status === 'Defective' && getDefectiveAgeDays(d) >= DEFECTIVE_AUTO_TRASH_DAYS
+      ).length,
+    [activeDisposalItems]
+  );
+
+  const handleMoveToTrash = (item: DisposalKeepItem) => {
+    if (!canMoveDisposalItemToTrash(item)) {
+      setTrashNotice(
+        `Cannot move "${item.model}" to Trash: only Defective assets marked as Unrepairable can be trashed (or automatically after 3 months defective).`
+      );
+      return;
+    }
+    onSaveDisposalItem({
+      ...item,
+      status: 'Disposed',
+      isUnrepairable: true,
+      autoTrashed: false,
+      trashedAt: new Date().toISOString(),
+      trashReason: `Unrepairable defective asset (Moved to Trash manually)`,
+    });
+    setConfirmDeleteId(null);
+    setTrashNotice(`Moved "${item.model}" to Trash / Disposed.`);
+  };
+
+  const handleToggleUnrepairable = (item: DisposalKeepItem) => {
+    if (item.status !== 'Defective') return;
+    const nextVal = !item.isUnrepairable;
+    onSaveDisposalItem({
+      ...item,
+      isUnrepairable: nextVal,
+    });
+    setTrashNotice(
+      nextVal
+        ? `"${item.model}" marked Unrepairable — Trash button is now unlocked.`
+        : `"${item.model}" marked repairable — Trash button locked.`
+    );
+  };
+
+  const handleRestoreFromTrash = (item: DisposalKeepItem) => {
+    onSaveDisposalItem({
+      ...item,
+      status: 'Defective',
+      isUnrepairable: false,
+      autoTrashed: false,
+      defectiveSince: getTodayIsoDate(),
+      trashedAt: undefined,
+      trashReason: undefined,
+    });
+    setTrashNotice(
+      `Restored "${item.model}" to Defective with a fresh 3-month (90-day) repair window.`
+    );
+  };
 
   const urgentCount = useMemo(
     () => spareParts.filter((p) => p.isUrgent || p.stockLeft === 0).length,
@@ -314,11 +409,14 @@ export const PartsDisposalModule: React.FC<PartsDisposalModuleProps> = ({
       );
     } else {
       exportToCsv(
-        `disposal-keep-turnover-log-${new Date().toISOString().slice(0, 10)}.csv`,
+        activeTab === 'trash'
+          ? `trashed-disposed-assets-${new Date().toISOString().slice(0, 10)}.csv`
+          : `disposal-keep-turnover-log-${new Date().toISOString().slice(0, 10)}.csv`,
         [
           { key: 'model', label: 'Model' },
           { key: 'brand', label: 'Brand' },
           { key: 'status', label: 'Status' },
+          { key: 'isUnrepairable', label: 'Unrepairable', format: (r) => (r.isUnrepairable ? 'Yes' : 'No') },
           { key: 'fromBranch', label: 'From Branch' },
           { key: 'assetTag', label: 'Asset Tag' },
           { key: 'turnoverDate', label: 'Turnover Date' },
@@ -328,8 +426,10 @@ export const PartsDisposalModule: React.FC<PartsDisposalModuleProps> = ({
           { key: 'assortedItem', label: 'Assorted Item' },
           { key: 'qty', label: 'Qty' },
           { key: 'area', label: 'Area' },
+          { key: 'trashReason', label: 'Trash Reason' },
+          { key: 'trashedAt', label: 'Trashed At' },
         ],
-        filteredDisposals
+        activeTab === 'trash' ? filteredTrashed : filteredDisposals
       );
     }
   };
@@ -396,7 +496,7 @@ export const PartsDisposalModule: React.FC<PartsDisposalModuleProps> = ({
             Spare Parts &amp; Disposal / Keep Log
           </h1>
           <p className="text-sm text-stone-500 dark:text-stone-400 mt-0.5 tabular-nums">
-            {urgentCount} urgent or zero-stock procurement items · {disposalItems.length} turnover entries logged
+            {urgentCount} urgent or zero-stock procurement items · {activeDisposalItems.length} active turnovers · {trashedItems.length} trashed / disposed
           </p>
         </div>
 
@@ -478,6 +578,7 @@ export const PartsDisposalModule: React.FC<PartsDisposalModuleProps> = ({
               onClick={() => {
                 setActiveTab('disposal');
                 setSearchQuery('');
+                setConfirmDeleteId(null);
               }}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
                 activeTab === 'disposal'
@@ -486,7 +587,23 @@ export const PartsDisposalModule: React.FC<PartsDisposalModuleProps> = ({
               }`}
             >
               <Archive className="w-3.5 h-3.5" />
-              <span>Tab B — Disposal / Keep ({disposalItems.length})</span>
+              <span>Tab B — Disposal / Keep ({activeDisposalItems.length})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('trash');
+                setSearchQuery('');
+                setConfirmDeleteId(null);
+              }}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                activeTab === 'trash'
+                  ? 'bg-white dark:bg-stone-900 text-stone-900 dark:text-stone-100 shadow-xs'
+                  : 'text-stone-600 dark:text-stone-400 hover:text-stone-900 dark:hover:text-stone-200'
+              }`}
+            >
+              <Trash2 className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400" />
+              <span>Tab C — Trash / Disposed ({trashedItems.length})</span>
             </button>
           </div>
 
@@ -504,7 +621,7 @@ export const PartsDisposalModule: React.FC<PartsDisposalModuleProps> = ({
               <option value="ZERO_STOCK">Out of Stock (Stock = 0)</option>
               <option value="FROM_JACK">Flagged: From Jack</option>
             </select>
-          ) : (
+          ) : activeTab === 'disposal' ? (
             <select
               value={disposalStatusFilter}
               onChange={(e) =>
@@ -513,12 +630,12 @@ export const PartsDisposalModule: React.FC<PartsDisposalModuleProps> = ({
               aria-label="Filter Disposal Status"
               className="px-3 py-2 text-xs rounded-lg border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-950 text-stone-900 dark:text-stone-100"
             >
-              <option value="ALL">All Turnover Statuses</option>
+              <option value="ALL">All Active Statuses</option>
               <option value="For Disposal">For Disposal</option>
               <option value="Defective">Defective</option>
               <option value="Keep">Keep</option>
             </select>
-          )}
+          ) : null}
         </div>
 
         <div className="relative w-full sm:w-64">
@@ -536,6 +653,51 @@ export const PartsDisposalModule: React.FC<PartsDisposalModuleProps> = ({
           />
         </div>
       </div>
+
+      {/* Auto-Trash Rule Info Banner */}
+      {(activeTab === 'disposal' || activeTab === 'trash') && (
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/70 dark:bg-amber-950/25 text-xs text-amber-900 dark:text-amber-200">
+          <div className="flex items-center gap-2">
+            <Clock className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
+            <span>
+              <strong>Trash Rule:</strong> Manual <strong>Trash</strong> only unlocks for{' '}
+              <strong>Defective</strong> assets marked <strong>Unrepairable</strong>. Any asset
+              left <strong>Defective for 3 months ({DEFECTIVE_AUTO_TRASH_DAYS} days)</strong> is
+              automatically moved to <strong>Trash / Disposed</strong>.
+            </span>
+          </div>
+          {onRunAutoTrash && (
+            <button
+              type="button"
+              onClick={() => {
+                const moved = onRunAutoTrash();
+                setTrashNotice(
+                  moved > 0
+                    ? `Auto-trash check complete: moved ${moved} asset(s) defective for 3+ months to Trash / Disposed.`
+                    : 'Auto-trash check complete: no active defective assets have reached 3 months yet.'
+                );
+              }}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold rounded-md border border-amber-300 dark:border-amber-700 bg-white dark:bg-stone-900 text-amber-800 dark:text-amber-200 hover:bg-amber-100/70 dark:hover:bg-amber-950/50 whitespace-nowrap"
+            >
+              <RotateCcw className="w-3 h-3" />
+              Run 3-Mo Check{dueAutoTrashCount > 0 ? ` (${dueAutoTrashCount} due)` : ''}
+            </button>
+          )}
+        </div>
+      )}
+
+      {trashNotice && (
+        <div className="flex items-center justify-between gap-3 px-3.5 py-2 rounded-lg border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-900 text-xs text-stone-700 dark:text-stone-200">
+          <span>{trashNotice}</span>
+          <button
+            type="button"
+            onClick={() => setTrashNotice(null)}
+            className="text-[11px] font-semibold text-stone-500 hover:text-stone-900 dark:hover:text-stone-100"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* Tables */}
       <div className="bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 rounded-xl overflow-hidden">
@@ -661,9 +823,110 @@ export const PartsDisposalModule: React.FC<PartsDisposalModuleProps> = ({
                 </tbody>
               </table>
             )
+          ) : activeTab === 'trash' ? (
+            filteredTrashed.length === 0 ? (
+              <div className="p-10 text-center text-xs text-stone-500 dark:text-stone-400">
+                Trash is empty. Unrepairable defective assets and assets defective for 3+ months appear here automatically.
+              </div>
+            ) : (
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-stone-200 dark:border-stone-800 bg-stone-50 dark:bg-stone-800/50 text-[11px] font-semibold uppercase tracking-wider text-stone-500 dark:text-stone-400">
+                    <th className="px-3.5 py-3 whitespace-nowrap">Asset Tag</th>
+                    <th className="px-3.5 py-3 whitespace-nowrap">Brand &amp; Model</th>
+                    <th className="px-3.5 py-3 whitespace-nowrap">Status</th>
+                    <th className="px-3.5 py-3 whitespace-nowrap">From Branch</th>
+                    <th className="px-3.5 py-3 whitespace-nowrap">Defective Since</th>
+                    <th className="px-3.5 py-3 whitespace-nowrap">Trashed Date</th>
+                    <th className="px-3.5 py-3">Reason</th>
+                    <th className="px-3.5 py-3 text-right whitespace-nowrap">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-stone-200 dark:divide-stone-800 text-xs">
+                  {filteredTrashed.map((item) => (
+                    <tr
+                      key={item.id}
+                      className="bg-stone-50/50 dark:bg-stone-950/40 hover:bg-stone-100/70 dark:hover:bg-stone-800/40 transition-colors"
+                    >
+                      <td className="px-3.5 py-3 font-mono font-semibold tabular-nums text-stone-900 dark:text-stone-100 whitespace-nowrap">
+                        {item.assetTag || '—'}
+                      </td>
+                      <td className="px-3.5 py-3 whitespace-nowrap">
+                        <div className="font-semibold text-stone-900 dark:text-stone-100">
+                          {item.model}
+                        </div>
+                        <div className="text-[11px] text-stone-500 dark:text-stone-400">
+                          {[item.brand, item.equipmentType].filter(Boolean).join(' · ') || '—'}
+                        </div>
+                      </td>
+                      <td className="px-3.5 py-3 whitespace-nowrap">
+                        <StatusBadge value="Disposed" />
+                      </td>
+                      <td className="px-3.5 py-3 whitespace-nowrap text-stone-700 dark:text-stone-300">
+                        {item.fromBranch}
+                      </td>
+                      <td className="px-3.5 py-3 whitespace-nowrap font-mono text-stone-600 dark:text-stone-300">
+                        {item.defectiveSince || item.turnoverDate || '—'}
+                      </td>
+                      <td className="px-3.5 py-3 whitespace-nowrap font-mono text-stone-600 dark:text-stone-300">
+                        {item.trashedAt ? item.trashedAt.slice(0, 10) : '—'}
+                      </td>
+                      <td className="px-3.5 py-3 text-stone-600 dark:text-stone-300 max-w-[260px]">
+                        <span
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium ${
+                            item.autoTrashed
+                              ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300'
+                              : 'bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300'
+                          }`}
+                        >
+                          {item.trashReason || (item.autoTrashed ? 'Auto-disposed (3+ months defective)' : 'Unrepairable')}
+                        </span>
+                      </td>
+                      <td className="px-3.5 py-3 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => handleRestoreFromTrash(item)}
+                            title="Restore back to Defective (resets 3-month timer)"
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold rounded-md border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-950/60"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            <span>Restore</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (confirmDeleteId === item.id) {
+                                onDeleteDisposalItem(item.id);
+                                setConfirmDeleteId(null);
+                              } else {
+                                setConfirmDeleteId(item.id);
+                              }
+                            }}
+                            title={
+                              confirmDeleteId === item.id
+                                ? 'Click again to permanently delete record'
+                                : 'Delete permanently'
+                            }
+                            aria-label={`Permanently delete ${item.model}`}
+                            className={`p-1.5 rounded-md transition-colors ${
+                              confirmDeleteId === item.id
+                                ? 'bg-rose-600 text-white'
+                                : 'text-stone-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40'
+                            }`}
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )
           ) : filteredDisposals.length === 0 ? (
             <div className="p-10 text-center text-xs text-stone-500 dark:text-stone-400">
-              No disposal or keep turnover records match the current filter.
+              No active disposal or keep turnover records match the current filter.
             </div>
           ) : (
             <table className="w-full text-left border-collapse">
@@ -671,7 +934,7 @@ export const PartsDisposalModule: React.FC<PartsDisposalModuleProps> = ({
                 <tr className="border-b border-stone-200 dark:border-stone-800 bg-stone-50 dark:bg-stone-800/50 text-[11px] font-semibold uppercase tracking-wider text-stone-500 dark:text-stone-400">
                   <th className="px-3.5 py-3 whitespace-nowrap">Asset Tag</th>
                   <th className="px-3.5 py-3 whitespace-nowrap">Brand &amp; Model</th>
-                  <th className="px-3.5 py-3 whitespace-nowrap">Status</th>
+                  <th className="px-3.5 py-3 whitespace-nowrap">Status &amp; Condition</th>
                   <th className="px-3.5 py-3 whitespace-nowrap">From Branch / Dept</th>
                   <th className="px-3.5 py-3 whitespace-nowrap">Equipment Type</th>
                   <th className="px-3.5 py-3 whitespace-nowrap">Turnover Date</th>
@@ -682,91 +945,139 @@ export const PartsDisposalModule: React.FC<PartsDisposalModuleProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-stone-200 dark:divide-stone-800 text-xs">
-                {filteredDisposals.map((item) => (
-                  <tr
-                    key={item.id}
-                    className="hover:bg-stone-50/80 dark:hover:bg-stone-800/40 transition-colors"
-                  >
-                    <td className="px-3.5 py-3 font-mono font-semibold tabular-nums text-stone-900 dark:text-stone-100 whitespace-nowrap">
-                      {item.assetTag || '—'}
-                    </td>
-                    <td className="px-3.5 py-3 whitespace-nowrap">
-                      <div className="font-semibold text-stone-900 dark:text-stone-100">
-                        {item.model}
-                      </div>
-                      <div className="text-[11px] text-stone-500 dark:text-stone-400">
-                        {item.brand || '—'}
-                      </div>
-                    </td>
-                    <td className="px-3.5 py-3 whitespace-nowrap">
-                      <StatusBadge value={item.status} />
-                    </td>
-                    <td className="px-3.5 py-3 whitespace-nowrap">
-                      <div className="font-medium text-stone-800 dark:text-stone-200">
-                        {item.fromBranch}
-                      </div>
-                      <div className="text-[11px] text-stone-500 dark:text-stone-400">
-                        {item.department || '—'}
-                      </div>
-                    </td>
-                    <td className="px-3.5 py-3 whitespace-nowrap text-stone-700 dark:text-stone-300">
-                      {item.equipmentType || '—'}
-                    </td>
-                    <td className="px-3.5 py-3 whitespace-nowrap font-mono tabular-nums text-stone-600 dark:text-stone-300">
-                      {item.turnoverDate || '—'}
-                    </td>
-                    <td className="px-3.5 py-3 whitespace-nowrap">
-                      <div className="text-stone-800 dark:text-stone-200">
-                        {item.endBranch || '—'}
-                      </div>
-                      <div className="text-[11px] text-stone-500 dark:text-stone-400">
-                        {item.area || '—'}
-                      </div>
-                    </td>
-                    <td className="px-3.5 py-3 max-w-[180px] text-stone-600 dark:text-stone-300 truncate">
-                      {item.assortedItem || '—'}
-                    </td>
-                    <td className="px-3.5 py-3 text-right font-mono font-semibold tabular-nums text-stone-900 dark:text-stone-100 whitespace-nowrap">
-                      {item.qty}
-                    </td>
-                    <td className="px-3.5 py-3 text-right whitespace-nowrap">
-                      <div className="inline-flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEditingDisposal(item);
-                            const { id: _ignored, ...rest } = item;
-                            setDisposalForm(rest);
-                            setDisposalModalOpen(true);
-                          }}
-                          aria-label={`Edit ${item.model}`}
-                          className="p-1.5 rounded-md text-stone-500 hover:text-stone-900 hover:bg-stone-100 dark:text-stone-400 dark:hover:text-stone-100 dark:hover:bg-stone-800 transition-colors"
-                        >
-                          <Pencil className="w-4 h-4" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (confirmDeleteId === item.id) {
-                              onDeleteDisposalItem(item.id);
-                              setConfirmDeleteId(null);
-                            } else {
-                              setConfirmDeleteId(item.id);
+                {filteredDisposals.map((item) => {
+                  const isDefective = item.status === 'Defective';
+                  const ageDays = isDefective ? getDefectiveAgeDays(item) : 0;
+                  const daysLeft = Math.max(0, DEFECTIVE_AUTO_TRASH_DAYS - ageDays);
+                  const trashAllowed = canMoveDisposalItemToTrash(item);
+
+                  return (
+                    <tr
+                      key={item.id}
+                      className="hover:bg-stone-50/80 dark:hover:bg-stone-800/40 transition-colors"
+                    >
+                      <td className="px-3.5 py-3 font-mono font-semibold tabular-nums text-stone-900 dark:text-stone-100 whitespace-nowrap">
+                        {item.assetTag || '—'}
+                      </td>
+                      <td className="px-3.5 py-3 whitespace-nowrap">
+                        <div className="font-semibold text-stone-900 dark:text-stone-100">
+                          {item.model}
+                        </div>
+                        <div className="text-[11px] text-stone-500 dark:text-stone-400">
+                          {item.brand || '—'}
+                        </div>
+                      </td>
+                      <td className="px-3.5 py-3 whitespace-nowrap">
+                        <div className="flex flex-col items-start gap-1">
+                          <StatusBadge value={item.status} />
+                          {isDefective && (
+                            <div className="flex flex-wrap items-center gap-1">
+                              <span
+                                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold ${
+                                  daysLeft <= 14
+                                    ? 'bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300'
+                                    : 'bg-stone-100 dark:bg-stone-800 text-stone-600 dark:text-stone-300'
+                                }`}
+                                title={`Auto-moves to Trash after ${DEFECTIVE_AUTO_TRASH_DAYS} days (3 months) defective`}
+                              >
+                                <Clock className="w-2.5 h-2.5" />
+                                {ageDays}d · {daysLeft > 0 ? `${daysLeft}d left` : 'Due Trash'}
+                              </span>
+                              {item.isUnrepairable && (
+                                <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-bold bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300">
+                                  <ShieldAlert className="w-2.5 h-2.5" />
+                                  Unrepairable
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </td>
+                      <td className="px-3.5 py-3 whitespace-nowrap">
+                        <div className="font-medium text-stone-800 dark:text-stone-200">
+                          {item.fromBranch}
+                        </div>
+                        <div className="text-[11px] text-stone-500 dark:text-stone-400">
+                          {item.department || '—'}
+                        </div>
+                      </td>
+                      <td className="px-3.5 py-3 whitespace-nowrap text-stone-700 dark:text-stone-300">
+                        {item.equipmentType || '—'}
+                      </td>
+                      <td className="px-3.5 py-3 whitespace-nowrap font-mono tabular-nums text-stone-600 dark:text-stone-300">
+                        {item.turnoverDate || '—'}
+                      </td>
+                      <td className="px-3.5 py-3 whitespace-nowrap">
+                        <div className="text-stone-800 dark:text-stone-200">
+                          {item.endBranch || '—'}
+                        </div>
+                        <div className="text-[11px] text-stone-500 dark:text-stone-400">
+                          {item.area || '—'}
+                        </div>
+                      </td>
+                      <td className="px-3.5 py-3 max-w-[180px] text-stone-600 dark:text-stone-300 truncate">
+                        {item.assortedItem || '—'}
+                      </td>
+                      <td className="px-3.5 py-3 text-right font-mono font-semibold tabular-nums text-stone-900 dark:text-stone-100 whitespace-nowrap">
+                        {item.qty}
+                      </td>
+                      <td className="px-3.5 py-3 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1">
+                          {isDefective && (
+                            <button
+                              type="button"
+                              onClick={() => handleToggleUnrepairable(item)}
+                              title={
+                                item.isUnrepairable
+                                  ? 'Mark as repairable (locks Trash button)'
+                                  : 'Mark as Unrepairable (unlocks Trash button)'
+                              }
+                              className={`px-2 py-1 text-[10px] font-semibold rounded-md border transition-colors ${
+                                item.isUnrepairable
+                                  ? 'border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300'
+                                  : 'border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-600 dark:text-stone-300 hover:border-amber-400 hover:text-amber-700'
+                              }`}
+                            >
+                              {item.isUnrepairable ? 'Unrepairable ✓' : 'Mark Unrepairable'}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingDisposal(item);
+                              const { id: _ignored, ...rest } = item;
+                              setDisposalForm(rest);
+                              setDisposalModalOpen(true);
+                            }}
+                            aria-label={`Edit ${item.model}`}
+                            className="p-1.5 rounded-md text-stone-500 hover:text-stone-900 hover:bg-stone-100 dark:text-stone-400 dark:hover:text-stone-100 dark:hover:bg-stone-800 transition-colors"
+                          >
+                            <Pencil className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!trashAllowed}
+                            onClick={() => handleMoveToTrash(item)}
+                            title={
+                              trashAllowed
+                                ? 'Move unrepairable defective asset to Trash / Disposed'
+                                : 'Only defective assets marked Unrepairable can be moved to Trash'
                             }
-                          }}
-                          aria-label={`Delete ${item.model}`}
-                          className={`p-1.5 rounded-md transition-colors ${
-                            confirmDeleteId === item.id
-                              ? 'bg-rose-600 text-white'
-                              : 'text-stone-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40'
-                          }`}
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                            aria-label={`Trash ${item.model}`}
+                            className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-md text-[11px] font-semibold transition-colors ${
+                              trashAllowed
+                                ? 'bg-rose-600 text-white hover:bg-rose-700 cursor-pointer'
+                                : 'text-stone-300 dark:text-stone-600 bg-stone-100/70 dark:bg-stone-800/40 cursor-not-allowed'
+                            }`}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>Trash</span>
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           )}
@@ -968,20 +1279,52 @@ export const PartsDisposalModule: React.FC<PartsDisposalModuleProps> = ({
               </label>
               <select
                 value={disposalForm.status}
-                onChange={(e) =>
+                onChange={(e) => {
+                  const nextStatus = e.target.value as DisposalStatus;
                   setDisposalForm({
                     ...disposalForm,
-                    status: e.target.value as DisposalStatus,
-                  })
-                }
+                    status: nextStatus,
+                    isUnrepairable: nextStatus === 'Defective' ? disposalForm.isUnrepairable : false,
+                  });
+                }}
                 className="w-full px-3 py-2 text-xs rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-950 text-stone-900 dark:text-stone-100"
               >
                 <option value="For Disposal">For Disposal</option>
                 <option value="Defective">Defective</option>
                 <option value="Keep">Keep</option>
+                <option value="Disposed">Trash / Disposed</option>
               </select>
             </div>
           </div>
+
+          {disposalForm.status === 'Defective' && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3 rounded-lg border border-amber-200 dark:border-amber-800/70 bg-amber-50/60 dark:bg-amber-950/25">
+              <label className="inline-flex items-center gap-2 text-xs font-medium text-amber-900 dark:text-amber-200 cursor-pointer self-center">
+                <input
+                  type="checkbox"
+                  checked={Boolean(disposalForm.isUnrepairable)}
+                  onChange={(e) =>
+                    setDisposalForm({ ...disposalForm, isUnrepairable: e.target.checked })
+                  }
+                  className="rounded border-amber-400 text-rose-600 focus:ring-rose-500"
+                />
+                <span>Mark as Unrepairable (unlocks Trash button)</span>
+              </label>
+              <div>
+                <label className="block text-[11px] font-medium text-amber-900 dark:text-amber-200 mb-1">
+                  Defective Since (3-mo auto-trash timer)
+                </label>
+                <input
+                  type="date"
+                  value={disposalForm.defectiveSince || disposalForm.turnoverDate}
+                  onChange={(e) =>
+                    setDisposalForm({ ...disposalForm, defectiveSince: e.target.value })
+                  }
+                  className="w-full px-3 py-1.5 text-xs font-mono rounded-lg border border-amber-300 dark:border-amber-700 bg-white dark:bg-stone-950 text-stone-900 dark:text-stone-100"
+                />
+              </div>
+            </div>
+          )}
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div>

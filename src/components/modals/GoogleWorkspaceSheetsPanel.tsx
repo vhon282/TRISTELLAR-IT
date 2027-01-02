@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import type { CmmsDatabase } from '../../types/cmms';
 import { extractSheetMeta, SheetSyncTarget } from '../../utils/googleSheets';
+import { safeExternalUrl } from '../../utils/safeUrl';
 import { useGoogleWorkspaceAuth } from '../../services/googleWorkspaceAuth';
 import {
   buildExportRowsFromCmms,
@@ -497,7 +498,7 @@ export const GoogleWorkspaceSheetsPanel: React.FC<GoogleWorkspaceSheetsPanelProp
                       </button>
                     )}
                     <a
-                      href={file.webViewLink}
+                      href={safeExternalUrl(file.webViewLink)}
                       target="_blank"
                       rel="noopener noreferrer"
                       title="Open in Google Sheets"

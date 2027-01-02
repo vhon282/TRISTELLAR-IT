@@ -1,0 +1,323 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  ArrowLeft,
+  CalendarDays,
+  Loader2,
+  LogOut,
+  Moon,
+  Plus,
+  RefreshCw,
+  Sun,
+  X,
+} from 'lucide-react';
+import type {
+  ActiveModule,
+  CmmsDatabase,
+  CmmsDelta,
+  ItNote,
+  MaintenanceTask,
+  WifiVoucherSubmission,
+} from '../../types/cmms';
+import { SEED_DATABASE } from '../../data/seedData';
+import {
+  AuthUser,
+  clearAuthSession,
+  loadAuthSession,
+  saveAuthSession,
+} from '../../services/auth';
+import {
+  loadThemePreference,
+  saveThemePreference,
+  storageAdapter,
+} from '../../services/storageAdapter';
+import {
+  fetchRemoteVoucherSubmissions,
+  readLocalVoucherSubmissions,
+} from '../../services/voucherSubmissions';
+import { fetchRecentDeltas } from '../../services/deltaMonitor';
+import { loadLocalTeamCache, teamSocket } from '../../services/teamSocket';
+import { buildUnifiedCalendarEvents } from '../../utils/calendarEvents';
+import { UnifiedCalendarView } from '../calendar/UnifiedCalendarView';
+import { AddBranchMaintenanceModal } from '../modals/AddBranchMaintenanceModal';
+import { LoginScreen } from '../auth/LoginScreen';
+
+export const SoloCalendarPage: React.FC = () => {
+  const [authUser, setAuthUser] = useState<AuthUser | null>(() => loadAuthSession());
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => loadThemePreference());
+  const [db, setDb] = useState<CmmsDatabase>(() => structuredClone(SEED_DATABASE));
+  const [voucherSubmissions, setVoucherSubmissions] = useState<WifiVoucherSubmission[]>(() =>
+    readLocalVoucherSubmissions()
+  );
+  const [itNotes, setItNotes] = useState<ItNote[]>(() => loadLocalTeamCache().notes);
+  const [cmmsDeltas, setCmmsDeltas] = useState<CmmsDelta[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [lastUpdated, setLastUpdated] = useState<string>('');
+  const [loadError, setLoadError] = useState<string>('');
+
+  const [calendarYear, setCalendarYear] = useState(() => new Date().getFullYear());
+  const [calendarMonth, setCalendarMonth] = useState(() => new Date().getMonth());
+  const [addBranchOpen, setAddBranchOpen] = useState(false);
+  const [addBranchDate, setAddBranchDate] = useState<string | undefined>(undefined);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === 'dark') {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+    saveThemePreference(theme);
+  }, [theme]);
+
+  const loadCalendarData = useCallback(async () => {
+    setLoading(true);
+    setLoadError('');
+    try {
+      const [loadedDb, vouchersRes, deltasRes, teamRes] = await Promise.allSettled([
+        storageAdapter.load(),
+        fetchRemoteVoucherSubmissions(),
+        fetchRecentDeltas(100),
+        teamSocket.loadInitialState(),
+      ]);
+
+      if (loadedDb.status === 'fulfilled' && loadedDb.value) {
+        setDb(loadedDb.value);
+        if (Array.isArray(loadedDb.value.itNotes) && loadedDb.value.itNotes.length > 0) {
+          setItNotes(loadedDb.value.itNotes);
+        }
+      }
+      if (vouchersRes.status === 'fulfilled' && Array.isArray(vouchersRes.value)) {
+        setVoucherSubmissions(vouchersRes.value);
+      }
+      if (deltasRes.status === 'fulfilled' && Array.isArray(deltasRes.value)) {
+        setCmmsDeltas(deltasRes.value);
+      }
+      if (teamRes.status === 'fulfilled' && teamRes.value?.notes) {
+        setItNotes((prev) => {
+          const map = new Map<string, ItNote>();
+          for (const n of prev) map.set(n.id, n);
+          for (const n of teamRes.value.notes) map.set(n.id, n);
+          return Array.from(map.values());
+        });
+      }
+      setLastUpdated(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+    } catch (err) {
+      setLoadError(
+        err instanceof Error ? err.message : 'Unable to refresh calendar records.'
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!authUser) return;
+    void loadCalendarData();
+  }, [authUser, loadCalendarData]);
+
+  const events = useMemo(
+    () =>
+      buildUnifiedCalendarEvents({
+        db,
+        voucherSubmissions,
+        itNotes,
+        cmmsDeltas,
+      }),
+    [db, voucherSubmissions, itNotes, cmmsDeltas]
+  );
+
+  const handleNavigateModule = (module: ActiveModule) => {
+    const target = `${import.meta.env.BASE_URL}?page=${encodeURIComponent(module)}`;
+    window.location.href = target;
+  };
+
+  const handleAssignPm = (dateStr: string) => {
+    const target = `${import.meta.env.BASE_URL}?page=maintenance&date=${encodeURIComponent(dateStr)}`;
+    window.location.href = target;
+  };
+
+  const handleSignOut = () => {
+    clearAuthSession();
+    setAuthUser(null);
+  };
+
+  const openAddBranch = (dateStr?: string) => {
+    setAddBranchDate(dateStr);
+    setAddBranchOpen(true);
+  };
+
+  const handleSaveBranchMaintenance = async (task: MaintenanceTask) => {
+    const nextDb: CmmsDatabase = {
+      ...db,
+      maintenanceTasks: [task, ...db.maintenanceTasks],
+      updatedAt: new Date().toISOString(),
+    };
+    setDb(nextDb);
+    await storageAdapter.save(nextDb);
+    setLastUpdated(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+    setNotice(
+      task.endDate && task.endDate > task.scheduledDate
+        ? `Added ${task.branchLocation} branch maintenance from ${task.scheduledDate} to ${task.endDate} (${task.technician}).`
+        : `Added ${task.branchLocation} branch maintenance on ${task.scheduledDate} (${task.technician}).`
+    );
+  };
+
+  if (!authUser) {
+    return (
+      <LoginScreen
+        theme={theme}
+        onToggleTheme={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
+        onLoginSuccess={(user) => {
+          saveAuthSession(user);
+          setAuthUser(user);
+        }}
+      />
+    );
+  }
+
+  const logoUrl = `${import.meta.env.BASE_URL}assets/aistudio/TTC.Logo.Tagline_MKT_Ver7824_3b47c9b8.png`;
+  const backUrl = `${import.meta.env.BASE_URL}?page=calendar`;
+
+  return (
+    <div className="min-h-screen bg-stone-50 dark:bg-stone-950 text-stone-900 dark:text-stone-100 flex flex-col">
+      {/* Clean Standalone Header */}
+      <header className="sticky top-0 z-30 border-b border-stone-200 dark:border-stone-800 bg-white/95 dark:bg-stone-900/95 backdrop-blur-md">
+        <div className="max-w-[1600px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <img
+              src={logoUrl}
+              alt="TRISTELLAR"
+              className="h-7 w-auto object-contain shrink-0 rounded"
+            />
+            <div className="min-w-0">
+              <h1 className="text-sm sm:text-base font-bold tracking-tight text-stone-900 dark:text-stone-100 truncate">
+                Operations Calendar
+              </h1>
+              <p className="text-[11px] text-stone-500 dark:text-stone-400 truncate tabular-nums">
+                {events.length} dated records
+                {lastUpdated ? ` · Updated ${lastUpdated}` : ''}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => void loadCalendarData()}
+              disabled={loading}
+              title="Refresh live calendar records"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200 hover:bg-stone-50 dark:hover:bg-stone-800 transition-colors disabled:opacity-60"
+            >
+              {loading ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="w-3.5 h-3.5" />
+              )}
+              <span className="hidden sm:inline">Refresh</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => openAddBranch()}
+              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-semibold rounded-lg bg-orange-600 text-white hover:bg-orange-700 transition-colors whitespace-nowrap"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Add Branch</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                const now = new Date();
+                const pad = (n: number) => String(n).padStart(2, '0');
+                handleAssignPm(
+                  `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`
+                );
+              }}
+              title="Open full PM form in CMMS"
+              className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200 hover:bg-stone-50 dark:hover:bg-stone-800 transition-colors whitespace-nowrap"
+            >
+              <CalendarDays className="w-3.5 h-3.5" />
+              <span className="hidden md:inline">PM Form</span>
+            </button>
+
+            <a
+              href={backUrl}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200 hover:bg-stone-50 dark:hover:bg-stone-800 transition-colors whitespace-nowrap"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">CMMS</span>
+            </a>
+
+            <button
+              type="button"
+              onClick={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
+              aria-label={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
+              title={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
+              className="p-1.5 rounded-lg border border-stone-200 dark:border-stone-700 text-stone-600 dark:text-stone-300 hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors"
+            >
+              {theme === 'light' ? (
+                <Moon className="w-4 h-4" />
+              ) : (
+                <Sun className="w-4 h-4" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleSignOut}
+              aria-label="Sign out"
+              title={`Signed in as ${authUser.displayName} — Sign out`}
+              className="p-1.5 rounded-lg border border-stone-200 dark:border-stone-700 text-stone-600 dark:text-stone-300 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition-colors"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Full-Width Calendar Workspace */}
+      <main className="flex-1 max-w-[1600px] w-full mx-auto px-4 sm:px-6 py-5 space-y-4">
+        {notice && (
+          <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-xs font-medium text-emerald-800 dark:text-emerald-200">
+            <span>{notice}</span>
+            <button
+              type="button"
+              onClick={() => setNotice(null)}
+              aria-label="Dismiss notice"
+              className="p-0.5 rounded hover:bg-emerald-100 dark:hover:bg-emerald-900/50"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {loadError && (
+          <div className="px-3.5 py-2.5 rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-xs text-amber-800 dark:text-amber-200">
+            {loadError} Showing locally cached calendar records.
+          </div>
+        )}
+
+        <UnifiedCalendarView
+          events={events}
+          calendarYear={calendarYear}
+          calendarMonth={calendarMonth}
+          onChangeYear={setCalendarYear}
+          onChangeMonth={setCalendarMonth}
+          showSearchInput
+          onAssignPm={handleAssignPm}
+          onAddBranchPm={(dateStr) => openAddBranch(dateStr)}
+          onNavigateModule={handleNavigateModule}
+        />
+
+        <AddBranchMaintenanceModal
+          isOpen={addBranchOpen}
+          initialDate={addBranchDate}
+          onClose={() => setAddBranchOpen(false)}
+          onSave={handleSaveBranchMaintenance}
+        />
+      </main>
+    </div>
+  );
+};

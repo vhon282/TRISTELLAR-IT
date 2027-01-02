@@ -102,6 +102,12 @@ const BADGE_MAP: Record<
       'bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950/50 dark:text-sky-300 dark:border-sky-800/70',
     icon: <BookmarkCheck className="w-3.5 h-3.5 shrink-0" />,
   },
+  Disposed: {
+    classes:
+      'bg-stone-200/80 text-stone-700 border-stone-300 dark:bg-stone-800 dark:text-stone-300 dark:border-stone-700',
+    icon: <XCircle className="w-3.5 h-3.5 shrink-0" />,
+    label: 'Trash / Disposed',
+  },
   Urgent: {
     classes:
       'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800/70',

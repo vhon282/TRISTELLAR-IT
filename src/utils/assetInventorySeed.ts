@@ -5,6 +5,7 @@ import {
   OperationalStatus,
 } from '../types/cmms';
 import { matchHardwarePhotoLocally } from './assetPhotos';
+import { classifyAssetCategory } from './assetCategorizer';
 
 export const ASSET_INVENTORY_ASSET_PATH = `${import.meta.env.BASE_URL}assets/aistudio/ASSET_INVENTORY_e79f7d87`;
 
@@ -222,9 +223,22 @@ export function parseAssetInventoryCsvText(rawText: string): Asset[] {
     const resolvedCode = rawAssetCode || `INV-${branch.tag}-${paddedSeq}`;
     const resolvedName = rawName || 'Unnamed Equipment';
 
+    const resolvedCategory = classifyAssetCategory(
+      {
+        equipmentName: resolvedName,
+        assetCode: resolvedCode,
+        brand: rawBrand || 'N/A',
+        model: rawModel || 'N/A',
+        specification: rawSpec,
+      },
+      get(catIdx)
+    ).category;
+
     const specParts = [
       rawSpec,
-      cat.label !== cat.category ? `Type: ${cat.label}` : '',
+      cat.label !== resolvedCategory && cat.label !== 'Peripherals'
+        ? `Type: ${cat.label}`
+        : '',
       qtyRaw > 1 ? `Qty: ${qtyRaw}` : '',
     ].filter(Boolean);
 
@@ -240,7 +254,7 @@ export function parseAssetInventoryCsvText(rawText: string): Asset[] {
       equipmentName: resolvedName,
       assetCode: resolvedCode,
       serialNumber: rawSerial || 'N/A',
-      category: cat.category,
+      category: resolvedCategory,
       brand: rawBrand || 'N/A',
       model: rawModel || 'N/A',
       specification: specParts.join(' · '),

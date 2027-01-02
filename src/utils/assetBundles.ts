@@ -1,4 +1,5 @@
 import { AssetBundle, AssetCategory } from '../types/cmms';
+import { isValidAssetCategory } from './assetCategorizer';
 
 /**
  * Generates deterministic linear barcode bar widths for an alphanumeric code
@@ -125,9 +126,7 @@ export function decodeBundleFromQueryParam(rawParam: string): {
     }
 
     const validCat = (cat: string): AssetCategory =>
-      cat === 'Computer' || cat === 'Printer' || cat === 'Peripherals'
-        ? cat
-        : 'Computer';
+      isValidAssetCategory(cat) ? cat : 'Computer';
 
     const bundle: AssetBundle = {
       id: typeof parsed.id === 'string' && parsed.id ? parsed.id : `scan-${parsed.c}`,

@@ -1,7 +1,8 @@
 -- ============================================================================
 -- TRISTELLAR IT DEPT. CMMS — Complete Supabase PostgreSQL Schema
--- Paste and execute this entire script in the Supabase SQL Editor.
--- Row Level Security (RLS) is explicitly DISABLED for initial testing.
+-- Paste and execute this script in the Supabase SQL Editor.
+-- Row Level Security (RLS) is ENABLED on all tables; operator access requires
+-- a valid Supabase Auth session (keep public email sign-ups DISABLED).
 -- ============================================================================
 
 -- 1. ASSET REGISTRY
@@ -10,7 +11,7 @@ CREATE TABLE IF NOT EXISTS public.assets (
   equipment_name TEXT NOT NULL,
   asset_code TEXT NOT NULL,
   serial_number TEXT NOT NULL DEFAULT '',
-  category TEXT NOT NULL CHECK (category IN ('Computer', 'Printer', 'Peripherals')),
+  category TEXT NOT NULL,
   brand TEXT NOT NULL DEFAULT '',
   model TEXT NOT NULL DEFAULT '',
   specification TEXT NOT NULL DEFAULT '',
@@ -262,12 +263,11 @@ CREATE TABLE IF NOT EXISTS public.it_notes (
 
 CREATE INDEX IF NOT EXISTS idx_it_notes_updated ON public.it_notes (updated_at DESC);
 
--- 16. CMMS OPERATORS / USERS
+-- 16. LEGACY CMMS OPERATORS METADATA (DO NOT store plaintext passwords; use Supabase Auth)
 CREATE TABLE IF NOT EXISTS public.cmms_users (
   username TEXT PRIMARY KEY,
   display_name TEXT NOT NULL,
   role TEXT NOT NULL,
-  password TEXT NOT NULL,
   is_active BOOLEAN NOT NULL DEFAULT TRUE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -281,15 +281,8 @@ CREATE TABLE IF NOT EXISTS public.cmms_settings (
 );
 
 -- ============================================================================
--- SEED DEFAULT IT OPERATORS & SYSTEM SETTINGS
+-- SEED SYSTEM SETTINGS (operator accounts are managed in Supabase Auth only)
 -- ============================================================================
-INSERT INTO public.cmms_users (username, display_name, role, password)
-VALUES
-  ('mac', 'Mac', 'IT Lead', '123'),
-  ('francis', 'Francis', 'IT Support', '123'),
-  ('vhon', 'Vhon', 'IT Support', '123')
-ON CONFLICT (username) DO NOTHING;
-
 INSERT INTO public.cmms_settings (key, value)
 VALUES (
   'cmms_metadata',
@@ -298,26 +291,66 @@ VALUES (
 ON CONFLICT (key) DO NOTHING;
 
 -- ============================================================================
--- DISABLE ROW LEVEL SECURITY (RLS) FOR INITIAL TESTING
+-- ENABLE ROW LEVEL SECURITY (RLS) & AUTHENTICATED OPERATOR POLICIES
 -- ============================================================================
-ALTER TABLE public.assets DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.asset_bundles DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.maintenance_tasks DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.helpdesk_reports DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.helpdesk_tickets DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.spare_parts DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.disposal_items DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.anydesk_entries DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.cctv_entries DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.radio_entries DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.wifi_authorized_devices DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.wifi_vouchers DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.wifi_voucher_submissions DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.google_sheet_links DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.team_chat_messages DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.it_notes DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.cmms_users DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.cmms_settings DISABLE ROW LEVEL SECURITY;
+DO $$
+DECLARE
+  tbl TEXT;
+  operator_tables TEXT[] := ARRAY[
+    'assets',
+    'asset_bundles',
+    'maintenance_tasks',
+    'helpdesk_reports',
+    'helpdesk_tickets',
+    'spare_parts',
+    'disposal_items',
+    'anydesk_entries',
+    'cctv_entries',
+    'radio_entries',
+    'wifi_authorized_devices',
+    'wifi_vouchers',
+    'google_sheet_links',
+    'team_chat_messages',
+    'it_notes',
+    'cmms_settings'
+  ];
+BEGIN
+  FOREACH tbl IN ARRAY operator_tables LOOP
+    EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', tbl);
+    EXECUTE format('REVOKE ALL ON TABLE public.%I FROM anon, authenticated', tbl);
+    EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.%I TO authenticated', tbl);
+    EXECUTE format('DROP POLICY IF EXISTS "Authenticated operators full access" ON public.%I', tbl);
+    EXECUTE format(
+      'CREATE POLICY "Authenticated operators full access" ON public.%I FOR ALL TO authenticated USING (auth.uid() IS NOT NULL) WITH CHECK (auth.uid() IS NOT NULL)',
+      tbl
+    );
+  END LOOP;
+END $$;
+
+-- Public Wi-Fi voucher intake: anonymous users may INSERT only; operators may read/delete.
+ALTER TABLE public.wifi_voucher_submissions ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE public.wifi_voucher_submissions FROM anon, authenticated;
+GRANT INSERT ON TABLE public.wifi_voucher_submissions TO anon, authenticated;
+GRANT SELECT, DELETE ON TABLE public.wifi_voucher_submissions TO authenticated;
+
+DROP POLICY IF EXISTS "Public can submit wifi voucher registration" ON public.wifi_voucher_submissions;
+CREATE POLICY "Public can submit wifi voucher registration"
+  ON public.wifi_voucher_submissions FOR INSERT TO anon, authenticated
+  WITH CHECK (length(trim(full_name)) > 0);
+
+DROP POLICY IF EXISTS "Authenticated operators can read voucher submissions" ON public.wifi_voucher_submissions;
+CREATE POLICY "Authenticated operators can read voucher submissions"
+  ON public.wifi_voucher_submissions FOR SELECT TO authenticated
+  USING (auth.uid() IS NOT NULL);
+
+DROP POLICY IF EXISTS "Authenticated operators can delete voucher submissions" ON public.wifi_voucher_submissions;
+CREATE POLICY "Authenticated operators can delete voucher submissions"
+  ON public.wifi_voucher_submissions FOR DELETE TO authenticated
+  USING (auth.uid() IS NOT NULL);
+
+-- Lock down legacy cmms_users table completely from browser clients.
+ALTER TABLE public.cmms_users ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE public.cmms_users FROM anon, authenticated;
 
 -- 18. DELTA MONITOR WATERMARK STATE
 CREATE TABLE IF NOT EXISTS public.monitor_state (
@@ -359,8 +392,23 @@ CREATE INDEX IF NOT EXISTS idx_cmms_deltas_status_detected
 CREATE INDEX IF NOT EXISTS idx_cmms_deltas_detected
   ON public.cmms_deltas (detected_at DESC);
 
-ALTER TABLE public.monitor_state DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.cmms_deltas DISABLE ROW LEVEL SECURITY;
+ALTER TABLE public.monitor_state ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE public.monitor_state FROM anon, authenticated;
+GRANT SELECT, INSERT, UPDATE ON TABLE public.monitor_state TO authenticated;
+DROP POLICY IF EXISTS "Authenticated operators monitor_state access" ON public.monitor_state;
+CREATE POLICY "Authenticated operators monitor_state access"
+  ON public.monitor_state FOR ALL TO authenticated
+  USING (auth.uid() IS NOT NULL)
+  WITH CHECK (auth.uid() IS NOT NULL);
+
+ALTER TABLE public.cmms_deltas ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE public.cmms_deltas FROM anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.cmms_deltas TO authenticated;
+DROP POLICY IF EXISTS "Authenticated operators cmms_deltas access" ON public.cmms_deltas;
+CREATE POLICY "Authenticated operators cmms_deltas access"
+  ON public.cmms_deltas FOR ALL TO authenticated
+  USING (auth.uid() IS NOT NULL)
+  WITH CHECK (auth.uid() IS NOT NULL);
 
 DO $$
 BEGIN
@@ -404,7 +452,14 @@ INSERT INTO public.monitor_state (id, last_checked_at, last_sync_status, last_de
 VALUES ('research_agent', NOW() - INTERVAL '24 hours', 'idle', 0)
 ON CONFLICT (id) DO NOTHING;
 
-ALTER TABLE public.improvement_research DISABLE ROW LEVEL SECURITY;
+ALTER TABLE public.improvement_research ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE public.improvement_research FROM anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.improvement_research TO authenticated;
+DROP POLICY IF EXISTS "Authenticated operators improvement_research access" ON public.improvement_research;
+CREATE POLICY "Authenticated operators improvement_research access"
+  ON public.improvement_research FOR ALL TO authenticated
+  USING (auth.uid() IS NOT NULL)
+  WITH CHECK (auth.uid() IS NOT NULL);
 
 DO $$
 BEGIN

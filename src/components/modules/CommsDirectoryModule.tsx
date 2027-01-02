@@ -34,6 +34,7 @@ import { ModuleGoogleSheetsBar } from '../ui/ModuleGoogleSheetsBar';
 import { CsvImportModal } from '../modals/CsvImportModal';
 import { VoucherPrintModal } from '../modals/VoucherPrintModal';
 import { exportToCsv, generateUid, pickField } from '../../utils/csv';
+import { safeAnydeskUri } from '../../utils/safeUrl';
 import { isPortalVoucherRowSet, parsePortalVoucherRows } from '../../utils/wifiVouchers';
 import {
   buildCurrentHostVoucherFormUrl,
@@ -207,7 +208,18 @@ export const CommsDirectoryModule: React.FC<CommsDirectoryModuleProps> = ({
   const filteredAnydesk = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return [...anydeskEntries]
-      .sort((a, b) => Number(b.isFavorite) - Number(a.isFavorite))
+      .sort((a, b) => {
+        const aIsKiosk = /\bkiosk\s*\d*/i.test(a.serverOrPcName);
+        const bIsKiosk = /\bkiosk\s*\d*/i.test(b.serverOrPcName);
+        if (aIsKiosk !== bIsKiosk) return aIsKiosk ? -1 : 1;
+        if (aIsKiosk && bIsKiosk) {
+          return a.serverOrPcName.localeCompare(b.serverOrPcName, undefined, {
+            numeric: true,
+            sensitivity: 'base',
+          });
+        }
+        return Number(b.isFavorite) - Number(a.isFavorite);
+      })
       .filter((item) => {
         if (!q) return true;
         return (
@@ -854,7 +866,7 @@ export const CommsDirectoryModule: React.FC<CommsDirectoryModuleProps> = ({
                     )}
                   </button>
                   <a
-                    href={`anydesk:${entry.anydeskId.replace(/\s+/g, '')}`}
+                    href={safeAnydeskUri(entry.anydeskId)}
                     className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md bg-rose-600 text-white hover:bg-rose-700 transition-colors whitespace-nowrap"
                   >
                     <ExternalLink className="w-3.5 h-3.5" />

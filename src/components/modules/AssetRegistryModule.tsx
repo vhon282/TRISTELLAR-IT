@@ -18,12 +18,25 @@ import {
   Loader2,
   LayoutGrid,
   Table2,
+  ArrowUpRight,
+  ArrowDownLeft,
+  ArrowRightLeft,
+  ScanBarcode,
+  AlertTriangle,
+  History,
+  Printer,
+  Wrench,
+  Archive,
+  FolderSync,
 } from 'lucide-react';
 import {
   Asset,
   AssetBundle,
   AssetCategory,
   AssetCondition,
+  AuditSession,
+  CustodyEvent,
+  DisposalKeepItem,
   GoogleSheetLink,
   GoogleSheetTargetModule,
   MaintenanceTask,
@@ -44,11 +57,33 @@ import { StatusBadge } from '../ui/StatusBadge';
 import { Modal } from '../ui/Modal';
 import { ModuleGoogleSheetsBar } from '../ui/ModuleGoogleSheetsBar';
 import { AssetLabelModal } from '../modals/AssetLabelModal';
+import {
+  BulkTransferModal,
+  BulkTransferPayload,
+} from '../modals/BulkTransferModal';
+import {
+  BulkEditAssetsModal,
+  BulkEditPatch,
+} from '../modals/BulkEditAssetsModal';
+import { BulkLabelsModal } from '../modals/BulkLabelsModal';
 import { AssetBundleBuilderModal } from '../modals/AssetBundleBuilderModal';
 import { BundleLabelModal } from '../modals/BundleLabelModal';
+import {
+  CheckoutHandoverModal,
+  CheckoutSubmission,
+} from '../modals/CheckoutHandoverModal';
 import { CsvImportModal } from '../modals/CsvImportModal';
+import { SmartCategorizeModal } from '../modals/SmartCategorizeModal';
+import { AssetAuditPanel } from './AssetAuditPanel';
 import { exportToCsv, generateUid, pickField } from '../../utils/csv';
 import { countBundleTotalItems } from '../../utils/assetBundles';
+import { isAssetBadAndDown, isReturnOverdue } from '../../utils/itamHelpers';
+import {
+  ALL_ASSET_CATEGORIES,
+  classifyAssetCategory,
+  computeSmartCategoryPlan,
+  getCategoryBadgeClass,
+} from '../../utils/assetCategorizer';
 import {
   matchHardwarePhotoLocally,
   normalizeAssetPhotoValue,
@@ -62,13 +97,25 @@ interface AssetRegistryModuleProps {
   maintenanceTasks: MaintenanceTask[];
   assetBundles: AssetBundle[];
   initialBranchFilter?: string;
-  initialViewMode?: 'inventory' | 'schedule' | 'bundles';
-  onViewModeChange?: (mode: 'inventory' | 'schedule' | 'bundles') => void;
+  initialViewMode?: 'inventory' | 'schedule' | 'bundles' | 'audit';
+  onViewModeChange?: (mode: 'inventory' | 'schedule' | 'bundles' | 'audit') => void;
+  auditSessions?: AuditSession[];
+  operatorName?: string;
+  onSaveAuditSession?: (session: AuditSession) => void;
+  onCheckoutAsset?: (asset: Asset, submission: CheckoutSubmission) => void;
+  onCheckoutBundle?: (bundle: AssetBundle, submission: CheckoutSubmission) => void;
+  onLogTicketForAsset?: (asset: Asset) => void;
+  disposalItems?: DisposalKeepItem[];
+  onSendAssetToDisposal?: (asset: Asset) => void;
+  onMoveAssetToTrash?: (asset: Asset) => void;
   googleSheetLinks: GoogleSheetLink[];
   onAddSheetLink: (defaultTarget: GoogleSheetTargetModule) => void;
   onEditSheetLink: (link: GoogleSheetLink) => void;
   onSaveAsset: (asset: Asset) => void;
   onBatchUpdateAssetPhotos?: (updates: Record<string, string>) => void;
+  onBatchUpdateAssetCategories?: (updates: Record<string, AssetCategory>) => void;
+  onBatchUpdateAssets?: (assetIds: string[], patch: BulkEditPatch) => void;
+  onBatchTransferAssets?: (assetIds: string[], payload: BulkTransferPayload) => void;
   onDeleteAsset: (assetId: string) => void;
   onSaveBundle: (bundle: AssetBundle) => void;
   onDeleteBundle: (bundleId: string) => void;
@@ -134,11 +181,23 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
   initialBranchFilter = 'ALL',
   initialViewMode = 'inventory',
   onViewModeChange,
+  auditSessions = [],
+  operatorName = 'IT Operator',
+  onSaveAuditSession,
+  onCheckoutAsset,
+  onCheckoutBundle,
+  onLogTicketForAsset,
+  disposalItems = [],
+  onSendAssetToDisposal,
+  onMoveAssetToTrash,
   googleSheetLinks,
   onAddSheetLink,
   onEditSheetLink,
   onSaveAsset,
   onBatchUpdateAssetPhotos,
+  onBatchUpdateAssetCategories,
+  onBatchUpdateAssets,
+  onBatchTransferAssets,
   onDeleteAsset,
   onSaveBundle,
   onDeleteBundle,
@@ -146,10 +205,10 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
   onBulkImportAssetsAndPm,
   onOpenMaintenanceForAsset,
 }) => {
-  const [viewMode, setViewModeState] = useState<'inventory' | 'schedule' | 'bundles'>(
+  const [viewMode, setViewModeState] = useState<'inventory' | 'schedule' | 'bundles' | 'audit'>(
     initialViewMode
   );
-  const setViewMode = (mode: 'inventory' | 'schedule' | 'bundles') => {
+  const setViewMode = (mode: 'inventory' | 'schedule' | 'bundles' | 'audit') => {
     setViewModeState(mode);
     onViewModeChange?.(mode);
   };
@@ -177,12 +236,52 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
   const photoFileInputRef = React.useRef<HTMLInputElement | null>(null);
   const [isCsvOpen, setIsCsvOpen] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [confirmTrashAssetId, setConfirmTrashAssetId] = useState<string | null>(null);
+  const [disposalActionNotice, setDisposalActionNotice] = useState<string | null>(null);
+  const [smartCategorizeOpen, setSmartCategorizeOpen] = useState(false);
+  const [categorySyncNotice, setCategorySyncNotice] = useState<string | null>(null);
+
+  const smartCategoryPlan = useMemo(
+    () => computeSmartCategoryPlan(assets),
+    [assets]
+  );
+
+  const categoryCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const cat of ALL_ASSET_CATEGORIES) counts[cat] = 0;
+    for (const a of assets) {
+      if (branchFilter !== 'ALL' && a.branchLocation !== branchFilter) continue;
+      counts[a.category] = (counts[a.category] || 0) + 1;
+    }
+    return counts;
+  }, [assets, branchFilter]);
+
+  const disposalByTagMap = useMemo(() => {
+    const map = new Map<string, DisposalKeepItem>();
+    for (const d of disposalItems) {
+      const key = (d.assetTag || '').replace(/\s+/g, '').toUpperCase();
+      if (key) map.set(key, d);
+    }
+    return map;
+  }, [disposalItems]);
 
   // Computer Set Bundles state
   const [bundleBuilderOpen, setBundleBuilderOpen] = useState(false);
   const [editingBundle, setEditingBundle] = useState<AssetBundle | null>(null);
   const [labelBundle, setLabelBundle] = useState<AssetBundle | null>(null);
   const [confirmDeleteBundleId, setConfirmDeleteBundleId] = useState<string | null>(null);
+
+  // Check-Out / Check-In & Digital Handover state
+  const [checkoutAsset, setCheckoutAsset] = useState<Asset | null>(null);
+  const [checkoutBundle, setCheckoutBundle] = useState<AssetBundle | null>(null);
+  const [checkoutPrintMode, setCheckoutPrintMode] = useState(false);
+  const [checkoutPrintEvent, setCheckoutPrintEvent] = useState<CustodyEvent | null>(null);
+
+  // Bulk select / transfer / edit / multi-label print state
+  const [selectedAssetIds, setSelectedAssetIds] = useState<Set<string>>(() => new Set());
+  const [bulkTransferTargets, setBulkTransferTargets] = useState<Asset[] | null>(null);
+  const [bulkEditOpen, setBulkEditOpen] = useState(false);
+  const [bulkLabelsOpen, setBulkLabelsOpen] = useState(false);
 
   // Sync external branch click from dashboard
   React.useEffect(() => {
@@ -214,6 +313,60 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
       );
     });
   }, [assets, searchQuery, branchFilter, categoryFilter, statusFilter, conditionFilter]);
+
+  const selectedAssets = useMemo(
+    () => assets.filter((a) => selectedAssetIds.has(a.id)),
+    [assets, selectedAssetIds]
+  );
+
+  const allFilteredSelected =
+    filteredAssets.length > 0 &&
+    filteredAssets.every((a) => selectedAssetIds.has(a.id));
+
+  const toggleAssetSelected = (assetId: string) => {
+    setSelectedAssetIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(assetId)) next.delete(assetId);
+      else next.add(assetId);
+      return next;
+    });
+  };
+
+  const toggleSelectAllFiltered = () => {
+    setSelectedAssetIds((prev) => {
+      const next = new Set(prev);
+      if (allFilteredSelected) {
+        for (const a of filteredAssets) next.delete(a.id);
+      } else {
+        for (const a of filteredAssets) next.add(a.id);
+      }
+      return next;
+    });
+  };
+
+  const clearSelection = () => setSelectedAssetIds(new Set());
+
+  const handleExportSelectedCsv = () => {
+    if (selectedAssets.length === 0) return;
+    exportToCsv(
+      `tristellar-selected-assets-${new Date().toISOString().slice(0, 10)}.csv`,
+      [
+        { key: 'assetCode', label: 'Asset Code' },
+        { key: 'equipmentName', label: 'Equipment Name' },
+        { key: 'serialNumber', label: 'Serial Number' },
+        { key: 'category', label: 'Category' },
+        { key: 'brand', label: 'Brand' },
+        { key: 'model', label: 'Model' },
+        { key: 'branchLocation', label: 'Branch Location' },
+        { key: 'assignedTo', label: 'Assigned To' },
+        { key: 'condition', label: 'Condition' },
+        { key: 'operationalStatus', label: 'Operational Status' },
+        { key: 'lastMaintenanceDate', label: 'Last Maintenance Date' },
+      ],
+      selectedAssets
+    );
+    setDisposalActionNotice(`Exported ${selectedAssets.length} selected assets to CSV.`);
+  };
 
   const filteredBundles = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -495,18 +648,13 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
         `IMP-${Math.floor(10000 + Math.random() * 89999)}`;
       const serialNumber = pickField(row, ['Serial Number', 'Serial No', 'Serial', 'SN']);
       const rawCat = pickField(row, ['Category', 'Type']);
-      const category: AssetCategory =
-        rawCat.toLowerCase().includes('print')
-          ? 'Printer'
-          : rawCat.toLowerCase().includes('periph') ||
-            rawCat.toLowerCase().includes('switch') ||
-            rawCat.toLowerCase().includes('ups') ||
-            rawCat.toLowerCase().includes('scanner')
-          ? 'Peripherals'
-          : 'Computer';
       const brand = pickField(row, ['Brand', 'Manufacturer']);
       const model = pickField(row, ['Model']);
       const specification = pickField(row, ['Specification', 'Specs', 'Spec']);
+      const category: AssetCategory = classifyAssetCategory(
+        { equipmentName, assetCode, brand, model, specification },
+        rawCat
+      ).category;
       const branchLocation =
         pickField(row, ['Branch Location', 'Branch', 'Location']) || 'Main';
       const assignedTo = pickField(row, [
@@ -636,7 +784,9 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
           <p className="text-sm text-stone-500 dark:text-stone-400 mt-0.5 tabular-nums">
             {viewMode === 'bundles'
               ? `Showing ${filteredBundles.length} of ${assetBundles.length} bundled computer sets with QR & barcode tags`
-              : `Showing ${filteredAssets.length} of ${assets.length} tracked IT assets across branches`}
+              : viewMode === 'audit'
+                ? 'Scan barcodes or QR tags to verify asset presence across branches'
+                : `Showing ${filteredAssets.length} of ${assets.length} tracked IT assets across branches`}
           </p>
         </div>
 
@@ -652,7 +802,7 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
               }`}
             >
               <Layers className="w-3.5 h-3.5" />
-              <span>Master Inventory View</span>
+              <span>Master Inventory</span>
             </button>
             <button
               type="button"
@@ -664,7 +814,7 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
               }`}
             >
               <CalendarClock className="w-3.5 h-3.5" />
-              <span>Maintenance Schedule View</span>
+              <span>PM Schedule</span>
             </button>
             <button
               type="button"
@@ -676,14 +826,26 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
               }`}
             >
               <Package className="w-3.5 h-3.5" />
-              <span>Issued Sets &amp; Bundles</span>
+              <span>Kits &amp; Bundles</span>
               <span className="font-mono text-[11px] tabular-nums text-stone-500 dark:text-stone-400">
                 ({assetBundles.length})
               </span>
             </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('audit')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                viewMode === 'audit'
+                  ? 'bg-white dark:bg-stone-900 text-stone-900 dark:text-stone-100 shadow-xs'
+                  : 'text-stone-600 dark:text-stone-400 hover:text-stone-900 dark:hover:text-stone-200'
+              }`}
+            >
+              <ScanBarcode className="w-3.5 h-3.5" />
+              <span>Audit Mode</span>
+            </button>
           </div>
 
-          {viewMode === 'bundles' ? (
+          {viewMode === 'audit' ? null : viewMode === 'bundles' ? (
             <button
               type="button"
               onClick={() => {
@@ -697,6 +859,22 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
             </button>
           ) : (
             <>
+              <button
+                type="button"
+                onClick={() => setSmartCategorizeOpen(true)}
+                disabled={assets.length === 0}
+                title="Smartly review and move assets into the most accurate category"
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200 hover:bg-stone-50 dark:hover:bg-stone-800 transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
+              >
+                <FolderSync className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                <span>Smart Organize</span>
+                {smartCategoryPlan.changedCount > 0 && (
+                  <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold font-mono tabular-nums bg-orange-100 text-orange-700 dark:bg-orange-950/60 dark:text-orange-300">
+                    {smartCategoryPlan.changedCount}
+                  </span>
+                )}
+              </button>
+
               <button
                 type="button"
                 onClick={handleAutoMatchAllPhotos}
@@ -798,6 +976,48 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
         </div>
       )}
 
+      {disposalActionNotice && (
+        <div className={`flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl border text-xs ${
+          disposalActionNotice.startsWith('Moved ')
+            ? 'border-rose-200 dark:border-rose-900/50 bg-rose-50 dark:bg-rose-950/30 text-rose-800 dark:text-rose-200'
+            : 'border-amber-200 dark:border-amber-900/50 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-200'
+        }`}>
+          <div className="flex items-center gap-2 min-w-0">
+            {disposalActionNotice.startsWith('Moved ') ? (
+              <Trash2 className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
+            ) : (
+              <Archive className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+            )}
+            <span className="truncate">{disposalActionNotice}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setDisposalActionNotice(null)}
+            aria-label="Dismiss disposal notice"
+            className="p-1 rounded-md opacity-70 hover:opacity-100"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {categorySyncNotice && (
+        <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl border border-emerald-200 dark:border-emerald-900/50 bg-emerald-50 dark:bg-emerald-950/30 text-xs text-emerald-800 dark:text-emerald-200">
+          <div className="flex items-center gap-2 min-w-0">
+            <FolderSync className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            <span className="truncate">{categorySyncNotice}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setCategorySyncNotice(null)}
+            aria-label="Dismiss category notice"
+            className="p-1 rounded-md opacity-70 hover:opacity-100"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Multi-column filter bar */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 p-3.5 rounded-xl bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800">
         <div className="lg:col-span-2 relative">
@@ -868,8 +1088,62 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
         </select>
       </div>
 
-      {/* Data Table */}
-      {viewMode === 'bundles' ? (
+      {/* Clickable Category Breakdown Bar */}
+      {(viewMode === 'inventory' || viewMode === 'schedule') && (
+        <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+          <button
+            type="button"
+            onClick={() => setCategoryFilter('ALL')}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-medium whitespace-nowrap shrink-0 transition-all ${
+              categoryFilter === 'ALL'
+                ? 'bg-stone-900 text-white border-stone-900 dark:bg-stone-100 dark:text-stone-900 dark:border-stone-100'
+                : 'bg-white dark:bg-stone-900 text-stone-600 dark:text-stone-300 border-stone-200 dark:border-stone-800 hover:bg-stone-50 dark:hover:bg-stone-800'
+            }`}
+          >
+            <span>All</span>
+            <span className="font-mono tabular-nums text-[10px] opacity-80">
+              {branchFilter === 'ALL'
+                ? assets.length
+                : assets.filter((a) => a.branchLocation === branchFilter).length}
+            </span>
+          </button>
+          {ALL_ASSET_CATEGORIES.map((cat) => {
+            const count = categoryCounts[cat] || 0;
+            if (count === 0 && categoryFilter !== cat) return null;
+            const active = categoryFilter === cat;
+            return (
+              <button
+                key={cat}
+                type="button"
+                onClick={() =>
+                  setCategoryFilter((prev) => (prev === cat ? 'ALL' : cat))
+                }
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-medium whitespace-nowrap shrink-0 transition-all ${
+                  active
+                    ? 'ring-2 ring-orange-500/50 border-orange-400 ' +
+                      getCategoryBadgeClass(cat)
+                    : getCategoryBadgeClass(cat) + ' opacity-85 hover:opacity-100'
+                }`}
+              >
+                <span>{cat}</span>
+                <span className="font-mono tabular-nums text-[10px] font-semibold">
+                  {count}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Data Table / Audit Mode */}
+      {viewMode === 'audit' ? (
+        <AssetAuditPanel
+          assets={assets}
+          auditSessions={auditSessions}
+          operatorName={operatorName}
+          onSaveAuditSession={(session) => onSaveAuditSession?.(session)}
+        />
+      ) : viewMode === 'bundles' ? (
         <div className="bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 rounded-xl overflow-hidden">
           {filteredBundles.length === 0 ? (
             <div className="p-12 text-center space-y-3">
@@ -943,6 +1217,23 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
                             {bundle.bundleName}
                             {bundle.department ? ` · ${bundle.department}` : ''}
                           </div>
+                          {bundle.custodyStatus === 'checked_out' && (
+                            <div className="mt-1 flex flex-wrap items-center gap-1">
+                              <span
+                                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                                  isReturnOverdue(bundle.custodyStatus, bundle.expectedReturnDate)
+                                    ? 'bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300'
+                                    : 'bg-orange-100 dark:bg-orange-950/50 text-orange-700 dark:text-orange-300'
+                                }`}
+                              >
+                                {isReturnOverdue(bundle.custodyStatus, bundle.expectedReturnDate) && (
+                                  <AlertTriangle className="w-2.5 h-2.5" />
+                                )}
+                                Checked Out
+                                {bundle.expectedReturnDate ? ` · Due ${bundle.expectedReturnDate}` : ''}
+                              </span>
+                            </div>
+                          )}
                         </td>
                         <td className="px-4 py-3 align-top whitespace-nowrap font-medium text-stone-800 dark:text-stone-200">
                           {bundle.branchLocation}
@@ -995,6 +1286,37 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
                               </>
                             ) : (
                               <>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setCheckoutAsset(null);
+                                    setCheckoutPrintMode(false);
+                                    setCheckoutPrintEvent(null);
+                                    setCheckoutBundle(bundle);
+                                  }}
+                                  title={
+                                    bundle.custodyStatus === 'checked_out'
+                                      ? 'Check In entire kit'
+                                      : 'Check Out entire kit in 1 click'
+                                  }
+                                  className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-md transition-colors ${
+                                    bundle.custodyStatus === 'checked_out'
+                                      ? 'bg-amber-600 text-white hover:bg-amber-700'
+                                      : 'bg-orange-600 text-white hover:bg-orange-700'
+                                  }`}
+                                >
+                                  {bundle.custodyStatus === 'checked_out' ? (
+                                    <>
+                                      <ArrowDownLeft className="w-3.5 h-3.5" />
+                                      <span>Check In Kit</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <ArrowUpRight className="w-3.5 h-3.5" />
+                                      <span>Check Out Kit</span>
+                                    </>
+                                  )}
+                                </button>
                                 <button
                                   type="button"
                                   onClick={() => setLabelBundle(bundle)}
@@ -1084,12 +1406,24 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
                   const resolvedUrl = !brokenPhotoIds[asset.id]
                     ? resolveAssetPhotoDisplayUrl(asset.photoUrl)
                     : null;
+                  const isSelected = selectedAssetIds.has(asset.id);
                   return (
                     <div
                       key={asset.id}
-                      className="rounded-xl border border-stone-200 dark:border-stone-800 bg-stone-50/40 dark:bg-stone-950/40 p-3.5 space-y-3"
+                      className={`rounded-xl border p-3.5 space-y-3 transition-colors ${
+                        isSelected
+                          ? 'border-orange-400 dark:border-orange-600 bg-orange-50/40 dark:bg-orange-950/20'
+                          : 'border-stone-200 dark:border-stone-800 bg-stone-50/40 dark:bg-stone-950/40'
+                      }`}
                     >
                       <div className="flex items-start gap-3">
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onChange={() => toggleAssetSelected(asset.id)}
+                          aria-label={`Select ${asset.assetCode}`}
+                          className="mt-1 rounded border-stone-300 text-orange-600 focus:ring-orange-500 shrink-0 cursor-pointer"
+                        />
                         {resolvedUrl ? (
                           <button
                             type="button"
@@ -1141,7 +1475,14 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
                           {' · '}
                           <span>{asset.assignedTo || 'Unassigned'}</span>
                         </div>
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex items-center gap-1.5 flex-wrap justify-end">
+                          <span
+                            className={`inline-flex items-center px-1.5 py-0.5 rounded-md border text-[10px] font-medium ${getCategoryBadgeClass(
+                              asset.category
+                            )}`}
+                          >
+                            {asset.category}
+                          </span>
                           <StatusBadge value={asset.condition} />
                           <span className="font-mono text-[10px]">
                             PM: {asset.lastMaintenanceDate || '—'}
@@ -1149,7 +1490,77 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
                         </div>
                       </div>
 
-                      <div className="flex items-center justify-end gap-1.5 pt-2 border-t border-stone-200/70 dark:border-stone-800">
+                      <div className="flex flex-wrap items-center justify-end gap-1.5 pt-2 border-t border-stone-200/70 dark:border-stone-800">
+                        {isAssetBadAndDown(asset) && (() => {
+                          const existing = disposalByTagMap.get(
+                            (asset.assetCode || '').replace(/\s+/g, '').toUpperCase()
+                          );
+                          return (
+                            <>
+                              {onSendAssetToDisposal && existing?.status !== 'For Disposal' && existing?.status !== 'Disposed' && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onSendAssetToDisposal(asset);
+                                    setDisposalActionNotice(`Sent ${asset.assetCode} (${asset.equipmentName}) to Parts & Disposal.`);
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold rounded-md border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300"
+                                >
+                                  <Archive className="w-3.5 h-3.5" />
+                                  <span>Disposal</span>
+                                </button>
+                              )}
+                              {onMoveAssetToTrash && existing?.status !== 'Disposed' && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (confirmTrashAssetId === asset.id) {
+                                      onMoveAssetToTrash(asset);
+                                      setConfirmTrashAssetId(null);
+                                      setDisposalActionNotice(`Moved ${asset.assetCode} (${asset.equipmentName}) to Trash / Disposed and marked Retired.`);
+                                    } else {
+                                      setConfirmTrashAssetId(asset.id);
+                                    }
+                                  }}
+                                  className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold rounded-md transition-colors ${
+                                    confirmTrashAssetId === asset.id
+                                      ? 'bg-rose-700 text-white'
+                                      : 'bg-rose-600 text-white hover:bg-rose-700'
+                                  }`}
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                  <span>{confirmTrashAssetId === asset.id ? 'Confirm?' : 'Trash'}</span>
+                                </button>
+                              )}
+                            </>
+                          );
+                        })()}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCheckoutBundle(null);
+                            setCheckoutPrintMode(false);
+                            setCheckoutPrintEvent(null);
+                            setCheckoutAsset(asset);
+                          }}
+                          className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold rounded-md border ${
+                            asset.custodyStatus === 'checked_out'
+                              ? 'border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
+                              : 'border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200'
+                          }`}
+                        >
+                          {asset.custodyStatus === 'checked_out' ? (
+                            <>
+                              <ArrowDownLeft className="w-3.5 h-3.5" />
+                              <span>Check In</span>
+                            </>
+                          ) : (
+                            <>
+                              <ArrowUpRight className="w-3.5 h-3.5" />
+                              <span>Check Out</span>
+                            </>
+                          )}
+                        </button>
                         <button
                           type="button"
                           onClick={() => setLabelAsset(asset)}
@@ -1205,6 +1616,16 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
               <table className="w-full text-left border-collapse">
                 <thead>
                   <tr className="border-b border-stone-200 dark:border-stone-800 bg-stone-50 dark:bg-stone-800/50 text-[11px] font-semibold uppercase tracking-wider text-stone-500 dark:text-stone-400">
+                    <th className="pl-4 pr-2 py-3 w-9">
+                      <input
+                        type="checkbox"
+                        checked={allFilteredSelected}
+                        onChange={toggleSelectAllFiltered}
+                        aria-label="Select all visible assets"
+                        title="Select or deselect all visible assets"
+                        className="rounded border-stone-300 text-orange-600 focus:ring-orange-500 cursor-pointer"
+                      />
+                    </th>
                     <th className="px-4 py-3 whitespace-nowrap">Photo</th>
                     <th className="px-4 py-3 whitespace-nowrap">Asset Code</th>
                     <th className="px-4 py-3 whitespace-nowrap">Equipment &amp; Spec</th>
@@ -1221,11 +1642,25 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
                     const resolvedUrl = !brokenPhotoIds[asset.id]
                       ? resolveAssetPhotoDisplayUrl(asset.photoUrl)
                       : null;
+                    const isSelected = selectedAssetIds.has(asset.id);
                     return (
                     <tr
                       key={asset.id}
-                      className="hover:bg-stone-50/80 dark:hover:bg-stone-800/40 transition-colors"
+                      className={`transition-colors ${
+                        isSelected
+                          ? 'bg-orange-50/50 dark:bg-orange-950/20 hover:bg-orange-50/80 dark:hover:bg-orange-950/30'
+                          : 'hover:bg-stone-50/80 dark:hover:bg-stone-800/40'
+                      }`}
                     >
+                      <td className="pl-4 pr-2 py-3 align-top">
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onChange={() => toggleAssetSelected(asset.id)}
+                          aria-label={`Select ${asset.assetCode}`}
+                          className="mt-2.5 rounded border-stone-300 text-orange-600 focus:ring-orange-500 cursor-pointer"
+                        />
+                      </td>
                       <td className="px-4 py-3 align-top whitespace-nowrap">
                         {resolvedUrl ? (
                           <button
@@ -1273,10 +1708,14 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
                         </div>
                       </td>
                       <td className="px-4 py-3 align-top whitespace-nowrap">
-                        <div className="font-medium text-stone-800 dark:text-stone-200">
+                        <span
+                          className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-medium ${getCategoryBadgeClass(
+                            asset.category
+                          )}`}
+                        >
                           {asset.category}
-                        </div>
-                        <div className="text-[11px] text-stone-500 dark:text-stone-400 mt-0.5">
+                        </span>
+                        <div className="text-[11px] text-stone-500 dark:text-stone-400 mt-1">
                           {[asset.brand, asset.model].filter(Boolean).join(' ') || '—'}
                         </div>
                       </td>
@@ -1285,20 +1724,145 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
                           {asset.branchLocation}
                         </div>
                         <div className="text-[11px] text-stone-500 dark:text-stone-400 mt-0.5">
-                          {asset.assignedTo || 'Unassigned'}
+                          {asset.custodyStatus === 'checked_out'
+                            ? asset.checkedOutTo || asset.assignedTo || 'Checked Out'
+                            : asset.assignedTo || 'Unassigned'}
                         </div>
+                        {asset.custodyStatus === 'checked_out' && (
+                          <div className="mt-1">
+                            <span
+                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                                isReturnOverdue(asset.custodyStatus, asset.expectedReturnDate)
+                                  ? 'bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300'
+                                  : 'bg-orange-100 dark:bg-orange-950/50 text-orange-700 dark:text-orange-300'
+                              }`}
+                            >
+                              {isReturnOverdue(asset.custodyStatus, asset.expectedReturnDate) && (
+                                <AlertTriangle className="w-2.5 h-2.5" />
+                              )}
+                              {isReturnOverdue(asset.custodyStatus, asset.expectedReturnDate)
+                                ? `Overdue (${asset.expectedReturnDate})`
+                                : asset.expectedReturnDate
+                                  ? `Due ${asset.expectedReturnDate}`
+                                  : 'Checked Out'}
+                            </span>
+                          </div>
+                        )}
                       </td>
                       <td className="px-4 py-3 align-top whitespace-nowrap">
                         <StatusBadge value={asset.condition} />
                       </td>
                       <td className="px-4 py-3 align-top whitespace-nowrap">
-                        <StatusBadge value={asset.operationalStatus} />
+                        <div className="flex flex-col items-start gap-1">
+                          <StatusBadge value={asset.operationalStatus} />
+                          {(() => {
+                            const existing = disposalByTagMap.get(
+                              (asset.assetCode || '').replace(/\s+/g, '').toUpperCase()
+                            );
+                            if (existing?.status === 'Disposed') {
+                              return (
+                                <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-stone-200 dark:bg-stone-800 text-stone-700 dark:text-stone-300">
+                                  In Trash
+                                </span>
+                              );
+                            }
+                            if (existing?.status === 'For Disposal') {
+                              return (
+                                <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300">
+                                  In Disposal
+                                </span>
+                              );
+                            }
+                            return null;
+                          })()}
+                        </div>
                       </td>
                       <td className="px-4 py-3 align-top whitespace-nowrap font-mono tabular-nums text-stone-600 dark:text-stone-300">
                         {asset.lastMaintenanceDate || '—'}
                       </td>
                       <td className="px-4 py-3 align-top text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1">
+                          {isAssetBadAndDown(asset) && (() => {
+                            const existing = disposalByTagMap.get(
+                              (asset.assetCode || '').replace(/\s+/g, '').toUpperCase()
+                            );
+                            return (
+                              <>
+                                {onSendAssetToDisposal && existing?.status !== 'For Disposal' && existing?.status !== 'Disposed' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      onSendAssetToDisposal(asset);
+                                      setDisposalActionNotice(`Sent ${asset.assetCode} (${asset.equipmentName}) to Parts & Disposal.`);
+                                    }}
+                                    title="Condition BAD & Status DOWN — Send to Disposal queue"
+                                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold rounded-md border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-950/70 transition-colors"
+                                  >
+                                    <Archive className="w-3 h-3" />
+                                    <span>Dispose</span>
+                                  </button>
+                                )}
+                                {onMoveAssetToTrash && existing?.status !== 'Disposed' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (confirmTrashAssetId === asset.id) {
+                                        onMoveAssetToTrash(asset);
+                                        setConfirmTrashAssetId(null);
+                                        setDisposalActionNotice(`Moved ${asset.assetCode} (${asset.equipmentName}) to Trash / Disposed and marked Retired.`);
+                                      } else {
+                                        setConfirmTrashAssetId(asset.id);
+                                      }
+                                    }}
+                                    title={
+                                      confirmTrashAssetId === asset.id
+                                        ? 'Click again to move asset to Trash & retire it'
+                                        : 'Condition BAD & Status DOWN — Move to Trash / Disposed'
+                                    }
+                                    className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold rounded-md transition-colors ${
+                                      confirmTrashAssetId === asset.id
+                                        ? 'bg-rose-700 text-white'
+                                        : 'bg-rose-600 text-white hover:bg-rose-700'
+                                    }`}
+                                  >
+                                    <Trash2 className="w-3 h-3" />
+                                    <span>{confirmTrashAssetId === asset.id ? 'Confirm?' : 'Trash'}</span>
+                                  </button>
+                                )}
+                              </>
+                            );
+                          })()}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCheckoutBundle(null);
+                              setCheckoutPrintMode(false);
+                              setCheckoutPrintEvent(null);
+                              setCheckoutAsset(asset);
+                            }}
+                            title={
+                              asset.custodyStatus === 'checked_out'
+                                ? 'Check In / Return Asset'
+                                : 'Check Out / Digital Handover'
+                            }
+                            className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold rounded-md transition-colors ${
+                              asset.custodyStatus === 'checked_out'
+                                ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100'
+                                : 'bg-stone-100 dark:bg-stone-800 text-stone-700 dark:text-stone-200 hover:bg-orange-50 hover:text-orange-700 dark:hover:bg-orange-950/40'
+                            }`}
+                          >
+                            {asset.custodyStatus === 'checked_out' ? (
+                              <>
+                                <ArrowDownLeft className="w-3 h-3" />
+                                <span>In</span>
+                              </>
+                            ) : (
+                              <>
+                                <ArrowUpRight className="w-3 h-3" />
+                                <span>Out</span>
+                              </>
+                            )}
+                          </button>
                           <button
                             type="button"
                             onClick={() => setLabelAsset(asset)}
@@ -1498,9 +2062,22 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
               />
             </div>
             <div>
-              <label className="block text-xs font-medium text-stone-700 dark:text-stone-300 mb-1">
-                Category
-              </label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-xs font-medium text-stone-700 dark:text-stone-300">
+                  Category
+                </label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const predicted = classifyAssetCategory(formState).category;
+                    setFormState({ ...formState, category: predicted });
+                  }}
+                  className="text-[10px] font-medium text-emerald-600 dark:text-emerald-400 hover:underline inline-flex items-center gap-1"
+                >
+                  <Sparkles className="w-3 h-3" />
+                  <span>Auto-detect</span>
+                </button>
+              </div>
               <select
                 value={formState.category}
                 onChange={(e) =>
@@ -1772,49 +2349,146 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
                 .join(' · ')
             : undefined
         }
-        maxWidthClass="max-w-xl"
+        maxWidthClass="max-w-2xl"
         footer={
           photoPreviewAsset ? (
-            <>
-              <button
-                type="button"
-                onClick={() => {
-                  const target = photoPreviewAsset;
-                  setPhotoPreviewAsset(null);
-                  openEditModal(target);
-                }}
-                className="px-4 py-2 text-xs font-medium rounded-lg border border-stone-200 dark:border-stone-700 text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors"
-              >
-                Change Photo
-              </button>
-              <button
-                type="button"
-                onClick={() => setPhotoPreviewAsset(null)}
-                className="px-4 py-2 text-xs font-medium rounded-lg bg-orange-600 text-white hover:bg-orange-700 transition-colors"
-              >
-                Close
-              </button>
-            </>
+            <div className="flex flex-wrap items-center justify-between gap-2 w-full">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = photoPreviewAsset;
+                    setPhotoPreviewAsset(null);
+                    setCheckoutBundle(null);
+                    setCheckoutPrintMode(false);
+                    setCheckoutPrintEvent(null);
+                    setCheckoutAsset(target);
+                  }}
+                  className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg text-white transition-colors ${
+                    photoPreviewAsset.custodyStatus === 'checked_out'
+                      ? 'bg-emerald-600 hover:bg-emerald-700'
+                      : 'bg-orange-600 hover:bg-orange-700'
+                  }`}
+                >
+                  {photoPreviewAsset.custodyStatus === 'checked_out' ? (
+                    <>
+                      <ArrowDownLeft className="w-3.5 h-3.5" />
+                      <span>Check In</span>
+                    </>
+                  ) : (
+                    <>
+                      <ArrowUpRight className="w-3.5 h-3.5" />
+                      <span>Check Out</span>
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = photoPreviewAsset;
+                    setPhotoPreviewAsset(null);
+                    setBulkTransferTargets([target]);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200 hover:bg-stone-50 dark:hover:bg-stone-800"
+                >
+                  <ArrowRightLeft className="w-3.5 h-3.5 text-sky-600" />
+                  <span>Transfer Branch</span>
+                </button>
+                {onLogTicketForAsset && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = photoPreviewAsset;
+                      setPhotoPreviewAsset(null);
+                      onLogTicketForAsset(target);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200 hover:bg-stone-50 dark:hover:bg-stone-800"
+                  >
+                    <Wrench className="w-3.5 h-3.5 text-orange-600" />
+                    <span>Log Repair / Ticket</span>
+                  </button>
+                )}
+                {isAssetBadAndDown(photoPreviewAsset) && (() => {
+                  const existing = disposalByTagMap.get(
+                    (photoPreviewAsset.assetCode || '').replace(/\s+/g, '').toUpperCase()
+                  );
+                  return (
+                    <>
+                      {onSendAssetToDisposal && existing?.status !== 'For Disposal' && existing?.status !== 'Disposed' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const target = photoPreviewAsset;
+                            onSendAssetToDisposal(target);
+                            setPhotoPreviewAsset(null);
+                            setDisposalActionNotice(`Sent ${target.assetCode} (${target.equipmentName}) to Parts & Disposal.`);
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 hover:bg-amber-100"
+                        >
+                          <Archive className="w-3.5 h-3.5" />
+                          <span>Send to Disposal</span>
+                        </button>
+                      )}
+                      {onMoveAssetToTrash && existing?.status !== 'Disposed' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const target = photoPreviewAsset;
+                            onMoveAssetToTrash(target);
+                            setPhotoPreviewAsset(null);
+                            setDisposalActionNotice(`Moved ${target.assetCode} (${target.equipmentName}) to Trash / Disposed and marked Retired.`);
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg bg-rose-600 text-white hover:bg-rose-700"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Move to Trash</span>
+                        </button>
+                      )}
+                    </>
+                  );
+                })()}
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = photoPreviewAsset;
+                    setPhotoPreviewAsset(null);
+                    openEditModal(target);
+                  }}
+                  className="px-3.5 py-2 text-xs font-medium rounded-lg border border-stone-200 dark:border-stone-700 text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors"
+                >
+                  Edit / Photo
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPhotoPreviewAsset(null)}
+                  className="px-3.5 py-2 text-xs font-medium rounded-lg bg-stone-900 dark:bg-stone-100 text-white dark:text-stone-900 hover:opacity-90 transition-opacity"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
           ) : undefined
         }
       >
         {photoPreviewAsset && (
-          <div className="space-y-3">
+          <div className="space-y-4">
             {resolveAssetPhotoDisplayUrl(photoPreviewAsset.photoUrl) ? (
-              <div className="rounded-xl overflow-hidden border border-stone-200 dark:border-stone-800 bg-stone-50 dark:bg-stone-950 flex items-center justify-center max-h-[380px]">
+              <div className="rounded-xl overflow-hidden border border-stone-200 dark:border-stone-800 bg-stone-50 dark:bg-stone-950 flex items-center justify-center max-h-[280px]">
                 <img
                   src={resolveAssetPhotoDisplayUrl(photoPreviewAsset.photoUrl) || undefined}
                   alt={`${photoPreviewAsset.brand || ''} ${photoPreviewAsset.model || photoPreviewAsset.equipmentName}`.trim()}
                   referrerPolicy="no-referrer"
-                  className="max-h-[360px] w-auto object-contain"
+                  className="max-h-[260px] w-auto object-contain"
                 />
               </div>
             ) : (
-              <div className="h-48 rounded-xl border border-dashed border-stone-200 dark:border-stone-800 flex items-center justify-center font-mono text-sm font-semibold text-stone-400">
+              <div className="h-36 rounded-xl border border-dashed border-stone-200 dark:border-stone-800 flex items-center justify-center font-mono text-sm font-semibold text-stone-400">
                 N/A
               </div>
             )}
-            <div className="grid grid-cols-2 gap-3 text-xs bg-stone-50 dark:bg-stone-950/70 rounded-lg p-3 border border-stone-200/80 dark:border-stone-800">
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs bg-stone-50 dark:bg-stone-950/70 rounded-lg p-3 border border-stone-200/80 dark:border-stone-800">
               <div>
                 <p className="text-[11px] text-stone-500 dark:text-stone-400">Serial Number</p>
                 <p className="font-mono font-semibold text-stone-900 dark:text-stone-100">
@@ -1827,8 +2501,16 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
                   {photoPreviewAsset.branchLocation} · {photoPreviewAsset.assignedTo || 'Unassigned'}
                 </p>
               </div>
+              <div>
+                <p className="text-[11px] text-stone-500 dark:text-stone-400">Custody Status</p>
+                <p className="font-semibold text-stone-900 dark:text-stone-100">
+                  {photoPreviewAsset.custodyStatus === 'checked_out'
+                    ? `Checked Out${photoPreviewAsset.expectedReturnDate ? ` (Due ${photoPreviewAsset.expectedReturnDate})` : ''}`
+                    : 'Available'}
+                </p>
+              </div>
               {photoPreviewAsset.specification && (
-                <div className="col-span-2">
+                <div className="col-span-2 sm:col-span-3">
                   <p className="text-[11px] text-stone-500 dark:text-stone-400">Specification</p>
                   <p className="text-stone-700 dark:text-stone-300">
                     {photoPreviewAsset.specification}
@@ -1836,9 +2518,144 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
                 </div>
               )}
             </div>
+
+            {/* Custody History Timeline */}
+            <div className="space-y-2 border-t border-stone-200 dark:border-stone-800 pt-3">
+              <div className="flex items-center justify-between">
+                <h4 className="inline-flex items-center gap-1.5 text-xs font-semibold text-stone-900 dark:text-stone-100">
+                  <History className="w-3.5 h-3.5 text-orange-600" />
+                  Custody History Timeline ({(photoPreviewAsset.custodyHistory || []).length})
+                </h4>
+                {photoPreviewAsset.custodyStatus === 'checked_out' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = photoPreviewAsset;
+                      setPhotoPreviewAsset(null);
+                      setCheckoutBundle(null);
+                      setCheckoutPrintEvent(null);
+                      setCheckoutPrintMode(true);
+                      setCheckoutAsset(target);
+                    }}
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-orange-600 hover:underline"
+                  >
+                    <Printer className="w-3 h-3" />
+                    Print Handover Form
+                  </button>
+                )}
+              </div>
+
+              {(photoPreviewAsset.custodyHistory || []).length === 0 ? (
+                <p className="text-xs text-stone-400 italic py-2">
+                  No check-out or check-in events recorded yet.
+                </p>
+              ) : (
+                <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
+                  {[...(photoPreviewAsset.custodyHistory || [])]
+                    .sort((a, b) => (Date.parse(b.timestamp) || 0) - (Date.parse(a.timestamp) || 0))
+                    .map((evt) => (
+                      <div
+                        key={evt.id}
+                        className="flex items-start justify-between gap-3 p-2.5 rounded-lg border border-stone-200 dark:border-stone-800 bg-white dark:bg-stone-900 text-xs"
+                      >
+                        <div className="space-y-0.5 min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
+                                evt.action === 'checkout'
+                                  ? 'bg-orange-100 dark:bg-orange-950/60 text-orange-700 dark:text-orange-300'
+                                  : evt.action === 'transfer'
+                                    ? 'bg-sky-100 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300'
+                                    : 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                              }`}
+                            >
+                              {evt.action === 'checkout'
+                                ? 'Checked Out'
+                                : evt.action === 'transfer'
+                                  ? 'Branch Transfer'
+                                  : 'Checked In'}
+                            </span>
+                            {evt.action === 'transfer' && (evt.fromBranch || evt.toBranch) && (
+                              <span className="font-mono text-[10px] font-semibold text-sky-700 dark:text-sky-300">
+                                {evt.fromBranch || '—'} → {evt.toBranch || '—'}
+                              </span>
+                            )}
+                            <span className="font-semibold text-stone-900 dark:text-stone-100">
+                              {evt.assignedTo}
+                            </span>
+                            {evt.department && (
+                              <span className="text-stone-500">· {evt.department}</span>
+                            )}
+                            {evt.bundleCode && (
+                              <span className="font-mono text-[10px] text-orange-600">
+                                ({evt.bundleCode})
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-stone-500 font-mono">
+                            {new Date(evt.timestamp).toLocaleString()} · by {evt.operatorName}
+                            {evt.expectedReturnDate ? ` · Due ${evt.expectedReturnDate}` : ''}
+                          </p>
+                          {evt.notes && (
+                            <p className="text-[11px] text-stone-600 dark:text-stone-300">
+                              {evt.notes}
+                            </p>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          {evt.signatureDataUrl && (
+                            <img
+                              src={evt.signatureDataUrl}
+                              alt="Signature"
+                              className="h-8 w-16 object-contain border border-stone-200 rounded bg-white"
+                            />
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const target = photoPreviewAsset;
+                              setPhotoPreviewAsset(null);
+                              setCheckoutBundle(null);
+                              setCheckoutPrintEvent(evt);
+                              setCheckoutPrintMode(true);
+                              setCheckoutAsset(target);
+                            }}
+                            title="Print this handover receipt"
+                            className="p-1.5 rounded-md border border-stone-200 dark:border-stone-700 text-stone-500 hover:text-orange-600"
+                          >
+                            <Printer className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                </div>
+              )}
+            </div>
           </div>
         )}
       </Modal>
+
+      <CheckoutHandoverModal
+        isOpen={Boolean(checkoutAsset || checkoutBundle)}
+        onClose={() => {
+          setCheckoutAsset(null);
+          setCheckoutBundle(null);
+          setCheckoutPrintMode(false);
+          setCheckoutPrintEvent(null);
+        }}
+        asset={checkoutAsset}
+        bundle={checkoutBundle}
+        operatorName={operatorName}
+        initialPrintMode={checkoutPrintMode}
+        printEvent={checkoutPrintEvent}
+        onSubmit={(submission) => {
+          if (checkoutBundle) {
+            onCheckoutBundle?.(checkoutBundle, submission);
+          } else if (checkoutAsset) {
+            onCheckoutAsset?.(checkoutAsset, submission);
+          }
+        }}
+      />
 
       <AssetLabelModal asset={labelAsset} onClose={() => setLabelAsset(null)} />
 
@@ -1898,6 +2715,174 @@ export const AssetRegistryModule: React.FC<AssetRegistryModuleProps> = ({
           '/assets/hardware/hp-laserjet.jpg',
         ]}
         onImportRows={handleImportCsvRows}
+      />
+
+      <SmartCategorizeModal
+        open={smartCategorizeOpen}
+        onClose={() => setSmartCategorizeOpen(false)}
+        plan={smartCategoryPlan}
+        onApplyMoves={(updates) => {
+          const movedCount = Object.keys(updates).length;
+          if (onBatchUpdateAssetCategories) {
+            onBatchUpdateAssetCategories(updates);
+          } else {
+            for (const asset of assets) {
+              const nextCat = updates[asset.id];
+              if (nextCat && nextCat !== asset.category) {
+                onSaveAsset({ ...asset, category: nextCat });
+              }
+            }
+          }
+          setCategorySyncNotice(
+            `Smart Organize moved ${movedCount} asset${movedCount === 1 ? '' : 's'} into updated categories.`
+          );
+        }}
+      />
+
+      {/* Floating Bulk Action Bar */}
+      {viewMode === 'inventory' && selectedAssets.length > 0 && (
+        <div
+          role="toolbar"
+          aria-label="Bulk asset actions"
+          className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 max-w-[96vw] flex flex-wrap items-center justify-center gap-2 px-3.5 py-2.5 rounded-2xl border border-stone-700/80 dark:border-stone-600 bg-stone-900/95 dark:bg-stone-950/95 text-white shadow-2xl backdrop-blur-md print:hidden"
+        >
+          <div className="flex items-center gap-2 pr-2 border-r border-stone-700">
+            <span className="inline-flex items-center justify-center px-2 py-0.5 rounded-full bg-orange-600 text-[11px] font-mono font-bold tabular-nums">
+              {selectedAssets.length}
+            </span>
+            <span className="text-xs font-medium whitespace-nowrap">selected</span>
+            {!allFilteredSelected && filteredAssets.length > selectedAssets.length && (
+              <button
+                type="button"
+                onClick={toggleSelectAllFiltered}
+                className="text-[11px] font-medium text-orange-300 hover:text-orange-200 underline whitespace-nowrap"
+              >
+                All ({filteredAssets.length})
+              </button>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setBulkTransferTargets(selectedAssets)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-sky-600 hover:bg-sky-500 text-white transition-colors whitespace-nowrap"
+          >
+            <ArrowRightLeft className="w-3.5 h-3.5" />
+            <span>Transfer</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setBulkEditOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-stone-700 hover:bg-stone-600 text-white transition-colors whitespace-nowrap"
+          >
+            <Pencil className="w-3.5 h-3.5" />
+            <span>Bulk Edit</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setBulkLabelsOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-orange-600 hover:bg-orange-500 text-white transition-colors whitespace-nowrap"
+          >
+            <QrCode className="w-3.5 h-3.5" />
+            <span>Print Labels</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleExportSelectedCsv}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-stone-600 hover:bg-stone-800 text-stone-200 transition-colors whitespace-nowrap"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">CSV</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={clearSelection}
+            aria-label="Clear selection"
+            title="Clear selection"
+            className="p-1.5 rounded-lg text-stone-400 hover:text-white hover:bg-stone-800 transition-colors"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      <BulkTransferModal
+        isOpen={Boolean(bulkTransferTargets && bulkTransferTargets.length > 0)}
+        assets={bulkTransferTargets || []}
+        operatorName={operatorName}
+        onClose={() => setBulkTransferTargets(null)}
+        onConfirm={(payload) => {
+          const targets = bulkTransferTargets || [];
+          const ids = targets.map((a) => a.id);
+          if (onBatchTransferAssets) {
+            onBatchTransferAssets(ids, payload);
+          } else {
+            const nowIso = new Date().toISOString();
+            for (const asset of targets) {
+              const nextAssignee = payload.assignedTo || asset.assignedTo;
+              const event: CustodyEvent = {
+                id: generateUid('cst'),
+                action: 'transfer',
+                assignedTo: nextAssignee || 'Branch Stock',
+                department: payload.department || '',
+                notes: payload.notes,
+                signatureDataUrl: payload.signatureDataUrl,
+                operatorName: operatorName || 'IT Operator',
+                timestamp: nowIso,
+                fromBranch: asset.branchLocation,
+                toBranch: payload.toBranch,
+              };
+              onSaveAsset({
+                ...asset,
+                branchLocation: payload.toBranch,
+                assignedTo: nextAssignee,
+                custodyHistory: [...(asset.custodyHistory || []), event],
+              });
+            }
+          }
+          clearSelection();
+          setDisposalActionNotice(
+            `Transferred ${ids.length} ${ids.length === 1 ? 'asset' : 'assets'} to ${payload.toBranch} and updated custody history.`
+          );
+        }}
+      />
+
+      <BulkEditAssetsModal
+        isOpen={bulkEditOpen}
+        assets={selectedAssets}
+        onClose={() => setBulkEditOpen(false)}
+        onConfirm={(patch) => {
+          const ids = selectedAssets.map((a) => a.id);
+          if (onBatchUpdateAssets) {
+            onBatchUpdateAssets(ids, patch);
+          } else {
+            for (const asset of selectedAssets) {
+              onSaveAsset({
+                ...asset,
+                ...(patch.category !== undefined ? { category: patch.category } : {}),
+                ...(patch.condition !== undefined ? { condition: patch.condition } : {}),
+                ...(patch.operationalStatus !== undefined
+                  ? { operationalStatus: patch.operationalStatus }
+                  : {}),
+                ...(patch.assignedTo !== undefined ? { assignedTo: patch.assignedTo } : {}),
+              });
+            }
+          }
+          clearSelection();
+          setDisposalActionNotice(
+            `Updated ${ids.length} selected ${ids.length === 1 ? 'asset' : 'assets'}.`
+          );
+        }}
+      />
+
+      <BulkLabelsModal
+        isOpen={bulkLabelsOpen}
+        assets={selectedAssets}
+        onClose={() => setBulkLabelsOpen(false)}
       />
     </div>
   );
