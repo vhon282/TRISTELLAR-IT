@@ -202,19 +202,6 @@ export const SEED_FALLBACK_CACHE: LocalCollabCache = {
       updatedAt: '2026-11-15T08:05:00.000Z',
     },
     {
-      id: 'note-seed-002',
-      title: 'BIS Main Tanza Server — AnyDesk & SQL Maintenance Runbook',
-      content:
-        'AnyDesk ID: 412889501. Before rebooting ML350 Gen10, confirm Accounting & Dispatch users are logged out of BIS ERP, check APC Smart-UPS 3000 battery capacity (>90%), and verify RAID-10 status in HPE Smart Storage Administrator.',
-      category: 'Runbook',
-      branchLocation: 'Main',
-      assetCode: '00510-01',
-      author: 'Mac',
-      pinned: true,
-      createdAt: '2026-11-14T16:20:00.000Z',
-      updatedAt: '2026-11-14T16:20:00.000Z',
-    },
-    {
       id: 'note-seed-003',
       title: 'Bacoor NVR Rack UPS Battery Replacement Spec',
       content:

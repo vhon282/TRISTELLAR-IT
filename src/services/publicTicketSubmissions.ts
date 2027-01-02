@@ -19,7 +19,50 @@ export interface StaffTicketSubmission {
 }
 
 const LOCAL_STAFF_TICKETS_KEY = 'tristellar_staff_ticket_submissions_v1';
+const DISMISSED_STAFF_TICKETS_KEY = 'tristellar_dismissed_staff_tickets_v1';
 const STAFF_TICKET_BC = 'tristellar-staff-ticket-submissions-bc';
+
+export function readDismissedStaffTicketIds(): Set<string> {
+  try {
+    const raw = window.localStorage.getItem(DISMISSED_STAFF_TICKETS_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    return new Set(Array.isArray(parsed) ? parsed.filter((id) => typeof id === 'string') : []);
+  } catch {
+    return new Set();
+  }
+}
+
+export function markStaffTicketDismissed(submissionId: string): void {
+  const cleanId = submissionId.trim();
+  if (!cleanId) return;
+  try {
+    const existing = readDismissedStaffTicketIds();
+    existing.add(cleanId);
+    const trimmed = Array.from(existing).slice(-500);
+    window.localStorage.setItem(DISMISSED_STAFF_TICKETS_KEY, JSON.stringify(trimmed));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export async function dismissStaffTicketSubmission(submissionId: string): Promise<void> {
+  const cleanId = submissionId.trim();
+  if (!cleanId) return;
+  markStaffTicketDismissed(cleanId);
+  try {
+    const remaining = readLocalStaffTicketSubmissions().filter((s) => s.id !== cleanId);
+    window.localStorage.setItem(LOCAL_STAFF_TICKETS_KEY, JSON.stringify(remaining));
+  } catch {
+    // ignore storage errors
+  }
+  try {
+    const supabase = getSupabaseClient();
+    await supabase.from('staff_ticket_submissions').delete().eq('id', cleanId);
+  } catch {
+    // Dismissed ID set prevents re-insertion even if table delete fails or lacks permission
+  }
+}
 
 export function buildStaffTicketFormUrl(): string {
   return `${GITHUB_PAGES_BASE_URL}ticket-submit.html`;
@@ -241,6 +284,7 @@ export function mergeStaffTicketSubmissionsIntoHelpdesk(
   }
 
   const existingIds = new Set(existingTickets.map((t) => t.id));
+  const dismissedIds = readDismissedStaffTicketIds();
   let maxNo = existingTickets.reduce(
     (max, t) => (t.ticketNo > max ? t.ticketNo : max),
     0
@@ -253,6 +297,7 @@ export function mergeStaffTicketSubmissionsIntoHelpdesk(
 
   const additions: HelpdeskTicket[] = [];
   for (const sub of chronological) {
+    if (dismissedIds.has(sub.id)) continue;
     const ticketId = `stf-ticket-${sub.id}`;
     if (existingIds.has(ticketId)) continue;
     existingIds.add(ticketId);

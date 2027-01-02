@@ -1,4 +1,4 @@
-import { HelpdeskTicket } from '../types/cmms';
+import { BranchLocation, HelpdeskTicket, HelpdeskTicketStatus } from '../types/cmms';
 import { generateUid } from './csv';
 
 export const HELPDESK_TICKET_ASSET_PATH = `${import.meta.env?.BASE_URL ?? '/'}assets/aistudio/IT_HELPDESK_REPORT_2026_-_DATA_REPORT_2026__1__fb0c24ff.csv`;
@@ -9,6 +9,30 @@ export const OFFICIAL_BRANCH_LOCATIONS = [
   'CONCHU WAREHOUSE',
   'TRISTELLAR BACOOR',
 ] as const;
+
+export const CANONICAL_HELPDESK_BRANCH_MAP: Record<string, BranchLocation> = {
+  'TANZA WAREHOUSE': 'Main',
+  'JACK BUILDING': 'Jack Building',
+  'CONCHU WAREHOUSE': 'Conchu',
+  'TRISTELLAR BACOOR': 'Bacoor',
+  AMAYA: 'Amaya',
+};
+
+export function mapHelpdeskBranchToCanonical(rawBranch: string): BranchLocation | string {
+  const normalized = normalizeBranchLocation(rawBranch);
+  return CANONICAL_HELPDESK_BRANCH_MAP[normalized] || rawBranch.trim();
+}
+
+export function normalizeHelpdeskTicketStatus(raw?: string | null): HelpdeskTicketStatus {
+  const upper = String(raw || '').trim().toUpperCase();
+  if (upper.includes('DONE') || upper.includes('RESOLVED')) {
+    return 'DONE / RESOLVED';
+  }
+  if (upper.includes('ON-GOING') || upper.includes('ON GOING') || upper === 'ONGOING') {
+    return 'ON-GOING';
+  }
+  return 'PENDING';
+}
 
 export const OFFICIAL_HELPDESK_CATEGORIES = [
   'DST',
@@ -495,7 +519,7 @@ export function parseHelpdeskTicketLog(rawText: string): HelpdeskTicket[] {
       category: finalCategory,
       natureOfWork,
       remarks,
-      status: (status || 'DONE / RESOLVED').toUpperCase(),
+      status: normalizeHelpdeskTicketStatus(status),
       cost,
     });
   }
@@ -693,10 +717,10 @@ export function summarizeHelpdeskCategories(
     const st = (t.status || '').toUpperCase();
     if (st.includes('DONE') || st.includes('RESOLVED')) {
       b.resolvedCount += 1;
-    } else if (st.includes('PENDING')) {
-      b.pendingCount += 1;
-    } else {
+    } else if (st.includes('ON-GOING') || st.includes('ON GOING') || st === 'ONGOING') {
       b.onGoingCount += 1;
+    } else if (st.includes('PENDING') || !st) {
+      b.pendingCount += 1;
     }
 
     const resDays = getTicketResolutionDays(t);

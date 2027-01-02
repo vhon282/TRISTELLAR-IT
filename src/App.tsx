@@ -23,6 +23,7 @@ import {
   FileSpreadsheet,
   ExternalLink,
   KeyRound,
+  AlertTriangle,
 } from 'lucide-react';
 import {
   ActiveModule,
@@ -79,7 +80,6 @@ import {
   matchHardwarePhotoLocally,
 } from './utils/assetPhotos';
 import { applyAutoTrashToDisposalItems } from './utils/itamHelpers';
-import { classifyAssetCategory } from './utils/assetCategorizer';
 import { resolveAssetPhotosViaApi } from './services/assetPhotoLookup';
 import {
   loadThemePreference,
@@ -136,7 +136,7 @@ const VoucherRegistrationPage = lazy(() =>
   }))
 );
 const StaffTicketSubmissionPage = lazy(() =>
-  import('./components/tickets/StaffTicketSubmissionPage').then((m) => ({
+  import('./data/tickets/StaffTicketSubmissionPage').then((m) => ({
     default: m.StaffTicketSubmissionPage,
   }))
 );
@@ -167,6 +167,7 @@ import {
   subscribeVoucherSubmissions,
 } from './services/voucherSubmissions';
 import {
+  dismissStaffTicketSubmission,
   fetchRemoteStaffTicketSubmissions,
   isStaffTicketFormRoute,
   mergeStaffTicketSubmissionsIntoHelpdesk,
@@ -174,6 +175,45 @@ import {
   subscribeStaffTicketSubmissions,
 } from './services/publicTicketSubmissions';
 import { getSupabaseClient } from './services/supabaseClient';
+
+const DELETED_NOTE_IDS_KEY = 'tristellar_deleted_note_ids_v1';
+const DELETED_NOTE_TTL_MS = 5 * 60 * 1000;
+
+function readRecentDeletedNoteMap(): Map<string, number> {
+  const result = new Map<string, number>();
+  try {
+    const raw = window.localStorage.getItem(DELETED_NOTE_IDS_KEY);
+    if (!raw) return result;
+    const parsed = JSON.parse(raw) as Record<string, number>;
+    const now = Date.now();
+    const pruned: Record<string, number> = {};
+    for (const [id, ts] of Object.entries(parsed)) {
+      if (typeof ts === 'number' && now - ts < DELETED_NOTE_TTL_MS) {
+        result.set(id, ts);
+        pruned[id] = ts;
+      }
+    }
+    window.localStorage.setItem(DELETED_NOTE_IDS_KEY, JSON.stringify(pruned));
+  } catch {
+    // ignore storage errors
+  }
+  return result;
+}
+
+function writeDeletedNoteMap(map: Map<string, number>): void {
+  try {
+    const now = Date.now();
+    const payload: Record<string, number> = {};
+    map.forEach((ts, id) => {
+      if (now - ts < DELETED_NOTE_TTL_MS) {
+        payload[id] = ts;
+      }
+    });
+    window.localStorage.setItem(DELETED_NOTE_IDS_KEY, JSON.stringify(payload));
+  } catch {
+    // ignore storage errors
+  }
+}
 
 interface NavItem {
   id: ActiveModule;
@@ -325,7 +365,20 @@ export default function App() {
   const [teamMessages, setTeamMessages] = useState<TeamChatMessage[]>([]);
   const [itNotes, setItNotes] = useState<ItNote[]>([]);
   const dbItNotesRef = useRef<ItNote[]>([]);
-  const deletedNoteIdsRef = useRef<Set<string>>(new Set());
+  const deletedNoteTimestampsRef = useRef<Map<string, number>>(readRecentDeletedNoteMap());
+  const deletedNoteIdsRef = useRef<Set<string>>(
+    new Set(deletedNoteTimestampsRef.current.keys())
+  );
+  const markNoteDeleted = (id: string) => {
+    deletedNoteIdsRef.current.add(id);
+    deletedNoteTimestampsRef.current.set(id, Date.now());
+    writeDeletedNoteMap(deletedNoteTimestampsRef.current);
+  };
+  const unmarkNoteDeleted = (id: string) => {
+    deletedNoteIdsRef.current.delete(id);
+    deletedNoteTimestampsRef.current.delete(id);
+    writeDeletedNoteMap(deletedNoteTimestampsRef.current);
+  };
   const [onlineUsers, setOnlineUsers] = useState<OnlinePresenceUser[]>([]);
   const [unreadChatCount, setUnreadChatCount] = useState(0);
   const clientIdRef = useRef<string>(getOrCreateClientId());
@@ -398,17 +451,13 @@ export default function App() {
 
   const [reloadingHelpdeskLog, setReloadingHelpdeskLog] = useState(false);
   const [reloadingVouchers, setReloadingVouchers] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const shouldPersistDbRef = useRef(false);
   const remoteLoadedDbRef = useRef<CmmsDatabase | null>(null);
+  const latestDbRef = useRef<CmmsDatabase>(db);
+  const saveTimerRef = useRef<number | null>(null);
 
-  const HELPDESK_SEED_KEY = 'tristellar_helpdesk_tickets_seeded_v6';
-  const WIFI_VOUCHER_SEED_KEY = 'tristellar_wifi_vouchers_seeded_v5';
-  const DISPOSAL_MOUSE_BATCH_SEED_KEY = 'tristellar_disposal_mouse_batch_v2';
-  const CONCHU_TOPOLOGY_SYNC_KEY = 'tristellar_conchu_topology_assets_v2';
-  const ASSET_INVENTORY_SYNC_KEY = 'tristellar_asset_inventory_e79f7d87_v2';
-  const ANYDESK_DIRECTORY_SYNC_KEY = 'tristellar_anydesk_roster_v3';
   const ASSET_PHOTO_HYDRATE_KEY = 'tristellar_asset_photos_v2';
-  const ASSET_SMART_CATEGORY_KEY = 'tristellar_smart_categories_v1';
 
   const handleReloadInitialVouchers = async () => {
     setReloadingVouchers(true);
@@ -424,20 +473,10 @@ export default function App() {
       setVoucherSubmissions(allSubs);
       if (seededVouchers.length > 0 || allSubs.length > 0) {
         updateDb((prev) => {
-          const seededCodes = new Set(
-            seededVouchers.map((v) => v.voucherCode.trim().toLowerCase())
-          );
-          const cleanedPrev = prev.wifiVouchers.filter((v) => {
-            const code = v.voucherCode.trim().toLowerCase();
-            if ((code === 'f48rb8' || code === 'kgcz47') && !seededCodes.has(code) && !v.employeeName) {
-              return false;
-            }
-            return true;
-          });
           const mergedSeed =
             seededVouchers.length > 0
-              ? mergeWifiVouchers(cleanedPrev, seededVouchers)
-              : cleanedPrev;
+              ? mergeWifiVouchers(prev.wifiVouchers, seededVouchers)
+              : prev.wifiVouchers;
           const applied = applyVoucherSubmissions(mergedSeed, allSubs);
           const cleanedActive = removeExpiredWifiVouchers(applied.vouchers).vouchers;
           return {
@@ -445,11 +484,6 @@ export default function App() {
             wifiVouchers: cleanedActive,
           };
         });
-        try {
-          window.localStorage.setItem(WIFI_VOUCHER_SEED_KEY, '1');
-        } catch {
-          // ignore storage errors
-        }
       }
     } catch {
       // ignore fetch errors if offline
@@ -471,11 +505,6 @@ export default function App() {
             ? prev.helpdeskReports.map((r) => (r.year === 2026 ? seed2026Report : r))
             : prev.helpdeskReports,
         }));
-        try {
-          window.localStorage.setItem(HELPDESK_SEED_KEY, '1');
-        } catch {
-          // ignore storage errors
-        }
       }
     } catch {
       // ignore fetch errors if offline
@@ -502,23 +531,9 @@ export default function App() {
         }
         setIsLoaded(true);
 
-        let alreadySeededV6 = false;
-        try {
-          alreadySeededV6 = window.localStorage.getItem(HELPDESK_SEED_KEY) === '1';
-        } catch {
-          alreadySeededV6 = false;
-        }
-
-        let alreadySeededVouchersV1 = false;
-        try {
-          alreadySeededVouchersV1 =
-            window.localStorage.getItem(WIFI_VOUCHER_SEED_KEY) === '1';
-        } catch {
-          alreadySeededVouchersV1 = false;
-        }
-
+        // Only auto-seed helpdesk tickets when the persisted collection is truly empty
         const existingCount = loaded.helpdeskTickets?.length ?? 0;
-        if (existingCount === 0 || (!alreadySeededV6 && existingCount < 1478)) {
+        if (existingCount === 0) {
           try {
             const seededTickets = await fetchSeedHelpdeskTickets();
             if (!cancelled && seededTickets.length > 0) {
@@ -526,17 +541,10 @@ export default function App() {
                 (r) => r.year === 2026
               );
               updateDb((prev) => {
-                const existingNos = new Set(prev.helpdeskTickets.map((t) => t.ticketNo));
-                const nextTickets =
-                  prev.helpdeskTickets.length <= 1440
-                    ? seededTickets
-                    : [
-                        ...prev.helpdeskTickets,
-                        ...seededTickets.filter((t) => !existingNos.has(t.ticketNo)),
-                      ];
+                if (prev.helpdeskTickets.length > 0) return prev;
                 return {
                   ...prev,
-                  helpdeskTickets: nextTickets,
+                  helpdeskTickets: seededTickets,
                   helpdeskReports: seed2026Report
                     ? prev.helpdeskReports.map((r) =>
                         r.year === 2026 ? seed2026Report : r
@@ -544,50 +552,34 @@ export default function App() {
                     : prev.helpdeskReports,
                 };
               });
-              try {
-                window.localStorage.setItem(HELPDESK_SEED_KEY, '1');
-              } catch {
-                // ignore
-              }
             }
           } catch {
             // ignore if asset unavailable
           }
         }
 
+        // Only auto-seed WiFi vouchers when the persisted collection is truly empty;
+        // still prune expired vouchers whenever any are present.
         const existingVoucherCount = loaded.wifiVouchers?.length ?? 0;
         const hasExpiredVouchers = (loaded.wifiVouchers ?? []).some(
           (v) =>
             v.status === 'Expired' ||
             (v.portalStatus || '').trim().toLowerCase() === 'expired'
         );
-        if (existingVoucherCount === 0 || !alreadySeededVouchersV1 || hasExpiredVouchers) {
+        if (existingVoucherCount === 0 || hasExpiredVouchers) {
           try {
             const seededVouchers =
-              existingVoucherCount === 0 || !alreadySeededVouchersV1
-                ? await fetchSeedWifiVouchers()
-                : [];
+              existingVoucherCount === 0 ? await fetchSeedWifiVouchers() : [];
             if (!cancelled) {
               updateDb((prev) => {
-                const seededCodes = new Set(
-                  seededVouchers.map((v) => v.voucherCode.trim().toLowerCase())
-                );
-                const cleanedPrev = prev.wifiVouchers.filter((v) => {
-                  const code = v.voucherCode.trim().toLowerCase();
-                  if ((code === 'f48rb8' || code === 'kgcz47') && !seededCodes.has(code) && !v.employeeName) {
-                    return false;
-                  }
-                  return true;
-                });
                 const merged =
-                  seededVouchers.length > 0
-                    ? mergeWifiVouchers(cleanedPrev, seededVouchers)
-                    : cleanedPrev;
+                  prev.wifiVouchers.length === 0 && seededVouchers.length > 0
+                    ? mergeWifiVouchers(prev.wifiVouchers, seededVouchers)
+                    : prev.wifiVouchers;
                 const activeOnly = removeExpiredWifiVouchers(merged);
                 if (
-                  seededVouchers.length === 0 &&
-                  activeOnly.removedCount === 0 &&
-                  cleanedPrev.length === prev.wifiVouchers.length
+                  merged === prev.wifiVouchers &&
+                  activeOnly.removedCount === 0
                 ) {
                   return prev;
                 }
@@ -596,11 +588,6 @@ export default function App() {
                   wifiVouchers: activeOnly.vouchers,
                 };
               });
-              try {
-                window.localStorage.setItem(WIFI_VOUCHER_SEED_KEY, '1');
-              } catch {
-                // ignore
-              }
             }
           } catch {
             if (!cancelled && hasExpiredVouchers) {
@@ -660,57 +647,15 @@ export default function App() {
           // ignore if staff_ticket_submissions table is not yet created
         }
 
-        // One-time idempotent merge of the 9 cataloged defective mouse turnover logs
-        let alreadySeededMouseBatch = false;
-        try {
-          alreadySeededMouseBatch =
-            window.localStorage.getItem(DISPOSAL_MOUSE_BATCH_SEED_KEY) === '1';
-        } catch {
-          alreadySeededMouseBatch = false;
-        }
-        if (!alreadySeededMouseBatch && !cancelled) {
-          const mouseBatchIds = new Set(SEED_MOUSE_DISPOSAL_BATCH.map((m) => m.id));
-          const mouseBatchTags = new Set(
-            SEED_MOUSE_DISPOSAL_BATCH.map((m) =>
-              m.assetTag.replace(/\s+/g, '').toUpperCase()
-            )
-          );
+        // Seed disposal mouse batch only when the disposal collection is truly empty
+        if ((loaded.disposalItems?.length ?? 0) === 0 && !cancelled) {
           updateDb((prev) => {
-            let changed = false;
-            const normalizedExisting = prev.disposalItems.map((d) => {
-              const normTag = d.assetTag.replace(/\s+/g, '').toUpperCase();
-              if (
-                (mouseBatchIds.has(d.id) || mouseBatchTags.has(normTag)) &&
-                d.status !== 'Defective'
-              ) {
-                changed = true;
-                return { ...d, status: 'Defective' as const };
-              }
-              return d;
-            });
-
-            const existingIds = new Set(normalizedExisting.map((d) => d.id));
-            const existingTags = new Set(
-              normalizedExisting.map((d) =>
-                d.assetTag.replace(/\s+/g, '').toUpperCase()
-              )
-            );
-            const missing = SEED_MOUSE_DISPOSAL_BATCH.filter(
-              (item) =>
-                !existingIds.has(item.id) &&
-                !existingTags.has(item.assetTag.replace(/\s+/g, '').toUpperCase())
-            );
-            if (!changed && missing.length === 0) return prev;
+            if (prev.disposalItems.length > 0) return prev;
             return {
               ...prev,
-              disposalItems: [...missing, ...normalizedExisting],
+              disposalItems: [...SEED_MOUSE_DISPOSAL_BATCH],
             };
           });
-          try {
-            window.localStorage.setItem(DISPOSAL_MOUSE_BATCH_SEED_KEY, '1');
-          } catch {
-            // ignore
-          }
         }
 
         // Auto-move any Defective disposal items aged >= 3 months (90 days) to Trash / Disposed
@@ -725,131 +670,37 @@ export default function App() {
           });
         }
 
-        // One-time idempotent cross-reference update & insert for Conchu (Cattaleya Building) + Network Topology assets
-        let alreadySyncedConchuTopology = false;
-        try {
-          alreadySyncedConchuTopology =
-            window.localStorage.getItem(CONCHU_TOPOLOGY_SYNC_KEY) === '1';
-        } catch {
-          alreadySyncedConchuTopology = false;
-        }
-        if (!alreadySyncedConchuTopology && !cancelled) {
-          updateDb((prev) => {
-            const merged = mergeConchuAndTopologyAssets(prev.assets);
-            if (!merged.changed) return prev;
-            return {
-              ...prev,
-              assets: merged.assets,
-            };
-          });
-          try {
-            window.localStorage.setItem(CONCHU_TOPOLOGY_SYNC_KEY, '1');
-          } catch {
-            // ignore
-          }
-        }
-
-        // One-time idempotent sync from uploaded IT ASSET INVENTORY CSV (ASSET_INVENTORY_e79f7d87)
-        let alreadySyncedAssetInventory = false;
-        try {
-          alreadySyncedAssetInventory =
-            window.localStorage.getItem(ASSET_INVENTORY_SYNC_KEY) === '1';
-        } catch {
-          alreadySyncedAssetInventory = false;
-        }
-        if (!alreadySyncedAssetInventory && !cancelled) {
+        // Seed Conchu topology & uploaded asset inventory CSV only when the assets collection is truly empty
+        if ((loaded.assets?.length ?? 0) === 0 && !cancelled) {
+          let initialAssets = mergeConchuAndTopologyAssets([]).assets;
           try {
             const inventoryAssets = await fetchSeedAssetInventory();
-            if (!cancelled && inventoryAssets.length > 0) {
-              updateDb((prev) => {
-                const merged = mergeAssetInventoryRows(prev.assets, inventoryAssets);
-                if (!merged.changed) return prev;
-                return {
-                  ...prev,
-                  assets: merged.assets,
-                };
-              });
-              try {
-                window.localStorage.setItem(ASSET_INVENTORY_SYNC_KEY, '1');
-              } catch {
-                // ignore
-              }
+            if (inventoryAssets.length > 0) {
+              initialAssets = mergeAssetInventoryRows(initialAssets, inventoryAssets).assets;
             }
           } catch {
             // ignore if asset CSV unavailable
           }
+          if (!cancelled && initialAssets.length > 0) {
+            updateDb((prev) => {
+              if (prev.assets.length > 0) return prev;
+              return {
+                ...prev,
+                assets: initialAssets,
+              };
+            });
+          }
         }
 
-        // One-time idempotent sync for real AnyDesk directory (removes old placeholder samples)
-        let alreadySyncedAnydesk = false;
-        try {
-          alreadySyncedAnydesk =
-            window.localStorage.getItem(ANYDESK_DIRECTORY_SYNC_KEY) === '1';
-        } catch {
-          alreadySyncedAnydesk = false;
-        }
-        if (!alreadySyncedAnydesk && !cancelled) {
-          const legacyPlaceholderIds = new Set([
-            '412889501',
-            '793204118',
-            '658912340',
-            '309445812',
-            '882109443',
-            '519002774',
-            '940118265',
-          ]);
+        // Seed real AnyDesk directory only when the persisted collection is truly empty
+        if ((loaded.anydeskEntries?.length ?? 0) === 0 && !cancelled) {
           updateDb((prev) => {
-            const cleaned = prev.anydeskEntries.filter(
-              (entry) => !legacyPlaceholderIds.has(entry.anydeskId.trim().toLowerCase())
-            );
-            const byKey = new Map<string, number>();
-            cleaned.forEach((entry, idx) =>
-              byKey.set(entry.anydeskId.trim().toLowerCase(), idx)
-            );
-            const nextEntries = [...cleaned];
-            for (const incoming of DEFAULT_ANYDESK_ENTRIES) {
-              const key = incoming.anydeskId.trim().toLowerCase();
-              const existingIdx = byKey.get(key);
-              if (existingIdx === undefined) {
-                byKey.set(key, nextEntries.length);
-                nextEntries.push(incoming);
-              }
-            }
-            const kioskIds = new Set([
-              '1964929791',
-              '1269461266',
-              '1418031561',
-              '1202392938',
-            ]);
-            const kioskEntries: AnyDeskEntry[] = [];
-            const otherEntries: AnyDeskEntry[] = [];
-            for (const entry of nextEntries) {
-              if (kioskIds.has(entry.anydeskId.trim().toLowerCase())) {
-                kioskEntries.push({
-                  ...entry,
-                  categoryStatus: 'Favorite',
-                  isFavorite: true,
-                });
-              } else {
-                otherEntries.push(entry);
-              }
-            }
-            kioskEntries.sort((a, b) =>
-              a.serverOrPcName.localeCompare(b.serverOrPcName, undefined, {
-                numeric: true,
-                sensitivity: 'base',
-              })
-            );
+            if (prev.anydeskEntries.length > 0) return prev;
             return {
               ...prev,
-              anydeskEntries: [...kioskEntries, ...otherEntries],
+              anydeskEntries: [...DEFAULT_ANYDESK_ENTRIES],
             };
           });
-          try {
-            window.localStorage.setItem(ANYDESK_DIRECTORY_SYNC_KEY, '1');
-          } catch {
-            // ignore
-          }
         }
 
         // Resolve actual product photos (or explicit 'N/A') for any assets missing photoUrl
@@ -920,33 +771,6 @@ export default function App() {
             } catch {
               // ignore
             }
-          }
-        }
-
-        // One-time idempotent smart categorization pass across all existing assets
-        let alreadyCategorized = false;
-        try {
-          alreadyCategorized =
-            window.localStorage.getItem(ASSET_SMART_CATEGORY_KEY) === '1';
-        } catch {
-          alreadyCategorized = false;
-        }
-        if (!alreadyCategorized && !cancelled) {
-          updateDb((prev) => {
-            let changed = false;
-            const nextAssets = prev.assets.map((asset) => {
-              const nextCat = classifyAssetCategory(asset).category;
-              if (nextCat === asset.category) return asset;
-              changed = true;
-              return { ...asset, category: nextCat };
-            });
-            if (!changed) return prev;
-            return { ...prev, assets: nextAssets };
-          });
-          try {
-            window.localStorage.setItem(ASSET_SMART_CATEGORY_KEY, '1');
-          } catch {
-            // ignore
           }
         }
       })
@@ -1405,10 +1229,10 @@ export default function App() {
       } else if (event.type === 'chat:deleted') {
         setTeamMessages((prev) => prev.filter((m) => m.id !== event.id));
       } else if (event.type === 'note:upserted') {
-        deletedNoteIdsRef.current.delete(event.note.id);
+        unmarkNoteDeleted(event.note.id);
         setItNotes((prev) => mergeItNote(prev, event.note));
       } else if (event.type === 'note:deleted') {
-        deletedNoteIdsRef.current.add(event.id);
+        markNoteDeleted(event.id);
         setItNotes((prev) => prev.filter((n) => n.id !== event.id));
       }
     });
@@ -1455,20 +1279,73 @@ export default function App() {
     setDb((prev) => updater(prev));
   };
 
+  const persistDbNow = (snapshot: CmmsDatabase) => {
+    shouldPersistDbRef.current = false;
+    void storageAdapter
+      .save(snapshot)
+      .then(() => {
+        setSaveError(null);
+      })
+      .catch((err) => {
+        const msg =
+          err instanceof Error && err.message
+            ? err.message
+            : 'Unable to sync changes to Supabase.';
+        setSaveError(`Changes could not be saved: ${msg}`);
+      });
+  };
+
+  const flushPendingSave = () => {
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    if (!isLoaded || !shouldPersistDbRef.current) return;
+    if (remoteLoadedDbRef.current === latestDbRef.current) {
+      shouldPersistDbRef.current = false;
+      return;
+    }
+    persistDbNow(latestDbRef.current);
+  };
+
   useEffect(() => {
+    latestDbRef.current = db;
     if (!isLoaded || !shouldPersistDbRef.current) return;
     if (remoteLoadedDbRef.current === db) {
       shouldPersistDbRef.current = false;
       return;
     }
-    const timer = window.setTimeout(() => {
-      shouldPersistDbRef.current = false;
-      storageAdapter.save(db).catch((err) => {
-        console.warn('CMMS update persistence deferred:', err);
-      });
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+    }
+    saveTimerRef.current = window.setTimeout(() => {
+      saveTimerRef.current = null;
+      persistDbNow(latestDbRef.current);
     }, 300);
-    return () => window.clearTimeout(timer);
+    return () => {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+    };
   }, [db, isLoaded]);
+
+  useEffect(() => {
+    const handleBeforeUnload = () => {
+      flushPendingSave();
+    };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushPendingSave();
+      }
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [isLoaded]);
 
   // Global live search across all modules
   const globalResults = useMemo<GlobalSearchResult[]>(() => {
@@ -2645,6 +2522,34 @@ export default function App() {
 
         {/* Active Module Content */}
         <main className="flex-1 p-4 lg:p-6 max-w-[1600px] w-full mx-auto">
+          {saveError && (
+            <div
+              role="alert"
+              className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/40 px-4 py-3 text-sm text-rose-800 dark:text-rose-200"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <AlertTriangle className="w-4 h-4 shrink-0 text-rose-600 dark:text-rose-400" />
+                <span className="truncate sm:whitespace-normal">{saveError}</span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => persistDbNow(latestDbRef.current)}
+                  className="px-2.5 py-1 text-xs font-medium rounded-lg border border-rose-300 dark:border-rose-800 bg-white dark:bg-rose-950 text-rose-700 dark:text-rose-200 hover:bg-rose-100 dark:hover:bg-rose-900/60 transition-colors"
+                >
+                  Retry Save
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSaveError(null)}
+                  aria-label="Dismiss save error"
+                  className="p-1 rounded-lg hover:bg-rose-100 dark:hover:bg-rose-900/60 transition-colors"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          )}
           {!isLoaded ? (
             <div className="space-y-4">
               <div className="h-8 w-64 rounded-lg bg-stone-200 dark:bg-stone-800 animate-pulse" />
@@ -2936,7 +2841,7 @@ export default function App() {
                     }))
                   }
                   onSaveNote={(note) => {
-                    deletedNoteIdsRef.current.delete(note.id);
+                    unmarkNoteDeleted(note.id);
                     setItNotes((prev) => mergeItNote(prev, note));
                     teamSocket.upsertNote(note);
                     updateDb((prev) => {
@@ -2946,7 +2851,7 @@ export default function App() {
                     });
                   }}
                   onDeleteNote={(id) => {
-                    deletedNoteIdsRef.current.add(id);
+                    markNoteDeleted(id);
                     setItNotes((prev) => prev.filter((n) => n.id !== id));
                     teamSocket.deleteNote(id);
                     updateDb((prev) => {
@@ -3129,12 +3034,19 @@ export default function App() {
                       helpdeskReports: nextReports,
                     }))
                   }
-                  onSaveTickets={(nextTickets) =>
+                  onSaveTickets={(nextTickets) => {
+                    const nextIds = new Set(nextTickets.map((t) => t.id));
+                    const removedStaffTicketIds = (db.helpdeskTickets || [])
+                      .filter((t) => t.id.startsWith('stf-ticket-') && !nextIds.has(t.id))
+                      .map((t) => t.id.slice('stf-ticket-'.length));
+                    for (const subId of removedStaffTicketIds) {
+                      void dismissStaffTicketSubmission(subId);
+                    }
                     updateDb((prev) => ({
                       ...prev,
                       helpdeskTickets: nextTickets,
-                    }))
-                  }
+                    }));
+                  }}
                   onReloadInitialLog={handleReloadInitialHelpdeskLog}
                   reloadingLog={reloadingHelpdeskLog}
                   requestedNewTicket={requestedNewTicket}
@@ -3158,7 +3070,7 @@ export default function App() {
                     teamSocket.deleteChatMessage(id);
                   }}
                   onUpsertNote={(note) => {
-                    deletedNoteIdsRef.current.delete(note.id);
+                    unmarkNoteDeleted(note.id);
                     setItNotes((prev) => mergeItNote(prev, note));
                     teamSocket.upsertNote(note);
                     updateDb((prev) => {
@@ -3168,7 +3080,7 @@ export default function App() {
                     });
                   }}
                   onDeleteNote={(id) => {
-                    deletedNoteIdsRef.current.add(id);
+                    markNoteDeleted(id);
                     setItNotes((prev) => prev.filter((n) => n.id !== id));
                     teamSocket.deleteNote(id);
                     updateDb((prev) => {

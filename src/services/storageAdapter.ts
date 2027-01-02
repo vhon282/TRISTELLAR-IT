@@ -404,8 +404,6 @@ function normalizeTask(task: MaintenanceTask, idx: number): MaintenanceTask {
   };
 }
 
-const DEMO_VOUCHER_IDS = new Set(['wv-001', 'wv-002', 'wv-003', 'wv-004', 'wv-005', 'wv-006']);
-
 export function normalizeDatabase(partial: Partial<CmmsDatabase>): CmmsDatabase {
   const rawTasks = Array.isArray(partial.maintenanceTasks)
     ? partial.maintenanceTasks
@@ -416,7 +414,7 @@ export function normalizeDatabase(partial: Partial<CmmsDatabase>): CmmsDatabase 
     ? partial.wifiAuthorizedDevices
     : structuredClone(SEED_DATABASE.wifiAuthorizedDevices);
   const rawVouchers = Array.isArray(partial.wifiVouchers)
-    ? partial.wifiVouchers.filter((v) => !DEMO_VOUCHER_IDS.has(v.id))
+    ? partial.wifiVouchers
     : [];
 
   return {

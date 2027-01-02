@@ -9,6 +9,7 @@ import type {
   HelpdeskMonthRow,
   HelpdeskPersonnelCount,
   HelpdeskTicket,
+  HelpdeskTicketStatus,
   HelpdeskYearReport,
   MaintenanceChecklistItem,
   MaintenanceStatus,
@@ -837,7 +838,16 @@ export function applySheetRowsToCmmsPayload(
 
       const ticketNo =
         Number.isFinite(rawNo) && rawNo > 0 ? rawNo : prev?.ticketNo || ++maxNo;
-      const status = (pickField(row, ['Status', 'STATUS']) || prev?.status || 'DONE / RESOLVED').toUpperCase();
+      const rawStatus = (pickField(row, ['Status', 'STATUS']) || prev?.status || '').trim().toUpperCase();
+      const status: HelpdeskTicketStatus =
+        rawStatus.includes('ON-GOING') || rawStatus.includes('ON GOING') || rawStatus === 'ONGOING'
+          ? 'ON-GOING'
+          : rawStatus.includes('DONE') ||
+            rawStatus.includes('RESOLVED') ||
+            rawStatus.includes('CLOSE') ||
+            rawStatus.includes('COMPLETE')
+          ? 'DONE / RESOLVED'
+          : 'PENDING';
 
       const merged: HelpdeskTicket = {
         id: prev?.id || generateUid('hdt'),

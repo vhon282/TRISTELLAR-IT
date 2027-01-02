@@ -4,9 +4,11 @@ import {
   CalendarDays,
   ChevronLeft,
   ChevronRight,
+  List,
   Plus,
   Search,
   Trash2,
+  X,
 } from 'lucide-react';
 import type {
   ActiveModule,
@@ -88,6 +90,12 @@ export const UnifiedCalendarView: React.FC<UnifiedCalendarViewProps> = ({
   const [inspectedDay, setInspectedDay] = useState<string | null>(null);
   const [focusedEventId, setFocusedEventId] = useState<string | null>(null);
   const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
+  const [mobileViewMode, setMobileViewMode] = useState<'month' | 'agenda'>('month');
+  const [selectedMobileDay, setSelectedMobileDay] = useState<string>(() => {
+    const today = getLocalIsoDate();
+    const prefix = `${calendarYear}-${String(calendarMonth + 1).padStart(2, '0')}-`;
+    return today.startsWith(prefix) ? today : `${prefix}01`;
+  });
 
   const effectiveQuery = (showSearchInput ? localSearch : externalSearchQuery)
     .trim()
@@ -245,33 +253,254 @@ export const UnifiedCalendarView: React.FC<UnifiedCalendarViewProps> = ({
   }, [inspectedDay, eventsByDate]);
 
   const todayStr = getLocalIsoDate();
+  const triggerAddSchedule = onAddSchedule || onAddBranchPm || onAssignPm;
+
+  // Keep selected mobile day inside the active month when navigating months/years
+  const effectiveSelectedMobileDay = selectedMobileDay.startsWith(monthPrefix)
+    ? selectedMobileDay
+    : todayStr.startsWith(monthPrefix)
+      ? todayStr
+      : `${monthPrefix}01`;
+
+  const selectedMobileEvents = useMemo(
+    () => eventsByDate.get(effectiveSelectedMobileDay) ?? [],
+    [eventsByDate, effectiveSelectedMobileDay]
+  );
+
+  const monthAgendaGroups = useMemo(() => {
+    const map = new Map<string, UnifiedCalendarEvent[]>();
+    for (const ev of visibleEvents) {
+      if (!ev.date.startsWith(monthPrefix)) continue;
+      const list = map.get(ev.date);
+      if (list) list.push(ev);
+      else map.set(ev.date, [ev]);
+    }
+    return Array.from(map.entries()).sort(([a], [b]) => a.localeCompare(b));
+  }, [visibleEvents, monthPrefix]);
+
+  const formatReadableDate = (iso: string): string => {
+    const parts = iso.split('-').map(Number);
+    if (parts.length !== 3 || parts.some((n) => Number.isNaN(n))) return iso;
+    return new Date(parts[0], parts[1] - 1, parts[2]).toLocaleDateString('en-US', {
+      weekday: 'long',
+      month: 'short',
+      day: 'numeric',
+      year: 'numeric',
+    });
+  };
+
+  const renderEventActions = (ev: UnifiedCalendarEvent, closeModalOnNav = false) => (
+    <div className="flex flex-wrap items-center gap-1.5 shrink-0 sm:justify-end">
+      {ev.pmTask && onSelectPmTask && (
+        <button
+          type="button"
+          onClick={() => {
+            const task = ev.pmTask!;
+            if (closeModalOnNav) setInspectedDay(null);
+            onSelectPmTask(task);
+          }}
+          className="min-h-[38px] sm:min-h-0 px-2.5 py-1.5 text-[11px] font-semibold rounded-md bg-white/90 dark:bg-stone-900 text-stone-900 dark:text-stone-100 border border-stone-300 dark:border-stone-700 hover:bg-white transition-colors whitespace-nowrap"
+        >
+          Open Checklist
+        </button>
+      )}
+      {ev.pmTask && ev.isRangeDay && onDeletePmDate && (
+        <button
+          type="button"
+          onClick={async () => {
+            const task = ev.pmTask!;
+            const key = `day:${task.id}:${ev.date}`;
+            if (confirmDeleteKey === key) {
+              setConfirmDeleteKey(null);
+              await onDeletePmDate(task, ev.date);
+            } else {
+              setConfirmDeleteKey(key);
+            }
+          }}
+          title={
+            confirmDeleteKey === `day:${ev.pmTask.id}:${ev.date}`
+              ? `Click again to remove ${ev.date}`
+              : `Remove only ${ev.date} from this schedule`
+          }
+          className={`inline-flex items-center gap-1 min-h-[38px] sm:min-h-0 px-2.5 py-1.5 text-[11px] font-semibold rounded-md border transition-colors whitespace-nowrap ${
+            confirmDeleteKey === `day:${ev.pmTask.id}:${ev.date}`
+              ? 'bg-amber-600 border-amber-600 text-white hover:bg-amber-700'
+              : 'bg-white/90 dark:bg-stone-900 text-amber-700 dark:text-amber-300 border-amber-300 dark:border-amber-800 hover:bg-amber-50 dark:hover:bg-amber-950/40'
+          }`}
+        >
+          <Trash2 className="w-3 h-3" />
+          <span>
+            {confirmDeleteKey === `day:${ev.pmTask.id}:${ev.date}` ? 'Confirm day?' : 'Delete day'}
+          </span>
+        </button>
+      )}
+      {ev.pmTask && onDeletePmTask && (
+        <button
+          type="button"
+          onClick={async () => {
+            const task = ev.pmTask!;
+            const key = `all:${task.id}`;
+            if (confirmDeleteKey === key) {
+              setConfirmDeleteKey(null);
+              await onDeletePmTask(task);
+            } else {
+              setConfirmDeleteKey(key);
+            }
+          }}
+          title={
+            confirmDeleteKey === `all:${ev.pmTask.id}`
+              ? 'Click again to confirm delete'
+              : ev.isRangeDay
+                ? `Delete entire schedule (${ev.pmTask.scheduledDate} → ${ev.pmTask.endDate})`
+                : 'Delete maintenance schedule'
+          }
+          className={`inline-flex items-center gap-1 min-h-[38px] sm:min-h-0 px-2.5 py-1.5 text-[11px] font-semibold rounded-md border transition-colors whitespace-nowrap ${
+            confirmDeleteKey === `all:${ev.pmTask.id}`
+              ? 'bg-rose-600 border-rose-600 text-white hover:bg-rose-700'
+              : 'bg-white/90 dark:bg-stone-900 text-rose-600 dark:text-rose-400 border-rose-200 dark:border-rose-800 hover:bg-rose-50 dark:hover:bg-rose-950/40'
+          }`}
+        >
+          <Trash2 className="w-3 h-3" />
+          <span>
+            {confirmDeleteKey === `all:${ev.pmTask.id}`
+              ? ev.isRangeDay
+                ? 'Confirm all?'
+                : 'Confirm?'
+              : ev.isRangeDay
+                ? 'Delete all'
+                : 'Delete'}
+          </span>
+        </button>
+      )}
+      {ev.activity && ev.isRangeDay && onDeleteActivityDate && (
+        <button
+          type="button"
+          onClick={async () => {
+            const act = ev.activity!;
+            const key = `act-day:${act.id}:${ev.date}`;
+            if (confirmDeleteKey === key) {
+              setConfirmDeleteKey(null);
+              await onDeleteActivityDate(act, ev.date);
+            } else {
+              setConfirmDeleteKey(key);
+            }
+          }}
+          title={`Remove only ${ev.date} from this activity`}
+          className={`inline-flex items-center gap-1 min-h-[38px] sm:min-h-0 px-2.5 py-1.5 text-[11px] font-semibold rounded-md border transition-colors whitespace-nowrap ${
+            confirmDeleteKey === `act-day:${ev.activity.id}:${ev.date}`
+              ? 'bg-amber-600 border-amber-600 text-white hover:bg-amber-700'
+              : 'bg-white/90 dark:bg-stone-900 text-amber-700 dark:text-amber-300 border-amber-300 dark:border-amber-800 hover:bg-amber-50 dark:hover:bg-amber-950/40'
+          }`}
+        >
+          <Trash2 className="w-3 h-3" />
+          <span>
+            {confirmDeleteKey === `act-day:${ev.activity.id}:${ev.date}`
+              ? 'Confirm day?'
+              : 'Delete day'}
+          </span>
+        </button>
+      )}
+      {ev.activity && onDeleteActivity && (
+        <button
+          type="button"
+          onClick={async () => {
+            const act = ev.activity!;
+            const key = `act-all:${act.id}`;
+            if (confirmDeleteKey === key) {
+              setConfirmDeleteKey(null);
+              await onDeleteActivity(act);
+            } else {
+              setConfirmDeleteKey(key);
+            }
+          }}
+          title={
+            ev.isRangeDay
+              ? `Delete entire activity (${ev.activity.startDate} → ${ev.activity.endDate})`
+              : 'Delete activity'
+          }
+          className={`inline-flex items-center gap-1 min-h-[38px] sm:min-h-0 px-2.5 py-1.5 text-[11px] font-semibold rounded-md border transition-colors whitespace-nowrap ${
+            confirmDeleteKey === `act-all:${ev.activity.id}`
+              ? 'bg-rose-600 border-rose-600 text-white hover:bg-rose-700'
+              : 'bg-white/90 dark:bg-stone-900 text-rose-600 dark:text-rose-400 border-rose-200 dark:border-rose-800 hover:bg-rose-50 dark:hover:bg-rose-950/40'
+          }`}
+        >
+          <Trash2 className="w-3 h-3" />
+          <span>
+            {confirmDeleteKey === `act-all:${ev.activity.id}`
+              ? ev.isRangeDay
+                ? 'Confirm all?'
+                : 'Confirm?'
+              : ev.isRangeDay
+                ? 'Delete all'
+                : 'Delete'}
+          </span>
+        </button>
+      )}
+      {ev.note && onDeleteNote && (
+        <button
+          type="button"
+          onClick={async () => {
+            const note = ev.note!;
+            const key = `note:${note.id}`;
+            if (confirmDeleteKey === key) {
+              setConfirmDeleteKey(null);
+              await onDeleteNote(note);
+            } else {
+              setConfirmDeleteKey(key);
+            }
+          }}
+          title="Delete note"
+          className={`inline-flex items-center gap-1 min-h-[38px] sm:min-h-0 px-2.5 py-1.5 text-[11px] font-semibold rounded-md border transition-colors whitespace-nowrap ${
+            confirmDeleteKey === `note:${ev.note.id}`
+              ? 'bg-rose-600 border-rose-600 text-white hover:bg-rose-700'
+              : 'bg-white/90 dark:bg-stone-900 text-rose-600 dark:text-rose-400 border-rose-200 dark:border-rose-800 hover:bg-rose-50 dark:hover:bg-rose-950/40'
+          }`}
+        >
+          <Trash2 className="w-3 h-3" />
+          <span>{confirmDeleteKey === `note:${ev.note.id}` ? 'Confirm?' : 'Delete'}</span>
+        </button>
+      )}
+      {onNavigateModule && ev.targetModule !== 'calendar' && (
+        <button
+          type="button"
+          onClick={() => {
+            if (closeModalOnNav) setInspectedDay(null);
+            onNavigateModule(ev.targetModule, ev.targetSubTab);
+          }}
+          className="inline-flex items-center gap-1 min-h-[38px] sm:min-h-0 px-2.5 py-1.5 text-[11px] font-semibold rounded-md bg-white/90 dark:bg-stone-900 text-stone-900 dark:text-stone-100 border border-stone-300 dark:border-stone-700 hover:bg-white transition-colors whitespace-nowrap"
+        >
+          <span>{MODULE_LABELS[ev.targetModule]}</span>
+          <ArrowUpRight className="w-3 h-3" />
+        </button>
+      )}
+    </div>
+  );
 
   return (
     <div className="bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-800 rounded-xl overflow-hidden">
       {/* Calendar Header & Month Navigation */}
-      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-stone-200 dark:border-stone-800">
-        <div className="flex flex-wrap items-center gap-3">
-          <div className="flex items-center gap-2">
+      <div className="flex flex-col md:flex-row md:flex-wrap md:items-center md:justify-between gap-2.5 sm:gap-3 px-3 sm:px-4 py-3 border-b border-stone-200 dark:border-stone-800">
+        <div className="flex flex-wrap items-center justify-between md:justify-start gap-2 sm:gap-3">
+          <div className="flex items-center gap-2 min-w-0">
             <CalendarDays className="w-4 h-4 text-orange-600 dark:text-orange-400 shrink-0" />
             <h2 className="text-sm font-bold text-stone-900 dark:text-stone-100 whitespace-nowrap">
               {calendarData.monthLabel}
             </h2>
+            <select
+              value={calendarYear}
+              onChange={(e) => onChangeYear(Number(e.target.value))}
+              aria-label="Select Calendar Year"
+              className="min-h-[36px] md:min-h-0 px-2 py-1 text-xs font-mono tabular-nums rounded-md border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-950 text-stone-900 dark:text-stone-100"
+            >
+              {yearOptions.map((y) => (
+                <option key={y} value={y}>
+                  {y}
+                </option>
+              ))}
+            </select>
           </div>
 
-          <select
-            value={calendarYear}
-            onChange={(e) => onChangeYear(Number(e.target.value))}
-            aria-label="Select Calendar Year"
-            className="px-2.5 py-1 text-xs font-mono tabular-nums rounded-md border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-950 text-stone-900 dark:text-stone-100"
-          >
-            {yearOptions.map((y) => (
-              <option key={y} value={y}>
-                {y}
-              </option>
-            ))}
-          </select>
-
-          <div className="inline-flex items-center gap-1">
+          <div className="inline-flex items-center gap-1 shrink-0">
             <button
               type="button"
               onClick={() => {
@@ -283,7 +512,7 @@ export const UnifiedCalendarView: React.FC<UnifiedCalendarViewProps> = ({
                 }
               }}
               aria-label="Previous month"
-              className="p-1.5 rounded-md border border-stone-200 dark:border-stone-700 hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors"
+              className="min-w-[38px] min-h-[38px] md:min-w-0 md:min-h-0 inline-flex items-center justify-center p-1.5 rounded-md border border-stone-200 dark:border-stone-700 hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors"
             >
               <ChevronLeft className="w-4 h-4" />
             </button>
@@ -293,8 +522,9 @@ export const UnifiedCalendarView: React.FC<UnifiedCalendarViewProps> = ({
                 const now = new Date();
                 onChangeYear(now.getFullYear());
                 onChangeMonth(now.getMonth());
+                setSelectedMobileDay(getLocalIsoDate());
               }}
-              className="px-2.5 py-1 text-xs font-medium rounded-md border border-stone-200 dark:border-stone-700 hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors whitespace-nowrap shrink-0"
+              className="min-h-[38px] md:min-h-0 px-2.5 py-1 text-xs font-medium rounded-md border border-stone-200 dark:border-stone-700 hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors whitespace-nowrap shrink-0"
             >
               Today
             </button>
@@ -309,40 +539,83 @@ export const UnifiedCalendarView: React.FC<UnifiedCalendarViewProps> = ({
                 }
               }}
               aria-label="Next month"
-              className="p-1.5 rounded-md border border-stone-200 dark:border-stone-700 hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors"
+              className="min-w-[38px] min-h-[38px] md:min-w-0 md:min-h-0 inline-flex items-center justify-center p-1.5 rounded-md border border-stone-200 dark:border-stone-700 hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors"
             >
               <ChevronRight className="w-4 h-4" />
             </button>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-2.5 w-full md:w-auto">
           {showSearchInput && (
-            <div className="relative w-full sm:w-64">
+            <div className="relative flex-1 md:flex-initial md:w-64">
               <Search className="w-3.5 h-3.5 text-stone-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="text"
                 value={localSearch}
                 onChange={(e) => setLocalSearch(e.target.value)}
                 placeholder="Filter events, asset, ticket #, branch..."
-                className="w-full pl-8 pr-3 py-1.5 text-xs rounded-lg border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-950 text-stone-900 dark:text-stone-100"
+                className="w-full min-h-[40px] md:min-h-0 pl-8 pr-8 py-1.5 text-sm md:text-xs rounded-lg border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-950 text-stone-900 dark:text-stone-100"
               />
+              {localSearch && (
+                <button
+                  type="button"
+                  onClick={() => setLocalSearch('')}
+                  aria-label="Clear search"
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 p-1 rounded text-stone-400 hover:text-stone-700 dark:hover:text-stone-200"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
           )}
-          <span className="text-xs text-stone-500 dark:text-stone-400 font-mono tabular-nums whitespace-nowrap">
-            {monthCategoryCounts.monthTotal} synced events this month
-          </span>
+
+          <div className="flex items-center justify-between gap-2">
+            {/* Mobile Month / Agenda Toggle */}
+            <div className="inline-flex md:hidden items-center p-0.5 rounded-lg bg-stone-100 dark:bg-stone-800 border border-stone-200 dark:border-stone-700 shrink-0">
+              <button
+                type="button"
+                onClick={() => setMobileViewMode('month')}
+                className={`inline-flex items-center gap-1 min-h-[34px] px-2.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                  mobileViewMode === 'month'
+                    ? 'bg-white dark:bg-stone-900 text-stone-900 dark:text-stone-100 shadow-xs'
+                    : 'text-stone-600 dark:text-stone-400'
+                }`}
+              >
+                <CalendarDays className="w-3.5 h-3.5" />
+                <span>Month</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setMobileViewMode('agenda')}
+                className={`inline-flex items-center gap-1 min-h-[34px] px-2.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                  mobileViewMode === 'agenda'
+                    ? 'bg-white dark:bg-stone-900 text-stone-900 dark:text-stone-100 shadow-xs'
+                    : 'text-stone-600 dark:text-stone-400'
+                }`}
+              >
+                <List className="w-3.5 h-3.5" />
+                <span>Agenda</span>
+              </button>
+            </div>
+
+            <span className="text-xs text-stone-500 dark:text-stone-400 font-mono tabular-nums whitespace-nowrap">
+              {monthCategoryCounts.monthTotal}{' '}
+              <span className="md:hidden">events</span>
+              <span className="hidden md:inline">synced events this month</span>
+            </span>
+          </div>
         </div>
       </div>
 
-      {/* Color-Coded Synced Layer Filter & Legend Bar */}
-      <div className="px-4 py-2.5 border-b border-stone-200 dark:border-stone-800 bg-stone-50/70 dark:bg-stone-950/50 flex flex-wrap items-center gap-1.5">
+      {/* Color-Coded Synced Layer Filter & Legend Bar (scrollable single row on mobile) */}
+      <div className="px-3 sm:px-4 py-2.5 border-b border-stone-200 dark:border-stone-800 bg-stone-50/70 dark:bg-stone-950/50 flex flex-nowrap md:flex-wrap items-center gap-1.5 overflow-x-auto">
         <button
           type="button"
           onClick={() =>
             setActiveCategories(new Set(CALENDAR_CATEGORIES.map((c) => c.id)))
           }
-          className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+          className={`inline-flex items-center gap-1.5 min-h-[34px] md:min-h-0 px-2.5 py-1 text-[11px] font-semibold rounded-md border transition-colors whitespace-nowrap shrink-0 ${
             allSelected
               ? 'bg-stone-900 text-white border-stone-900 dark:bg-stone-100 dark:text-stone-900 dark:border-stone-100'
               : 'bg-white dark:bg-stone-900 text-stone-600 dark:text-stone-300 border-stone-200 dark:border-stone-700 hover:bg-stone-100 dark:hover:bg-stone-800'
@@ -363,7 +636,7 @@ export const UnifiedCalendarView: React.FC<UnifiedCalendarViewProps> = ({
               type="button"
               onClick={() => toggleCategory(cat.id)}
               title={`Toggle ${cat.label} (${count} this month)`}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+              className={`inline-flex items-center gap-1.5 min-h-[34px] md:min-h-0 px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
                 isSelected
                   ? allSelected
                     ? 'bg-white dark:bg-stone-900 text-stone-800 dark:text-stone-200 border-stone-200 dark:border-stone-700 hover:bg-stone-100 dark:hover:bg-stone-800'
@@ -383,8 +656,244 @@ export const UnifiedCalendarView: React.FC<UnifiedCalendarViewProps> = ({
         })}
       </div>
 
-      {/* Weekday Headers */}
-      <div className="grid grid-cols-7 border-b border-stone-200 dark:border-stone-800 bg-stone-50 dark:bg-stone-800/50 text-[11px] font-semibold uppercase tracking-wider text-stone-500 dark:text-stone-400">
+      {/* Mobile Compact Month Grid + Selected-Day Panel / Agenda View */}
+      <div className="md:hidden">
+        {mobileViewMode === 'month' ? (
+          <div>
+            {/* Compact Mobile Weekday Headers */}
+            <div className="grid grid-cols-7 border-b border-stone-200 dark:border-stone-800 bg-stone-50 dark:bg-stone-800/50 text-[11px] font-semibold text-stone-500 dark:text-stone-400">
+              {['S', 'M', 'T', 'W', 'T', 'F', 'S'].map((d, idx) => {
+                const isVacantCol = isCalendarVacantDayIndex(idx);
+                return (
+                  <div
+                    key={`${d}-${idx}`}
+                    className={`py-2 text-center border-r last:border-r-0 border-stone-200 dark:border-stone-800 flex flex-col items-center justify-center leading-tight ${
+                      isVacantCol
+                        ? 'bg-rose-50/70 dark:bg-rose-950/25 text-rose-700 dark:text-rose-300'
+                        : ''
+                    }`}
+                  >
+                    <span>{d}</span>
+                    {isVacantCol && (
+                      <span className="text-[9px] font-normal opacity-80">Off</span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Compact Mobile 7-Column Date Grid (dot indicators, zero clipping) */}
+            <div className="grid grid-cols-7 border-b border-stone-200 dark:border-stone-800">
+              {calendarData.cells.map((cell, idx) => {
+                const isToday = cell.dateStr === todayStr;
+                const isSelected = cell.dateStr === effectiveSelectedMobileDay;
+                const isVacantCol = isCalendarVacantDayIndex(idx % 7);
+                const dotCategories = Array.from(
+                  new Set(cell.dayEvents.map((e) => e.category))
+                ).slice(0, 4);
+
+                return (
+                  <button
+                    key={cell.dateStr}
+                    type="button"
+                    onClick={() => {
+                      setConfirmDeleteKey(null);
+                      setSelectedMobileDay(cell.dateStr);
+                      if (!cell.inCurrentMonth) {
+                        const [y, m] = cell.dateStr.split('-').map(Number);
+                        if (Number.isFinite(y) && Number.isFinite(m)) {
+                          onChangeYear(y);
+                          onChangeMonth(m - 1);
+                        }
+                      }
+                    }}
+                    aria-label={`${cell.dateStr}${isVacantCol ? ' (Vacant)' : ''}, ${cell.dayEvents.length} events`}
+                    aria-pressed={isSelected}
+                    className={`min-h-[54px] px-1 py-1.5 border-r border-b border-stone-200 dark:border-stone-800 flex flex-col items-center justify-between gap-1 transition-colors ${
+                      isSelected
+                        ? 'bg-orange-50/90 dark:bg-orange-950/40 ring-2 ring-inset ring-orange-500'
+                        : !cell.inCurrentMonth
+                          ? 'bg-stone-50/70 dark:bg-stone-950/60 text-stone-400 dark:text-stone-600'
+                          : isVacantCol
+                            ? 'bg-rose-50/35 dark:bg-rose-950/15'
+                            : 'bg-white dark:bg-stone-900 active:bg-stone-100 dark:active:bg-stone-800'
+                    }`}
+                  >
+                    <span
+                      className={`w-7 h-7 rounded-full flex items-center justify-center text-xs font-mono tabular-nums font-semibold ${
+                        isToday
+                          ? 'bg-orange-600 text-white'
+                          : isSelected
+                            ? 'text-orange-700 dark:text-orange-300'
+                            : cell.inCurrentMonth
+                              ? 'text-stone-800 dark:text-stone-200'
+                              : 'text-stone-400 dark:text-stone-600'
+                      }`}
+                    >
+                      {cell.dayNum}
+                    </span>
+
+                    <div className="h-2.5 flex items-center justify-center gap-0.5">
+                      {dotCategories.map((catId) => (
+                        <span
+                          key={catId}
+                          className={`w-1.5 h-1.5 rounded-full ${CALENDAR_CATEGORY_MAP[catId].swatchClass}`}
+                        />
+                      ))}
+                      {cell.dayEvents.length > dotCategories.length && (
+                        <span className="text-[8px] leading-none font-mono text-stone-500 dark:text-stone-400 ml-0.5">
+                          +{cell.dayEvents.length - dotCategories.length}
+                        </span>
+                      )}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Mobile Selected-Day Details Panel */}
+            <div className="p-3 space-y-3 bg-stone-50/40 dark:bg-stone-950/30">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <h3 className="text-sm font-bold text-stone-900 dark:text-stone-100">
+                    {formatReadableDate(effectiveSelectedMobileDay)}
+                  </h3>
+                  <p className="text-xs text-stone-500 dark:text-stone-400 tabular-nums mt-0.5">
+                    {isCalendarVacantDate(effectiveSelectedMobileDay) ? (
+                      <span className="text-rose-700 dark:text-rose-300 font-medium">
+                        Vacant · Day off (no scheduling on Thu & Sun)
+                      </span>
+                    ) : (
+                      `${selectedMobileEvents.length} record${selectedMobileEvents.length === 1 ? '' : 's'} matching filters`
+                    )}
+                  </p>
+                </div>
+
+                {!isCalendarVacantDate(effectiveSelectedMobileDay) && triggerAddSchedule && (
+                  <button
+                    type="button"
+                    onClick={() => triggerAddSchedule(effectiveSelectedMobileDay)}
+                    className="inline-flex items-center gap-1 min-h-[40px] px-3 text-xs font-semibold rounded-lg bg-orange-600 text-white hover:bg-orange-700 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Schedule</span>
+                  </button>
+                )}
+              </div>
+
+              {selectedMobileEvents.length === 0 ? (
+                <div className="py-6 px-3 text-center rounded-lg border border-dashed border-stone-200 dark:border-stone-800 bg-white dark:bg-stone-900">
+                  <p className="text-xs text-stone-500 dark:text-stone-400">
+                    {isCalendarVacantDate(effectiveSelectedMobileDay)
+                      ? 'This date is reserved as a vacant day off.'
+                      : 'Nothing scheduled on this date yet.'}
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {selectedMobileEvents.map((ev) => {
+                    const meta = CALENDAR_CATEGORY_MAP[ev.category];
+                    return (
+                      <div
+                        key={ev.id}
+                        className={`p-3 rounded-lg border space-y-2.5 ${meta.chipClass}`}
+                      >
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
+                            <span
+                              className={`px-1.5 py-0.5 rounded font-bold text-white ${meta.swatchClass}`}
+                            >
+                              {meta.label}
+                            </span>
+                            <span className="font-semibold opacity-85">{ev.badgeText}</span>
+                          </div>
+                          <p className="text-xs font-semibold break-words">{ev.title}</p>
+                          <p className="text-[11px] opacity-85 break-words">{ev.subtitle}</p>
+                        </div>
+                        {renderEventActions(ev, false)}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        ) : (
+          /* Mobile Chronological Agenda View */
+          <div className="p-3 space-y-4">
+            {monthAgendaGroups.length === 0 ? (
+              <div className="py-10 text-center text-xs text-stone-500 dark:text-stone-400">
+                No scheduled events in {calendarData.monthLabel} match your active filters.
+              </div>
+            ) : (
+              monthAgendaGroups.map(([dateStr, dayEvents]) => {
+                const isToday = dateStr === todayStr;
+                const isVacant = isCalendarVacantDate(dateStr);
+                return (
+                  <div key={dateStr} className="space-y-2">
+                    <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-stone-200 dark:border-stone-800">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <h3 className="text-xs font-bold text-stone-900 dark:text-stone-100 truncate">
+                          {formatReadableDate(dateStr)}
+                        </h3>
+                        {isToday && (
+                          <span className="text-[10px] font-semibold text-orange-600 dark:text-orange-400 shrink-0">
+                            Today
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="text-[11px] font-mono tabular-nums text-stone-500 dark:text-stone-400">
+                          {dayEvents.length}
+                        </span>
+                        {!isVacant && triggerAddSchedule && (
+                          <button
+                            type="button"
+                            onClick={() => triggerAddSchedule(dateStr)}
+                            className="inline-flex items-center gap-1 min-h-[32px] px-2 text-[11px] font-semibold rounded-md border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200 hover:border-orange-400"
+                          >
+                            <Plus className="w-3 h-3" />
+                            <span>Add</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="space-y-2">
+                      {dayEvents.map((ev) => {
+                        const meta = CALENDAR_CATEGORY_MAP[ev.category];
+                        return (
+                          <div
+                            key={ev.id}
+                            className={`p-3 rounded-lg border space-y-2.5 ${meta.chipClass}`}
+                          >
+                            <div className="min-w-0 space-y-1">
+                              <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
+                                <span
+                                  className={`px-1.5 py-0.5 rounded font-bold text-white ${meta.swatchClass}`}
+                                >
+                                  {meta.label}
+                                </span>
+                                <span className="font-semibold opacity-85">{ev.badgeText}</span>
+                              </div>
+                              <p className="text-xs font-semibold break-words">{ev.title}</p>
+                              <p className="text-[11px] opacity-85 break-words">{ev.subtitle}</p>
+                            </div>
+                            {renderEventActions(ev, false)}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Desktop Weekday Headers */}
+      <div className="hidden md:grid grid-cols-7 border-b border-stone-200 dark:border-stone-800 bg-stone-50 dark:bg-stone-800/50 text-[11px] font-semibold uppercase tracking-wider text-stone-500 dark:text-stone-400">
         {['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map((d, idx) => {
           const isVacantCol = isCalendarVacantDayIndex(idx);
           return (
@@ -408,8 +917,8 @@ export const UnifiedCalendarView: React.FC<UnifiedCalendarViewProps> = ({
         })}
       </div>
 
-      {/* Calendar Cells */}
-      <div className="grid grid-cols-7">
+      {/* Desktop Calendar Cells */}
+      <div className="hidden md:grid grid-cols-7">
         {calendarData.cells.map((cell, idx) => {
           const isToday = cell.dateStr === todayStr;
           const isVacantCol = isCalendarVacantDayIndex(idx % 7);
@@ -652,194 +1161,7 @@ export const UnifiedCalendarView: React.FC<UnifiedCalendarViewProps> = ({
                       <p className="text-[11px] opacity-85 break-words">{ev.subtitle}</p>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-1.5 shrink-0 sm:justify-end">
-                      {ev.pmTask && onSelectPmTask && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const task = ev.pmTask!;
-                            setInspectedDay(null);
-                            onSelectPmTask(task);
-                          }}
-                          className="px-2.5 py-1.5 text-[11px] font-semibold rounded-md bg-white/90 dark:bg-stone-900 text-stone-900 dark:text-stone-100 border border-stone-300 dark:border-stone-700 hover:bg-white transition-colors whitespace-nowrap"
-                        >
-                          Open Checklist
-                        </button>
-                      )}
-                      {ev.pmTask && ev.isRangeDay && onDeletePmDate && (
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            const task = ev.pmTask!;
-                            const key = `day:${task.id}:${ev.date}`;
-                            if (confirmDeleteKey === key) {
-                              setConfirmDeleteKey(null);
-                              await onDeletePmDate(task, ev.date);
-                            } else {
-                              setConfirmDeleteKey(key);
-                            }
-                          }}
-                          title={
-                            confirmDeleteKey === `day:${ev.pmTask.id}:${ev.date}`
-                              ? `Click again to remove ${ev.date}`
-                              : `Remove only ${ev.date} from this schedule`
-                          }
-                          className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold rounded-md border transition-colors whitespace-nowrap ${
-                            confirmDeleteKey === `day:${ev.pmTask.id}:${ev.date}`
-                              ? 'bg-amber-600 border-amber-600 text-white hover:bg-amber-700'
-                              : 'bg-white/90 dark:bg-stone-900 text-amber-700 dark:text-amber-300 border-amber-300 dark:border-amber-800 hover:bg-amber-50 dark:hover:bg-amber-950/40'
-                          }`}
-                        >
-                          <Trash2 className="w-3 h-3" />
-                          <span>
-                            {confirmDeleteKey === `day:${ev.pmTask.id}:${ev.date}`
-                              ? 'Confirm day?'
-                              : 'Delete day'}
-                          </span>
-                        </button>
-                      )}
-                      {ev.pmTask && onDeletePmTask && (
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            const task = ev.pmTask!;
-                            const key = `all:${task.id}`;
-                            if (confirmDeleteKey === key) {
-                              setConfirmDeleteKey(null);
-                              await onDeletePmTask(task);
-                            } else {
-                              setConfirmDeleteKey(key);
-                            }
-                          }}
-                          title={
-                            confirmDeleteKey === `all:${ev.pmTask.id}`
-                              ? 'Click again to confirm delete'
-                              : ev.isRangeDay
-                                ? `Delete entire schedule (${ev.pmTask.scheduledDate} → ${ev.pmTask.endDate})`
-                                : 'Delete maintenance schedule'
-                          }
-                          className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold rounded-md border transition-colors whitespace-nowrap ${
-                            confirmDeleteKey === `all:${ev.pmTask.id}`
-                              ? 'bg-rose-600 border-rose-600 text-white hover:bg-rose-700'
-                              : 'bg-white/90 dark:bg-stone-900 text-rose-600 dark:text-rose-400 border-rose-200 dark:border-rose-800 hover:bg-rose-50 dark:hover:bg-rose-950/40'
-                          }`}
-                        >
-                          <Trash2 className="w-3 h-3" />
-                          <span>
-                            {confirmDeleteKey === `all:${ev.pmTask.id}`
-                              ? ev.isRangeDay
-                                ? 'Confirm all?'
-                                : 'Confirm?'
-                              : ev.isRangeDay
-                                ? 'Delete all'
-                                : 'Delete'}
-                          </span>
-                        </button>
-                      )}
-                      {ev.activity && ev.isRangeDay && onDeleteActivityDate && (
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            const act = ev.activity!;
-                            const key = `act-day:${act.id}:${ev.date}`;
-                            if (confirmDeleteKey === key) {
-                              setConfirmDeleteKey(null);
-                              await onDeleteActivityDate(act, ev.date);
-                            } else {
-                              setConfirmDeleteKey(key);
-                            }
-                          }}
-                          title={`Remove only ${ev.date} from this activity`}
-                          className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold rounded-md border transition-colors whitespace-nowrap ${
-                            confirmDeleteKey === `act-day:${ev.activity.id}:${ev.date}`
-                              ? 'bg-amber-600 border-amber-600 text-white hover:bg-amber-700'
-                              : 'bg-white/90 dark:bg-stone-900 text-amber-700 dark:text-amber-300 border-amber-300 dark:border-amber-800 hover:bg-amber-50 dark:hover:bg-amber-950/40'
-                          }`}
-                        >
-                          <Trash2 className="w-3 h-3" />
-                          <span>
-                            {confirmDeleteKey === `act-day:${ev.activity.id}:${ev.date}`
-                              ? 'Confirm day?'
-                              : 'Delete day'}
-                          </span>
-                        </button>
-                      )}
-                      {ev.activity && onDeleteActivity && (
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            const act = ev.activity!;
-                            const key = `act-all:${act.id}`;
-                            if (confirmDeleteKey === key) {
-                              setConfirmDeleteKey(null);
-                              await onDeleteActivity(act);
-                            } else {
-                              setConfirmDeleteKey(key);
-                            }
-                          }}
-                          title={
-                            ev.isRangeDay
-                              ? `Delete entire activity (${ev.activity.startDate} → ${ev.activity.endDate})`
-                              : 'Delete activity'
-                          }
-                          className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold rounded-md border transition-colors whitespace-nowrap ${
-                            confirmDeleteKey === `act-all:${ev.activity.id}`
-                              ? 'bg-rose-600 border-rose-600 text-white hover:bg-rose-700'
-                              : 'bg-white/90 dark:bg-stone-900 text-rose-600 dark:text-rose-400 border-rose-200 dark:border-rose-800 hover:bg-rose-50 dark:hover:bg-rose-950/40'
-                          }`}
-                        >
-                          <Trash2 className="w-3 h-3" />
-                          <span>
-                            {confirmDeleteKey === `act-all:${ev.activity.id}`
-                              ? ev.isRangeDay
-                                ? 'Confirm all?'
-                                : 'Confirm?'
-                              : ev.isRangeDay
-                                ? 'Delete all'
-                                : 'Delete'}
-                          </span>
-                        </button>
-                      )}
-                      {ev.note && onDeleteNote && (
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            const note = ev.note!;
-                            const key = `note:${note.id}`;
-                            if (confirmDeleteKey === key) {
-                              setConfirmDeleteKey(null);
-                              await onDeleteNote(note);
-                            } else {
-                              setConfirmDeleteKey(key);
-                            }
-                          }}
-                          title="Delete note"
-                          className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold rounded-md border transition-colors whitespace-nowrap ${
-                            confirmDeleteKey === `note:${ev.note.id}`
-                              ? 'bg-rose-600 border-rose-600 text-white hover:bg-rose-700'
-                              : 'bg-white/90 dark:bg-stone-900 text-rose-600 dark:text-rose-400 border-rose-200 dark:border-rose-800 hover:bg-rose-50 dark:hover:bg-rose-950/40'
-                          }`}
-                        >
-                          <Trash2 className="w-3 h-3" />
-                          <span>
-                            {confirmDeleteKey === `note:${ev.note.id}` ? 'Confirm?' : 'Delete'}
-                          </span>
-                        </button>
-                      )}
-                      {onNavigateModule && ev.targetModule !== 'calendar' && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setInspectedDay(null);
-                            onNavigateModule(ev.targetModule, ev.targetSubTab);
-                          }}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold rounded-md bg-white/90 dark:bg-stone-900 text-stone-900 dark:text-stone-100 border border-stone-300 dark:border-stone-700 hover:bg-white transition-colors whitespace-nowrap"
-                        >
-                          <span>{MODULE_LABELS[ev.targetModule]}</span>
-                          <ArrowUpRight className="w-3 h-3" />
-                        </button>
-                      )}
-                    </div>
+                    {renderEventActions(ev, true)}
                   </div>
                 );
               })}

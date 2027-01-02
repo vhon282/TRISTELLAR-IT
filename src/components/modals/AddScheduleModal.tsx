@@ -276,7 +276,7 @@ export const AddScheduleModal: React.FC<AddScheduleModalProps> = ({
               setEntryType(e.target.value as ScheduleEntryType);
               setErrorMsg('');
             }}
-            className="w-full px-3 py-2 text-xs font-semibold rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-950 text-stone-900 dark:text-stone-100 focus:outline-none focus:ring-2 focus:ring-orange-500/40"
+            className="w-full min-h-[44px] sm:min-h-0 px-3 py-2 text-sm sm:text-xs font-semibold rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-950 text-stone-900 dark:text-stone-100 focus:outline-none focus:ring-2 focus:ring-orange-500/40"
           >
             <option value="maintenance">Maintenance</option>
             <option value="note">Note</option>
@@ -305,12 +305,12 @@ export const AddScheduleModal: React.FC<AddScheduleModalProps> = ({
                   ? 'e.g. Check fiber backup modem password'
                   : 'e.g. Inventory audit, Branch IT orientation'
               }
-              className="w-full px-3 py-2 text-xs rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-950 text-stone-900 dark:text-stone-100 focus:outline-none focus:ring-2 focus:ring-orange-500/40"
+              className="w-full min-h-[44px] sm:min-h-0 px-3 py-2 text-sm sm:text-xs rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-950 text-stone-900 dark:text-stone-100 focus:outline-none focus:ring-2 focus:ring-orange-500/40"
             />
           </div>
         )}
 
-        <div className={entryType === 'note' ? 'grid grid-cols-2 gap-3' : ''}>
+        <div className={entryType === 'note' ? 'grid grid-cols-1 sm:grid-cols-2 gap-3' : ''}>
           <div>
             <label
               htmlFor="cal-branch-select"
@@ -325,7 +325,7 @@ export const AddScheduleModal: React.FC<AddScheduleModalProps> = ({
                 setBranchChoice(e.target.value);
                 setErrorMsg('');
               }}
-              className="w-full px-3 py-2 text-xs rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-950 text-stone-900 dark:text-stone-100 focus:outline-none focus:ring-2 focus:ring-orange-500/40"
+              className="w-full min-h-[44px] sm:min-h-0 px-3 py-2 text-sm sm:text-xs rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-950 text-stone-900 dark:text-stone-100 focus:outline-none focus:ring-2 focus:ring-orange-500/40"
             >
               {BRANCHES.map((branch) => (
                 <option key={branch} value={branch}>
@@ -348,7 +348,7 @@ export const AddScheduleModal: React.FC<AddScheduleModalProps> = ({
                 id="cal-note-category"
                 value={noteCategory}
                 onChange={(e) => setNoteCategory(e.target.value as NoteCategory)}
-                className="w-full px-3 py-2 text-xs rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-950 text-stone-900 dark:text-stone-100 focus:outline-none focus:ring-2 focus:ring-orange-500/40"
+                className="w-full min-h-[44px] sm:min-h-0 px-3 py-2 text-sm sm:text-xs rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-950 text-stone-900 dark:text-stone-100 focus:outline-none focus:ring-2 focus:ring-orange-500/40"
               >
                 {NOTE_CATEGORIES.map((cat) => (
                   <option key={cat} value={cat}>
@@ -377,12 +377,12 @@ export const AddScheduleModal: React.FC<AddScheduleModalProps> = ({
                 setErrorMsg('');
               }}
               placeholder="e.g. Taguig, Cavite Satellite"
-              className="w-full px-3 py-2 text-xs rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-950 text-stone-900 dark:text-stone-100 focus:outline-none focus:ring-2 focus:ring-orange-500/40"
+              className="w-full min-h-[44px] sm:min-h-0 px-3 py-2 text-sm sm:text-xs rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-950 text-stone-900 dark:text-stone-100 focus:outline-none focus:ring-2 focus:ring-orange-500/40"
             />
           </div>
         )}
 
-        <div className={isMultiDayAllowed ? 'grid grid-cols-2 gap-3' : ''}>
+        <div className={isMultiDayAllowed ? 'grid grid-cols-1 sm:grid-cols-2 gap-3' : ''}>
           <div>
             <label
               htmlFor="cal-schedule-start-date"
@@ -402,7 +402,7 @@ export const AddScheduleModal: React.FC<AddScheduleModalProps> = ({
                 }
                 setErrorMsg('');
               }}
-              className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-950 text-stone-900 dark:text-stone-100 focus:outline-none focus:ring-2 focus:ring-orange-500/40"
+              className="w-full min-h-[44px] sm:min-h-0 px-3 py-2 text-sm sm:text-xs font-mono rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-950 text-stone-900 dark:text-stone-100 focus:outline-none focus:ring-2 focus:ring-orange-500/40"
             />
           </div>
 
@@ -423,7 +423,7 @@ export const AddScheduleModal: React.FC<AddScheduleModalProps> = ({
                   setEndDate(e.target.value);
                   setErrorMsg('');
                 }}
-                className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-950 text-stone-900 dark:text-stone-100 focus:outline-none focus:ring-2 focus:ring-orange-500/40"
+                className="w-full min-h-[44px] sm:min-h-0 px-3 py-2 text-sm sm:text-xs font-mono rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-950 text-stone-900 dark:text-stone-100 focus:outline-none focus:ring-2 focus:ring-orange-500/40"
               />
             </div>
           )}
@@ -444,7 +444,7 @@ export const AddScheduleModal: React.FC<AddScheduleModalProps> = ({
                 setTechnician(e.target.value as Technician);
                 setErrorMsg('');
               }}
-              className="w-full px-3 py-2 text-xs rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-950 text-stone-900 dark:text-stone-100 focus:outline-none focus:ring-2 focus:ring-orange-500/40"
+              className="w-full min-h-[44px] sm:min-h-0 px-3 py-2 text-sm sm:text-xs rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-950 text-stone-900 dark:text-stone-100 focus:outline-none focus:ring-2 focus:ring-orange-500/40"
             >
               {TECHNICIANS.map((tech) => (
                 <option key={tech} value={tech}>
@@ -509,22 +509,22 @@ export const AddScheduleModal: React.FC<AddScheduleModalProps> = ({
                 ? 'Write reminder or handover details...'
                 : 'Add activity agenda, venue, or instructions...'
             }
-            className="w-full px-3 py-2 text-xs rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-950 text-stone-900 dark:text-stone-100 focus:outline-none focus:ring-2 focus:ring-orange-500/40"
+            className="w-full px-3 py-2 text-sm sm:text-xs rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-950 text-stone-900 dark:text-stone-100 focus:outline-none focus:ring-2 focus:ring-orange-500/40"
           />
         </div>
 
-        <div className="flex items-center justify-end gap-2 pt-2 border-t border-stone-200 dark:border-stone-800">
+        <div className="flex flex-col-reverse sm:flex-row sm:items-center sm:justify-end gap-2 pt-2 border-t border-stone-200 dark:border-stone-800">
           <button
             type="button"
             onClick={onClose}
-            className="px-4 py-2 text-xs font-medium rounded-lg border border-stone-200 dark:border-stone-700 text-stone-700 dark:text-stone-300 hover:bg-stone-100 dark:hover:bg-stone-800"
+            className="w-full sm:w-auto min-h-[44px] sm:min-h-0 px-4 py-2 text-xs font-medium rounded-lg border border-stone-200 dark:border-stone-700 text-stone-700 dark:text-stone-300 hover:bg-stone-100 dark:hover:bg-stone-800"
           >
             Cancel
           </button>
           <button
             type="submit"
             disabled={saving || singleDayVacant || allDaysVacant}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-orange-600 text-white hover:bg-orange-700 disabled:opacity-50 disabled:cursor-not-allowed"
+            className="w-full sm:w-auto min-h-[44px] sm:min-h-0 inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-orange-600 text-white hover:bg-orange-700 disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <CalendarPlus className="w-3.5 h-3.5" />
             <span>

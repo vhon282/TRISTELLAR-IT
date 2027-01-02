@@ -131,6 +131,18 @@ function ensureFullChecklist(items: MaintenanceChecklistItem[]): MaintenanceChec
   return DEFAULT_CHECKLIST.map((c) => ({ ...c }));
 }
 
+const RESIGNED_INCHARGE_PATTERN = /\b(it_)?patrick\b/i;
+
+function isResignedIncharge(name?: string | null): boolean {
+  return Boolean(name && RESIGNED_INCHARGE_PATTERN.test(name.trim()));
+}
+
+function sanitizeIncharge(name?: string | null): string {
+  const trimmed = (name ?? '').trim();
+  if (!trimmed || isResignedIncharge(trimmed)) return '';
+  return trimmed;
+}
+
 export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModuleProps> = ({
   tasks,
   assets,
@@ -210,7 +222,7 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
       seqNumber: buildNextSeqNumber(tasks, q, yr),
       formCode: 'INF-SUP-PRMC-2025 / SUP-PRMC-2022-00',
       description: first ? `${first.brand} ${first.model}`.trim() || first.equipmentName : '',
-      incharge: first?.assignedTo ?? '',
+      incharge: sanitizeIncharge(first?.assignedTo),
       position: '',
       department: '',
       quarter: q,
@@ -236,6 +248,23 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
     return Array.from(years).sort((a, b) => b - a);
   }, [tasks, newForm.year, loggingTask?.year]);
 
+  const inchargeOptions = useMemo(() => {
+    const seen = new Set<string>();
+    const options: string[] = [];
+    const pushIfValid = (raw?: string | null) => {
+      const cleaned = (raw ?? '').trim();
+      if (!cleaned || isResignedIncharge(cleaned)) return;
+      const key = cleaned.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      options.push(cleaned);
+    };
+    TECHNICIANS.forEach((tech) => pushIfValid(tech));
+    assets.forEach((asset) => pushIfValid(asset.assignedTo));
+    tasks.forEach((task) => pushIfValid(task.incharge));
+    return options;
+  }, [assets, tasks]);
+
   const openNewWorkOrderModal = (presetDate?: string) => {
     const isValidPreset = Boolean(presetDate && /^\d{4}-\d{2}-\d{2}$/.test(presetDate));
     const dateVal = isValidPreset && presetDate ? presetDate : getLocalDateStr();
@@ -251,7 +280,7 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
       seqNumber: buildNextSeqNumber(tasks, q, yr),
       formCode: 'INF-SUP-PRMC-2025 / SUP-PRMC-2022-00',
       description: first ? `${first.brand} ${first.model}`.trim() || first.equipmentName : '',
-      incharge: first?.assignedTo ?? '',
+      incharge: sanitizeIncharge(first?.assignedTo),
       position: '',
       department: '',
       quarter: q,
@@ -278,7 +307,7 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
       equipmentName: asset.equipmentName,
       branchLocation: asset.branchLocation,
       description: `${asset.brand} ${asset.model}`.trim() || asset.equipmentName,
-      incharge: asset.assignedTo || '',
+      incharge: sanitizeIncharge(asset.assignedTo),
       resultCondition: asset.condition,
       setAssetStatusTo: asset.operationalStatus,
     }));
@@ -1631,16 +1660,25 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
 
                 <div className="space-y-2">
                   <div className="flex items-center gap-2">
-                    <label className="w-24 shrink-0 font-bold text-[11px] text-stone-900 dark:text-stone-200">
+                    <label
+                      htmlFor="new-pm-incharge"
+                      className="w-24 shrink-0 font-bold text-[11px] text-stone-900 dark:text-stone-200"
+                    >
                       INCHARGE
                     </label>
-                    <input
-                      type="text"
-                      value={newForm.incharge ?? ''}
+                    <select
+                      id="new-pm-incharge"
+                      value={sanitizeIncharge(newForm.incharge)}
                       onChange={(e) => setNewForm({ ...newForm, incharge: e.target.value })}
-                      placeholder="Employee / Custodian"
-                      className="flex-1 px-1.5 py-0.5 text-xs border-b border-stone-400 dark:border-stone-600 bg-transparent text-stone-900 dark:text-stone-100 focus:outline-none focus:border-orange-600"
-                    />
+                      className="flex-1 px-1.5 py-0.5 text-xs border-b border-stone-400 dark:border-stone-600 bg-white dark:bg-stone-900 text-stone-900 dark:text-stone-100 focus:outline-none focus:border-orange-600"
+                    >
+                      <option value="">— Select In Charge —</option>
+                      {inchargeOptions.map((person) => (
+                        <option key={person} value={person}>
+                          {person}
+                        </option>
+                      ))}
+                    </select>
                   </div>
                   <div className="flex items-center gap-2">
                     <label className="w-24 shrink-0 font-bold text-[11px] text-stone-900 dark:text-stone-200">

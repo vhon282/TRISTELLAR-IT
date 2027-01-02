@@ -21,13 +21,14 @@ import {
   Upload,
   Wallet,
 } from 'lucide-react';
-import { HelpdeskTicket } from '../../types/cmms';
+import { HelpdeskTicket, HelpdeskTicketStatus } from '../../types/cmms';
 import { exportToCsv } from '../../utils/csv';
 import {
   createTicketUid,
   getTicketResolutionDays,
   normalizeBranchLocation,
   normalizeHelpdeskCategory,
+  normalizeHelpdeskTicketStatus,
   OFFICIAL_BRANCH_LOCATIONS,
   OFFICIAL_HELPDESK_CATEGORIES,
   parseHelpdeskTicketLog,
@@ -84,7 +85,7 @@ const DEFAULT_WORK_NATURES = [
   'Repair',
 ];
 
-const DEFAULT_STATUSES = ['DONE / RESOLVED', 'PENDING', 'ON-GOING'];
+const DEFAULT_STATUSES: HelpdeskTicketStatus[] = ['DONE / RESOLVED', 'PENDING', 'ON-GOING'];
 
 function todayFormatted(): string {
   return new Date().toLocaleDateString('en-US', {
@@ -161,7 +162,7 @@ export const HelpdeskTicketLogPanel: React.FC<HelpdeskTicketLogPanelProps> = ({
     category: 'KIOSK',
     natureOfWork: 'Provide Assistance',
     remarks: '',
-    status: 'DONE / RESOLVED',
+    status: 'PENDING',
     cost: '',
   });
 
@@ -267,13 +268,13 @@ export const HelpdeskTicketLogPanel: React.FC<HelpdeskTicketLogPanelProps> = ({
     let totalCost = 0;
 
     for (const t of filteredTickets) {
-      const st = t.status.toUpperCase();
+      const st = (t.status || '').toUpperCase();
       if (st.includes('DONE') || st.includes('RESOLVED')) {
         resolved += 1;
-      } else if (st.includes('PENDING')) {
-        pending += 1;
-      } else {
+      } else if (st.includes('ON-GOING') || st.includes('ON GOING') || st === 'ONGOING') {
         onGoing += 1;
+      } else if (st.includes('PENDING') || !st) {
+        pending += 1;
       }
       totalCost += parseTicketCostAmount(t.cost);
     }
@@ -316,7 +317,7 @@ export const HelpdeskTicketLogPanel: React.FC<HelpdeskTicketLogPanelProps> = ({
       category: 'KIOSK',
       natureOfWork: 'Provide Assistance',
       remarks: '',
-      status: 'DONE / RESOLVED',
+      status: 'PENDING',
       cost: '',
     });
     setFormOpen(true);
@@ -391,7 +392,7 @@ export const HelpdeskTicketLogPanel: React.FC<HelpdeskTicketLogPanelProps> = ({
       attendedBy: formState.attendedBy.trim().toUpperCase(),
       detailsOfNarration:
         formState.detailsOfNarration.trim() || formState.description.trim(),
-      status: formState.status.trim().toUpperCase() || 'DONE / RESOLVED',
+      status: normalizeHelpdeskTicketStatus(formState.status),
     };
 
     if (editingTicketId) {
@@ -1362,7 +1363,12 @@ export const HelpdeskTicketLogPanel: React.FC<HelpdeskTicketLogPanelProps> = ({
               </label>
               <select
                 value={formState.status}
-                onChange={(e) => setFormState((s) => ({ ...s, status: e.target.value }))}
+                onChange={(e) =>
+                  setFormState((s) => ({
+                    ...s,
+                    status: normalizeHelpdeskTicketStatus(e.target.value),
+                  }))
+                }
                 className="w-full px-3 py-2 rounded-lg border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-950 text-stone-900 dark:text-stone-100"
               >
                 {DEFAULT_STATUSES.map((st) => (

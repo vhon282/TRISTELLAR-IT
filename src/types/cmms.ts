@@ -364,6 +364,8 @@ export interface HelpdeskYearReport {
   personnels: HelpdeskPersonnelCount[];
 }
 
+export type HelpdeskTicketStatus = 'PENDING' | 'ON-GOING' | 'DONE / RESOLVED';
+
 export interface HelpdeskTicket {
   id: string;
   ticketNo: number;
@@ -381,7 +383,7 @@ export interface HelpdeskTicket {
   category: string;
   natureOfWork: string;
   remarks: string;
-  status: string;
+  status: HelpdeskTicketStatus;
   cost: string;
 }
 

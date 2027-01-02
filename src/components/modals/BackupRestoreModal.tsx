@@ -142,7 +142,7 @@ export const BackupRestoreModal: React.FC<BackupRestoreModalProps> = ({
       maxWidthClass="max-w-xl"
     >
       <div className="space-y-5">
-        <div className="grid grid-cols-3 sm:grid-cols-6 gap-3 p-3.5 rounded-lg bg-stone-50 dark:bg-stone-800/50 border border-stone-200 dark:border-stone-800">
+        <div className="grid grid-cols-3 sm:grid-cols-5 gap-3 p-3.5 rounded-lg bg-stone-50 dark:bg-stone-800/50 border border-stone-200 dark:border-stone-800">
           <div>
             <p className="text-[11px] text-stone-500 dark:text-stone-400">Assets</p>
             <p className="text-base font-semibold font-mono tabular-nums text-stone-900 dark:text-stone-100">
@@ -174,6 +174,24 @@ export const BackupRestoreModal: React.FC<BackupRestoreModalProps> = ({
             </p>
           </div>
           <div>
+            <p className="text-[11px] text-stone-500 dark:text-stone-400">Tickets</p>
+            <p className="text-base font-semibold font-mono tabular-nums text-stone-900 dark:text-stone-100">
+              {(db.helpdeskTickets || []).length}
+            </p>
+          </div>
+          <div>
+            <p className="text-[11px] text-stone-500 dark:text-stone-400">Activities</p>
+            <p className="text-base font-semibold font-mono tabular-nums text-stone-900 dark:text-stone-100">
+              {(db.calendarActivities || []).length}
+            </p>
+          </div>
+          <div>
+            <p className="text-[11px] text-stone-500 dark:text-stone-400">IT Notes</p>
+            <p className="text-base font-semibold font-mono tabular-nums text-stone-900 dark:text-stone-100">
+              {(db.itNotes || []).length}
+            </p>
+          </div>
+          <div className="col-span-2 sm:col-span-2">
             <p className="text-[11px] text-stone-500 dark:text-stone-400">Comms</p>
             <p className="text-base font-semibold font-mono tabular-nums text-stone-900 dark:text-stone-100">
               {db.anydeskEntries.length +

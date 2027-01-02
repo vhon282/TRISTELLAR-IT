@@ -3587,6 +3587,10 @@ async function startServer(): Promise<void> {
     },
   });
 
+  wss.on('error', (err) => {
+    console.error('WebSocket server error:', err);
+  });
+
   const clients = new Map<WebSocket, OnlinePresenceUser>();
   const socketDbClients = new Map<WebSocket, SupabaseClient | null>();
 
@@ -5159,6 +5163,7 @@ async function startServer(): Promise<void> {
       server: {
         middlewareMode: true,
         hmr: false,
+        ws: false,
       },
       appType: 'spa',
     });
@@ -5185,12 +5190,28 @@ async function startServer(): Promise<void> {
         res.sendFile(path.join(distDir, 'calendar.html'));
       }
     );
+    app.get(
+      ['/portal-welcome', '/TRISTELLAR-IT/portal-welcome'],
+      (_req: Request, res: Response) => {
+        res.sendFile(path.join(distDir, 'portal-welcome.html'));
+      }
+    );
     app.get('*', (_req: Request, res: Response) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
 
-  const port = Number(process.env.PORT || 3000);
+  const portFlagIdx = process.argv.indexOf('--port');
+  const cliPortArg =
+    portFlagIdx !== -1
+      ? process.argv[portFlagIdx + 1]
+      : process.argv.find((arg) => arg.startsWith('--port='))?.split('=')[1];
+  const cliPort = cliPortArg ? Number(cliPortArg) : NaN;
+  const port = Number.isFinite(cliPort) && cliPort > 0 ? cliPort : Number(process.env.PORT || 3000);
+  httpServer.on('error', (err) => {
+    console.error('HTTP server failed to bind:', err);
+    process.exit(1);
+  });
   httpServer.listen(port, '0.0.0.0', () => {
     console.log(`TRISTELLAR IT DEPT. CMMS server running on http://0.0.0.0:${port}`);
   });
