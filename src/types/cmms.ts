@@ -12,7 +12,7 @@ export type AssetCategory =
   | 'Peripherals'
   | 'Tools'
   | 'Consumables';
-export type BranchLocation = 'Conchu' | 'Main' | 'Bacoor' | 'Amaya' | 'Bulacan';
+export type BranchLocation = 'Conchu' | 'Main' | 'Bacoor' | 'Amaya' | 'Jack Building';
 export type AssetCondition = 'GOOD' | 'FAIR' | 'POOR' | 'BAD';
 export type OperationalStatus =
   | 'OPERATIONAL'
@@ -151,6 +151,7 @@ export interface MaintenanceTask {
   technician: Technician;
   scheduledDate: string;
   endDate?: string;
+  excludedDates?: string[];
   actualDate: string;
   status: MaintenanceStatus;
   checklistItems: MaintenanceChecklistItem[];
@@ -325,6 +326,19 @@ export interface ItNote {
   updatedAt: string;
 }
 
+export interface CalendarActivity {
+  id: string;
+  title: string;
+  branchLocation: string;
+  startDate: string; // YYYY-MM-DD
+  endDate?: string; // YYYY-MM-DD
+  excludedDates?: string[];
+  assignedTo: string;
+  notes?: string;
+  createdAt: string;
+  createdBy?: string;
+}
+
 export interface OnlinePresenceUser {
   clientId: string;
   userName: string;
@@ -455,6 +469,7 @@ export interface CmmsDatabase {
   googleSheetLinks: GoogleSheetLink[];
   assetBundles: AssetBundle[];
   itNotes?: ItNote[];
+  calendarActivities?: CalendarActivity[];
   softwareLicenses?: SoftwareLicense[];
   consumables?: ConsumableItem[];
   auditSessions?: AuditSession[];

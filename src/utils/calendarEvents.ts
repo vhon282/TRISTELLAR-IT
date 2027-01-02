@@ -1,15 +1,18 @@
 import type {
   ActiveModule,
+  CalendarActivity,
   CmmsDatabase,
   CmmsDelta,
   ItNote,
   MaintenanceTask,
   WifiVoucherSubmission,
 } from '../types/cmms';
+import { isCalendarVacantDate, isTechnicianDayOff } from './technicianSchedule';
 
 export type CalendarCategoryId =
   | 'pm_done'
   | 'pm_pending'
+  | 'activity'
   | 'helpdesk'
   | 'assets'
   | 'disposal'
@@ -46,6 +49,16 @@ export const CALENDAR_CATEGORIES: CalendarCategoryMeta[] = [
       'bg-rose-50 border-rose-300 text-rose-950 hover:bg-rose-100 dark:bg-rose-950/50 dark:border-rose-800 dark:text-rose-200 dark:hover:bg-rose-950/80',
     activeFilterClass:
       'bg-rose-600 text-white border-rose-600',
+  },
+  {
+    id: 'activity',
+    label: 'Activities',
+    shortTag: 'ACT',
+    swatchClass: 'bg-fuchsia-600',
+    chipClass:
+      'bg-fuchsia-50 border-fuchsia-200 text-fuchsia-950 hover:bg-fuchsia-100 dark:bg-fuchsia-950/40 dark:border-fuchsia-800/70 dark:text-fuchsia-200 dark:hover:bg-fuchsia-950/70',
+    activeFilterClass:
+      'bg-fuchsia-600 text-white border-fuchsia-600',
   },
   {
     id: 'helpdesk',
@@ -126,22 +139,27 @@ export interface UnifiedCalendarEvent {
   targetModule: ActiveModule;
   targetSubTab?: string;
   pmTask?: MaintenanceTask;
+  activity?: CalendarActivity;
+  note?: ItNote;
+  isRangeDay?: boolean;
 }
 
 const CATEGORY_PRIORITY: Record<CalendarCategoryId, number> = {
   pm_pending: 1,
   pm_done: 2,
-  alerts: 3,
-  helpdesk: 4,
-  assets: 5,
-  disposal: 6,
-  notes: 7,
-  wifi: 8,
+  activity: 3,
+  alerts: 4,
+  helpdesk: 5,
+  assets: 6,
+  disposal: 7,
+  notes: 8,
+  wifi: 9,
 };
 
 export const CALENDAR_CATEGORY_HEX: Record<CalendarCategoryId, string> = {
   pm_done: '#10b981',
   pm_pending: '#f43f5e',
+  activity: '#c026d3',
   helpdesk: '#0ea5e9',
   assets: '#6366f1',
   disposal: '#f59e0b',
@@ -281,6 +299,162 @@ export interface BuildUnifiedCalendarParams {
   cmmsDeltas?: CmmsDelta[];
 }
 
+const MAX_PM_RANGE_DAYS = 62;
+
+function getActiveDatesForMaintenanceRange(
+  task: MaintenanceTask,
+  extraExcludedDate?: string
+): { dates: string[]; excludedCount: number } {
+  const schedIso = normalizeToIsoDate(task.scheduledDate);
+  const endIso = normalizeToIsoDate(task.endDate);
+  if (!schedIso || !endIso || endIso <= schedIso) {
+    return { dates: [], excludedCount: 0 };
+  }
+
+  const excludedSet = new Set<string>();
+  for (const raw of task.excludedDates ?? []) {
+    const iso = normalizeToIsoDate(raw);
+    if (iso) excludedSet.add(iso);
+  }
+  if (extraExcludedDate) {
+    const extraIso = normalizeToIsoDate(extraExcludedDate);
+    if (extraIso) excludedSet.add(extraIso);
+  }
+
+  const [sy, sm, sd] = schedIso.split('-').map(Number);
+  const [ey, em, ed] = endIso.split('-').map(Number);
+  const cursor = new Date(sy, sm - 1, sd);
+  const endObj = new Date(ey, em - 1, ed);
+  const dates: string[] = [];
+  let excludedCount = 0;
+
+  while (cursor <= endObj && dates.length < MAX_PM_RANGE_DAYS) {
+    const dIso = getLocalIsoDate(cursor);
+    if (!isCalendarVacantDate(dIso) && !isTechnicianDayOff(task.technician, dIso)) {
+      if (excludedSet.has(dIso)) {
+        excludedCount += 1;
+      } else {
+        dates.push(dIso);
+      }
+    }
+    cursor.setDate(cursor.getDate() + 1);
+  }
+
+  return { dates, excludedCount };
+}
+
+function getActiveDatesForActivityRange(
+  activity: CalendarActivity,
+  extraExcludedDate?: string
+): { dates: string[]; excludedCount: number } {
+  const schedIso = normalizeToIsoDate(activity.startDate);
+  const endIso = normalizeToIsoDate(activity.endDate);
+  if (!schedIso || !endIso || endIso <= schedIso) {
+    return { dates: [], excludedCount: 0 };
+  }
+
+  const excludedSet = new Set<string>();
+  for (const raw of activity.excludedDates ?? []) {
+    const iso = normalizeToIsoDate(raw);
+    if (iso) excludedSet.add(iso);
+  }
+  if (extraExcludedDate) {
+    const extraIso = normalizeToIsoDate(extraExcludedDate);
+    if (extraIso) excludedSet.add(extraIso);
+  }
+
+  const [sy, sm, sd] = schedIso.split('-').map(Number);
+  const [ey, em, ed] = endIso.split('-').map(Number);
+  const cursor = new Date(sy, sm - 1, sd);
+  const endObj = new Date(ey, em - 1, ed);
+  const dates: string[] = [];
+  let excludedCount = 0;
+
+  while (cursor <= endObj && dates.length < MAX_PM_RANGE_DAYS) {
+    const dIso = getLocalIsoDate(cursor);
+    if (!isCalendarVacantDate(dIso)) {
+      if (excludedSet.has(dIso)) {
+        excludedCount += 1;
+      } else {
+        dates.push(dIso);
+      }
+    }
+    cursor.setDate(cursor.getDate() + 1);
+  }
+
+  return { dates, excludedCount };
+}
+
+/**
+ * Removes a single date from a multi-day activity schedule.
+ * Returns `null` if single-day or no remaining active dates exist.
+ */
+export function removeDateFromCalendarActivity(
+  activity: CalendarActivity,
+  dateStr: string
+): CalendarActivity | null {
+  const schedIso = normalizeToIsoDate(activity.startDate);
+  const endIso = normalizeToIsoDate(activity.endDate);
+  const targetIso = normalizeToIsoDate(dateStr);
+
+  if (!targetIso || !schedIso || !endIso || endIso <= schedIso) {
+    return null;
+  }
+
+  const { dates } = getActiveDatesForActivityRange(activity, targetIso);
+  if (dates.length === 0) {
+    return null;
+  }
+
+  const nextExcluded = new Set<string>();
+  for (const raw of activity.excludedDates ?? []) {
+    const iso = normalizeToIsoDate(raw);
+    if (iso) nextExcluded.add(iso);
+  }
+  nextExcluded.add(targetIso);
+
+  return {
+    ...activity,
+    excludedDates: Array.from(nextExcluded).sort(),
+  };
+}
+
+/**
+ * Removes a single date from a multi-day maintenance schedule.
+ * Returns `null` if the task is single-day or has no remaining active dates
+ * (signaling the caller to delete the entire task record).
+ */
+export function removeDateFromMaintenanceTask(
+  task: MaintenanceTask,
+  dateStr: string
+): MaintenanceTask | null {
+  const actualIso = normalizeToIsoDate(task.actualDate);
+  const schedIso = normalizeToIsoDate(task.scheduledDate);
+  const endIso = normalizeToIsoDate(task.endDate);
+  const targetIso = normalizeToIsoDate(dateStr);
+
+  if (!targetIso || actualIso || !schedIso || !endIso || endIso <= schedIso) {
+    return null;
+  }
+
+  const { dates } = getActiveDatesForMaintenanceRange(task, targetIso);
+  if (dates.length === 0) {
+    return null;
+  }
+
+  const nextExcluded = new Set<string>();
+  for (const raw of task.excludedDates ?? []) {
+    const iso = normalizeToIsoDate(raw);
+    if (iso) nextExcluded.add(iso);
+  }
+  nextExcluded.add(targetIso);
+
+  return {
+    ...task,
+    excludedDates: Array.from(nextExcluded).sort(),
+  };
+}
+
 export function buildUnifiedCalendarEvents(
   params: BuildUnifiedCalendarParams
 ): UnifiedCalendarEvent[] {
@@ -312,17 +486,9 @@ export function buildUnifiedCalendarEvents(
         : `${task.assetCode} · ${task.equipmentName}`;
 
     if (isRange && schedIso && endIso) {
-      const [sy, sm, sd] = schedIso.split('-').map(Number);
-      const [ey, em, ed] = endIso.split('-').map(Number);
-      const cursor = new Date(sy, sm - 1, sd);
-      const endObj = new Date(ey, em - 1, ed);
-      const dates: string[] = [];
-      const MAX_SPAN_DAYS = 62;
-      while (cursor <= endObj && dates.length < MAX_SPAN_DAYS) {
-        dates.push(getLocalIsoDate(cursor));
-        cursor.setDate(cursor.getDate() + 1);
-      }
+      const { dates, excludedCount } = getActiveDatesForMaintenanceRange(task);
       const totalDays = dates.length;
+      const excludedNote = excludedCount > 0 ? ` · ${excludedCount} removed` : '';
       dates.forEach((d, idx) => {
         if (task.assetId) pmAssetDateKeys.add(`${task.assetId}|${d}`);
         if (task.assetCode) pmAssetDateKeys.add(`${task.assetCode.toLowerCase()}|${d}`);
@@ -331,11 +497,12 @@ export function buildUnifiedCalendarEvents(
           date: d,
           category: isDone ? 'pm_done' : 'pm_pending',
           title: displayTitle,
-          subtitle: `${schedIso} → ${endIso} (Day ${idx + 1} of ${totalDays}) · ${task.technician} · ${task.branchLocation}`,
+          subtitle: `${schedIso} → ${endIso} (Day ${idx + 1} of ${totalDays}${excludedNote}) · ${task.technician} · ${task.branchLocation}`,
           badgeText: `D${idx + 1}/${totalDays}`,
           searchHaystack: `${task.assetCode} ${task.equipmentName} ${task.branchLocation} ${task.technician} ${task.seqNumber ?? ''} ${task.incharge ?? ''} ${task.remarks} ${schedIso} ${endIso}`.toLowerCase(),
           targetModule: 'maintenance',
           pmTask: task,
+          isRangeDay: true,
         });
       });
       continue;
@@ -516,6 +683,48 @@ export function buildUnifiedCalendarEvents(
       badgeText: note.category.toUpperCase(),
       searchHaystack: `${note.title} ${note.content} ${note.category} ${note.branchLocation} ${note.author} ${note.assetCode ?? ''}`.toLowerCase(),
       targetModule: 'team',
+      note,
+    });
+  }
+
+  // 6b. Scheduled Calendar Activities (supports single-day and multi-day ranges skipping Thu/Sun)
+  for (const act of db.calendarActivities ?? []) {
+    const startIso = normalizeToIsoDate(act.startDate);
+    const endIso = normalizeToIsoDate(act.endDate);
+    if (!startIso) continue;
+    const isRange = Boolean(endIso && endIso > startIso);
+
+    if (isRange && endIso) {
+      const { dates, excludedCount } = getActiveDatesForActivityRange(act);
+      const totalDays = dates.length;
+      const excludedNote = excludedCount > 0 ? ` · ${excludedCount} removed` : '';
+      dates.forEach((d, idx) => {
+        events.push({
+          id: `act-${act.id}-${d}`,
+          date: d,
+          category: 'activity',
+          title: act.title,
+          subtitle: `${startIso} → ${endIso} (Day ${idx + 1} of ${totalDays}${excludedNote}) · ${act.assignedTo} · ${act.branchLocation}`,
+          badgeText: `D${idx + 1}/${totalDays}`,
+          searchHaystack: `${act.title} ${act.branchLocation} ${act.assignedTo} ${act.notes ?? ''} ${startIso} ${endIso}`.toLowerCase(),
+          targetModule: 'calendar',
+          activity: act,
+          isRangeDay: true,
+        });
+      });
+      continue;
+    }
+
+    events.push({
+      id: `act-${act.id}`,
+      date: startIso,
+      category: 'activity',
+      title: act.title,
+      subtitle: `${act.assignedTo} · ${act.branchLocation}${act.notes ? ` · ${act.notes}` : ''}`,
+      badgeText: 'ACTIVITY',
+      searchHaystack: `${act.title} ${act.branchLocation} ${act.assignedTo} ${act.notes ?? ''}`.toLowerCase(),
+      targetModule: 'calendar',
+      activity: act,
     });
   }
 

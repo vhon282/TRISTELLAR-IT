@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import type {
   ActiveModule,
+  CalendarActivity,
   CmmsDatabase,
   CmmsDelta,
   ItNote,
@@ -36,9 +37,13 @@ import {
 } from '../../services/voucherSubmissions';
 import { fetchRecentDeltas } from '../../services/deltaMonitor';
 import { loadLocalTeamCache, teamSocket } from '../../services/teamSocket';
-import { buildUnifiedCalendarEvents } from '../../utils/calendarEvents';
+import {
+  buildUnifiedCalendarEvents,
+  removeDateFromCalendarActivity,
+  removeDateFromMaintenanceTask,
+} from '../../utils/calendarEvents';
 import { UnifiedCalendarView } from '../calendar/UnifiedCalendarView';
-import { AddBranchMaintenanceModal } from '../modals/AddBranchMaintenanceModal';
+import { AddScheduleModal } from '../modals/AddScheduleModal';
 import { LoginScreen } from '../auth/LoginScreen';
 
 export const SoloCalendarPage: React.FC = () => {
@@ -56,8 +61,8 @@ export const SoloCalendarPage: React.FC = () => {
 
   const [calendarYear, setCalendarYear] = useState(() => new Date().getFullYear());
   const [calendarMonth, setCalendarMonth] = useState(() => new Date().getMonth());
-  const [addBranchOpen, setAddBranchOpen] = useState(false);
-  const [addBranchDate, setAddBranchDate] = useState<string | undefined>(undefined);
+  const [scheduleModalOpen, setScheduleModalOpen] = useState(false);
+  const [scheduleModalDate, setScheduleModalDate] = useState<string | undefined>(undefined);
   const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
@@ -142,12 +147,15 @@ export const SoloCalendarPage: React.FC = () => {
     setAuthUser(null);
   };
 
-  const openAddBranch = (dateStr?: string) => {
-    setAddBranchDate(dateStr);
-    setAddBranchOpen(true);
+  const openAddSchedule = (dateStr?: string) => {
+    setScheduleModalDate(dateStr);
+    setScheduleModalOpen(true);
   };
 
-  const handleSaveBranchMaintenance = async (task: MaintenanceTask) => {
+  const stampUpdated = () =>
+    setLastUpdated(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+
+  const handleSaveMaintenance = async (task: MaintenanceTask) => {
     const nextDb: CmmsDatabase = {
       ...db,
       maintenanceTasks: [task, ...db.maintenanceTasks],
@@ -155,12 +163,130 @@ export const SoloCalendarPage: React.FC = () => {
     };
     setDb(nextDb);
     await storageAdapter.save(nextDb);
-    setLastUpdated(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+    stampUpdated();
     setNotice(
       task.endDate && task.endDate > task.scheduledDate
-        ? `Added ${task.branchLocation} branch maintenance from ${task.scheduledDate} to ${task.endDate} (${task.technician}).`
-        : `Added ${task.branchLocation} branch maintenance on ${task.scheduledDate} (${task.technician}).`
+        ? `Added ${task.branchLocation} maintenance from ${task.scheduledDate} to ${task.endDate} (${task.technician}).`
+        : `Added ${task.branchLocation} maintenance on ${task.scheduledDate} (${task.technician}).`
     );
+  };
+
+  const handleDeleteMaintenanceTask = async (task: MaintenanceTask) => {
+    const nextDb: CmmsDatabase = {
+      ...db,
+      maintenanceTasks: db.maintenanceTasks.filter((t) => t.id !== task.id),
+      updatedAt: new Date().toISOString(),
+    };
+    setDb(nextDb);
+    await storageAdapter.save(nextDb);
+    stampUpdated();
+    setNotice(
+      `Deleted ${task.branchLocation} maintenance schedule (${task.scheduledDate}${
+        task.endDate && task.endDate > task.scheduledDate ? ` → ${task.endDate}` : ''
+      }).`
+    );
+  };
+
+  const handleDeleteMaintenanceDate = async (task: MaintenanceTask, dateStr: string) => {
+    const updated = removeDateFromMaintenanceTask(task, dateStr);
+    const nextTasks = updated
+      ? db.maintenanceTasks.map((t) => (t.id === task.id ? updated : t))
+      : db.maintenanceTasks.filter((t) => t.id !== task.id);
+    const nextDb: CmmsDatabase = {
+      ...db,
+      maintenanceTasks: nextTasks,
+      updatedAt: new Date().toISOString(),
+    };
+    setDb(nextDb);
+    await storageAdapter.save(nextDb);
+    stampUpdated();
+    setNotice(
+      updated
+        ? `Removed ${dateStr} from ${task.branchLocation} maintenance schedule.`
+        : `Deleted ${task.branchLocation} maintenance schedule (${dateStr} was the last remaining date).`
+    );
+  };
+
+  const handleSaveActivity = async (activity: CalendarActivity) => {
+    const prev = db.calendarActivities ?? [];
+    const nextActivities = prev.some((a) => a.id === activity.id)
+      ? prev.map((a) => (a.id === activity.id ? activity : a))
+      : [activity, ...prev];
+    const nextDb: CmmsDatabase = {
+      ...db,
+      calendarActivities: nextActivities,
+      updatedAt: new Date().toISOString(),
+    };
+    setDb(nextDb);
+    await storageAdapter.save(nextDb);
+    stampUpdated();
+    setNotice(
+      activity.endDate && activity.endDate > activity.startDate
+        ? `Added activity "${activity.title}" from ${activity.startDate} to ${activity.endDate}.`
+        : `Added activity "${activity.title}" on ${activity.startDate}.`
+    );
+  };
+
+  const handleDeleteActivity = async (activity: CalendarActivity) => {
+    const nextDb: CmmsDatabase = {
+      ...db,
+      calendarActivities: (db.calendarActivities ?? []).filter((a) => a.id !== activity.id),
+      updatedAt: new Date().toISOString(),
+    };
+    setDb(nextDb);
+    await storageAdapter.save(nextDb);
+    stampUpdated();
+    setNotice(`Deleted activity "${activity.title}".`);
+  };
+
+  const handleDeleteActivityDate = async (activity: CalendarActivity, dateStr: string) => {
+    const updated = removeDateFromCalendarActivity(activity, dateStr);
+    const nextActivities = updated
+      ? (db.calendarActivities ?? []).map((a) => (a.id === activity.id ? updated : a))
+      : (db.calendarActivities ?? []).filter((a) => a.id !== activity.id);
+    const nextDb: CmmsDatabase = {
+      ...db,
+      calendarActivities: nextActivities,
+      updatedAt: new Date().toISOString(),
+    };
+    setDb(nextDb);
+    await storageAdapter.save(nextDb);
+    stampUpdated();
+    setNotice(
+      updated
+        ? `Removed ${dateStr} from activity "${activity.title}".`
+        : `Deleted activity "${activity.title}" (${dateStr} was the last remaining date).`
+    );
+  };
+
+  const handleSaveNote = async (note: ItNote) => {
+    const nextNotes = [note, ...itNotes.filter((n) => n.id !== note.id)];
+    setItNotes(nextNotes);
+    teamSocket.upsertNote(note);
+    const nextDb: CmmsDatabase = {
+      ...db,
+      itNotes: nextNotes,
+      updatedAt: new Date().toISOString(),
+    };
+    setDb(nextDb);
+    await storageAdapter.save(nextDb);
+    stampUpdated();
+    setNotice(`Added note "${note.title}" on ${note.createdAt}.`);
+  };
+
+  const handleDeleteNote = async (note: ItNote) => {
+    const nextNotes = itNotes.filter((n) => n.id !== note.id);
+    setItNotes(nextNotes);
+    teamSocket.deleteNote(note.id);
+    const nextDb: CmmsDatabase = {
+      ...db,
+      itNotes: (db.itNotes ?? nextNotes).filter((n) => n.id !== note.id),
+      updatedAt: new Date().toISOString(),
+    };
+    setDb(nextDb);
+    await storageAdapter.save(nextDb);
+    stampUpdated();
+    setNotice(`Deleted note "${note.title}".`);
   };
 
   if (!authUser) {
@@ -219,11 +345,11 @@ export const SoloCalendarPage: React.FC = () => {
 
             <button
               type="button"
-              onClick={() => openAddBranch()}
+              onClick={() => openAddSchedule()}
               className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-semibold rounded-lg bg-orange-600 text-white hover:bg-orange-700 transition-colors whitespace-nowrap"
             >
               <Plus className="w-3.5 h-3.5" />
-              <span>Add Branch</span>
+              <span>Add Schedule</span>
             </button>
 
             <button
@@ -307,15 +433,23 @@ export const SoloCalendarPage: React.FC = () => {
           onChangeMonth={setCalendarMonth}
           showSearchInput
           onAssignPm={handleAssignPm}
-          onAddBranchPm={(dateStr) => openAddBranch(dateStr)}
+          onAddSchedule={(dateStr) => openAddSchedule(dateStr)}
+          onDeletePmDate={handleDeleteMaintenanceDate}
+          onDeletePmTask={handleDeleteMaintenanceTask}
+          onDeleteActivityDate={handleDeleteActivityDate}
+          onDeleteActivity={handleDeleteActivity}
+          onDeleteNote={handleDeleteNote}
           onNavigateModule={handleNavigateModule}
         />
 
-        <AddBranchMaintenanceModal
-          isOpen={addBranchOpen}
-          initialDate={addBranchDate}
-          onClose={() => setAddBranchOpen(false)}
-          onSave={handleSaveBranchMaintenance}
+        <AddScheduleModal
+          isOpen={scheduleModalOpen}
+          initialDate={scheduleModalDate}
+          authorName={authUser.displayName}
+          onClose={() => setScheduleModalOpen(false)}
+          onSaveMaintenance={handleSaveMaintenance}
+          onSaveNote={handleSaveNote}
+          onSaveActivity={handleSaveActivity}
         />
       </main>
     </div>

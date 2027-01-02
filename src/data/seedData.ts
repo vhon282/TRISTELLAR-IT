@@ -10,7 +10,7 @@ import {
 import { mergeConchuAndTopologyAssets } from './conchuTopologyAssets';
 import { classifyAssetCategory } from '../utils/assetCategorizer';
 
-export const BRANCHES = ['Conchu', 'Main', 'Bacoor', 'Amaya', 'Bulacan'] as const;
+export const BRANCHES = ['Conchu', 'Main', 'Bacoor', 'Amaya', 'Jack Building'] as const;
 export const CATEGORIES = [
   'Computer',
   'Laptop',
@@ -203,7 +203,7 @@ export const DEFAULT_GOOGLE_SHEET_LINKS: GoogleSheetLink[] = [
     label: 'ASSET INVENTORY',
     url: 'https://docs.google.com/spreadsheets/d/1QxumwHR5gj7EbCAQJSoWrAsKbqaeTiXCtX9GtKO4MiU/edit?gid=1231832760#gid=1231832760',
     moduleTarget: 'assets',
-    description: 'Master hardware registry across Main, Conchu, Bacoor, Amaya, and Bulacan',
+    description: 'Master hardware registry across Main, Conchu, Bacoor, Amaya, and Jack Building',
     isDefault: true,
   },
   {
@@ -626,8 +626,8 @@ const BASE_SEED_ASSETS: Asset[] = [
       brand: 'Epson',
       model: 'LQ-310',
       specification: '24-Pin Narrow Carriage Impact / USB & Parallel',
-      branchLocation: 'Bulacan',
-      assignedTo: 'Bulacan Logistics Desk',
+      branchLocation: 'Jack Building',
+      assignedTo: 'Jack Building Logistics Desk',
       condition: 'POOR',
       operationalStatus: 'DEGRADED',
       lastMaintenanceDate: '2026-06-19',
@@ -824,7 +824,7 @@ export const SEED_DATABASE: CmmsDatabase = {
       assetId: 'ast-008',
       assetCode: '00555-03',
       equipmentName: 'Waybill Dot Matrix Printer',
-      branchLocation: 'Bulacan',
+      branchLocation: 'Jack Building',
       quarter: 'Q3',
       year: 2026,
       technician: 'Francis',
@@ -1052,7 +1052,7 @@ export const SEED_DATABASE: CmmsDatabase = {
       model: 'E2216H 22" Monitor',
       brand: 'Dell',
       status: 'Defective',
-      fromBranch: 'Bulacan',
+      fromBranch: 'Jack Building',
       assetTag: '00498-14',
       turnoverDate: '2026-09-29',
       department: 'Accounting',

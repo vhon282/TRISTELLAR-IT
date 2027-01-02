@@ -2910,12 +2910,51 @@ export default function App() {
                   voucherSubmissions={voucherSubmissions}
                   itNotes={itNotes}
                   cmmsDeltas={cmmsDeltas}
+                  authorName={authUser?.displayName || 'IT Operator'}
                   onNavigateModule={handleNavigate}
                   onAssignPmFromCalendar={(dateStr) => {
                     setPmPresetScheduleDate(dateStr);
                     setActiveModule('maintenance');
                   }}
                   onSaveMaintenanceTask={(task) => handleSaveMaintenanceTask(task, false)}
+                  onDeleteMaintenanceTask={(id) =>
+                    updateDb((prev) => ({
+                      ...prev,
+                      maintenanceTasks: prev.maintenanceTasks.filter((t) => t.id !== id),
+                    }))
+                  }
+                  onSaveActivity={(activity) =>
+                    updateDb((prev) => ({
+                      ...prev,
+                      calendarActivities: upsertById(prev.calendarActivities ?? [], activity),
+                    }))
+                  }
+                  onDeleteActivity={(id) =>
+                    updateDb((prev) => ({
+                      ...prev,
+                      calendarActivities: (prev.calendarActivities ?? []).filter((a) => a.id !== id),
+                    }))
+                  }
+                  onSaveNote={(note) => {
+                    deletedNoteIdsRef.current.delete(note.id);
+                    setItNotes((prev) => mergeItNote(prev, note));
+                    teamSocket.upsertNote(note);
+                    updateDb((prev) => {
+                      const nextNotes = mergeItNote(prev.itNotes ?? [], note);
+                      dbItNotesRef.current = nextNotes;
+                      return { ...prev, itNotes: nextNotes };
+                    });
+                  }}
+                  onDeleteNote={(id) => {
+                    deletedNoteIdsRef.current.add(id);
+                    setItNotes((prev) => prev.filter((n) => n.id !== id));
+                    teamSocket.deleteNote(id);
+                    updateDb((prev) => {
+                      const nextNotes = (prev.itNotes ?? []).filter((n) => n.id !== id);
+                      dbItNotesRef.current = nextNotes;
+                      return { ...prev, itNotes: nextNotes };
+                    });
+                  }}
                 />
               )}
 

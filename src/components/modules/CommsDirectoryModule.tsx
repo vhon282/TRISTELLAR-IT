@@ -2184,7 +2184,7 @@ export const CommsDirectoryModule: React.FC<CommsDirectoryModuleProps> = ({
         }
         sampleRow={
           subTab === 'anydesk'
-            ? ['551908321', 'Bulacan Backup Server', 'Bulacan — Local Sync Node', 'Server', 'No']
+            ? ['551908321', 'Jack Building Backup Server', 'Jack Building — Local Sync Node', 'Server', 'No']
             : subTab === 'radio'
             ? ['Warehouse Supervisor', 'Warehouse', 'Tango', 'CH 07', '2 Radio']
             : ['2026-11-15', '84920-1190', '', '', 'Company Laptop', 'Available']

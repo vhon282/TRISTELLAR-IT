@@ -50,6 +50,11 @@ import { CsvImportModal } from '../modals/CsvImportModal';
 import { UnifiedCalendarView } from '../calendar/UnifiedCalendarView';
 import { buildUnifiedCalendarEvents } from '../../utils/calendarEvents';
 import { exportToCsv, generateUid, pickField } from '../../utils/csv';
+import {
+  formatDayWithWeekday,
+  getDayOffSummary,
+  isTechnicianDayOff,
+} from '../../utils/technicianSchedule';
 
 interface PreventiveMaintenanceModuleProps {
   tasks: MaintenanceTask[];
@@ -407,6 +412,13 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
       setEditingDateTaskId(null);
       return;
     }
+    if (isTechnicianDayOff(task.technician, trimmed)) {
+      setEditingDateTaskId(null);
+      setResetNotice(
+        `Cannot assign ${task.technician} on ${formatDayWithWeekday(trimmed)} — ${getDayOffSummary(task.technician)} are restricted days off.`
+      );
+      return;
+    }
     const nextQ = quarterFromDate(trimmed);
     const nextY = Number(trimmed.slice(0, 4)) || getTaskYear(task);
     onSaveTask(
@@ -425,6 +437,15 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
   const handleSaveLoggingModal = (e: React.FormEvent) => {
     e.preventDefault();
     if (!loggingTask) return;
+    if (
+      loggingTask.scheduledDate &&
+      isTechnicianDayOff(loggingTask.technician, loggingTask.scheduledDate)
+    ) {
+      setResetNotice(
+        `Cannot save ${loggingTask.technician} on ${formatDayWithWeekday(loggingTask.scheduledDate)} — ${getDayOffSummary(loggingTask.technician)} are restricted days off.`
+      );
+      return;
+    }
     const finalized: MaintenanceTask = {
       ...loggingTask,
       actualDate:
@@ -441,6 +462,15 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
 
   const handleCreateWorkOrder = (e: React.FormEvent) => {
     e.preventDefault();
+    if (
+      newForm.scheduledDate &&
+      isTechnicianDayOff(newForm.technician, newForm.scheduledDate)
+    ) {
+      setResetNotice(
+        `Cannot schedule ${newForm.technician} on ${formatDayWithWeekday(newForm.scheduledDate)} — ${getDayOffSummary(newForm.technician)} are restricted days off.`
+      );
+      return;
+    }
     const safeAssetCode = newForm.assetCode.trim() || 'UNASSIGNED';
     const safeEquipmentName =
       newForm.equipmentName.trim() ||
@@ -1503,6 +1533,15 @@ export const PreventiveMaintenanceModule: React.FC<PreventiveMaintenanceModulePr
               />
             </div>
           </div>
+
+          {newForm.scheduledDate && isTechnicianDayOff(newForm.technician, newForm.scheduledDate) && (
+            <div className="flex items-center gap-2 px-3 py-2 rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-xs font-medium text-rose-700 dark:text-rose-300">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>
+                Restricted: {newForm.technician} is off on {formatDayWithWeekday(newForm.scheduledDate)} ({getDayOffSummary(newForm.technician)}). Pick another date or technician.
+              </span>
+            </div>
+          )}
 
           {/* Exact PDF Form Sheet Structure */}
           <div className="border-2 border-stone-900 dark:border-stone-600 bg-white dark:bg-stone-900 overflow-hidden rounded-sm">

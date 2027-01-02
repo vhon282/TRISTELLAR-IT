@@ -442,6 +442,7 @@ export function normalizeDatabase(partial: Partial<CmmsDatabase>): CmmsDatabase 
       ? normalizeAssetBundles(partial.assetBundles)
       : structuredClone(DEFAULT_ASSET_BUNDLES),
     ...(Array.isArray(partial.itNotes) ? { itNotes: normalizeItNotes(partial.itNotes) } : {}),
+    calendarActivities: Array.isArray(partial.calendarActivities) ? partial.calendarActivities : [],
     softwareLicenses: Array.isArray(partial.softwareLicenses) ? partial.softwareLicenses : [],
     consumables: Array.isArray(partial.consumables) ? partial.consumables : [],
     auditSessions: Array.isArray(partial.auditSessions) ? partial.auditSessions : [],

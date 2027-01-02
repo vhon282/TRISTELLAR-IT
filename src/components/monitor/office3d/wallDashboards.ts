@@ -954,6 +954,7 @@ function drawOperationsCalendarWallboard(
   const monthCounts: Record<CalendarCategoryId, number> = {
     pm_done: 0,
     pm_pending: 0,
+    activity: 0,
     helpdesk: 0,
     assets: 0,
     disposal: 0,

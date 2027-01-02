@@ -1,8 +1,14 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { CalendarPlus, CalendarRange } from 'lucide-react';
+import { AlertTriangle, CalendarPlus, CalendarRange } from 'lucide-react';
 import type { MaintenanceTask, Quarter, Technician } from '../../types/cmms';
 import { BRANCHES, DEFAULT_CHECKLIST, TECHNICIANS } from '../../data/seedData';
 import { generateUid } from '../../utils/csv';
+import {
+  formatDayWithWeekday,
+  getDayOffSummary,
+  isTechnicianDayOff,
+  splitRangeByTechnicianAvailability,
+} from '../../utils/technicianSchedule';
 import { Modal } from '../ui/Modal';
 
 interface AddBranchMaintenanceModalProps {
@@ -27,15 +33,6 @@ function deriveQuarterAndYear(dateStr: string): { quarter: Quarter; year: number
   const qIndex = Math.min(3, Math.max(0, Math.floor((month - 1) / 3)));
   const quarters: Quarter[] = ['Q1', 'Q2', 'Q3', 'Q4'];
   return { quarter: quarters[qIndex], year };
-}
-
-function countInclusiveDays(startIso: string, endIso: string): number {
-  if (!startIso || !endIso || endIso < startIso) return 0;
-  const [sy, sm, sd] = startIso.split('-').map(Number);
-  const [ey, em, ed] = endIso.split('-').map(Number);
-  const start = new Date(sy, sm - 1, sd);
-  const end = new Date(ey, em - 1, ed);
-  return Math.round((end.getTime() - start.getTime()) / (24 * 60 * 60 * 1000)) + 1;
 }
 
 function formatShortDate(iso: string): string {
@@ -76,10 +73,20 @@ export const AddBranchMaintenanceModal: React.FC<AddBranchMaintenanceModalProps>
     setSaving(false);
   }, [isOpen, initialDate]);
 
-  const spanDays = useMemo(
-    () => countInclusiveDays(startDate, endDate || startDate),
-    [startDate, endDate]
+  const effectiveEnd = endDate && endDate.trim() ? endDate.trim() : startDate;
+
+  const availability = useMemo(
+    () => splitRangeByTechnicianAvailability(technician, startDate, effectiveEnd, 62),
+    [technician, startDate, effectiveEnd]
   );
+
+  const dayOffSummary = getDayOffSummary(technician);
+  const allDaysBlocked =
+    Boolean(startDate) &&
+    effectiveEnd >= startDate &&
+    availability.workingDates.length === 0 &&
+    availability.offDates.length > 0;
+  const totalCalendarDays = availability.workingDates.length + availability.offDates.length;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -93,13 +100,24 @@ export const AddBranchMaintenanceModal: React.FC<AddBranchMaintenanceModalProps>
       setErrorMsg('Please pick a start date.');
       return;
     }
-    const finalEndDate = endDate && endDate.trim() ? endDate.trim() : startDate;
-    if (finalEndDate < startDate) {
+    if (effectiveEnd < startDate) {
       setErrorMsg('End date cannot be earlier than start date.');
       return;
     }
-    if (spanDays > 62) {
+    if (totalCalendarDays > 62) {
       setErrorMsg('Date range cannot exceed 62 days at a time.');
+      return;
+    }
+    if (allDaysBlocked) {
+      setErrorMsg(
+        `${technician} is off on ${dayOffSummary || 'those days'}. Pick another date or assign a different technician.`
+      );
+      return;
+    }
+    if (startDate === effectiveEnd && isTechnicianDayOff(technician, startDate)) {
+      setErrorMsg(
+        `${technician} is off on ${formatDayWithWeekday(startDate)} (${dayOffSummary}). Pick another date or technician.`
+      );
       return;
     }
 
@@ -107,6 +125,11 @@ export const AddBranchMaintenanceModal: React.FC<AddBranchMaintenanceModalProps>
     const branchSlug =
       resolvedBranch.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') ||
       'branch';
+
+    const skipSuffix =
+      availability.offDates.length > 0
+        ? ` (Skips ${technician}'s day off: ${availability.offDates.map(formatDayWithWeekday).join(', ')})`
+        : '';
 
     const task: MaintenanceTask = {
       id: generateUid('pm'),
@@ -119,7 +142,7 @@ export const AddBranchMaintenanceModal: React.FC<AddBranchMaintenanceModalProps>
       year,
       technician,
       scheduledDate: startDate,
-      ...(finalEndDate > startDate ? { endDate: finalEndDate } : {}),
+      ...(effectiveEnd > startDate ? { endDate: effectiveEnd } : {}),
       actualDate: '',
       status: 'Pending',
       checklistItems: DEFAULT_CHECKLIST.map((item) => ({
@@ -127,7 +150,9 @@ export const AddBranchMaintenanceModal: React.FC<AddBranchMaintenanceModalProps>
         checked: false,
         remarks: '',
       })),
-      remarks: notes.trim() || 'Branch preventive maintenance scheduled from calendar.',
+      remarks:
+        (notes.trim() || 'Branch preventive maintenance scheduled from calendar.') +
+        skipSuffix,
       resultCondition: 'GOOD',
       setAssetStatusTo: 'OPERATIONAL',
     };
@@ -150,7 +175,7 @@ export const AddBranchMaintenanceModal: React.FC<AddBranchMaintenanceModalProps>
       isOpen={isOpen}
       onClose={onClose}
       title="Add Branch Maintenance"
-      subtitle="Schedule a single day or multi-day maintenance window (e.g. Jan 5 – Jan 15) on the calendar."
+      subtitle="Schedule a single day or multi-day window (e.g. Jan 5 – Jan 15). Vhon's Thu/Sun days off are restricted automatically."
       maxWidthClass="max-w-md"
     >
       <form onSubmit={handleSubmit} className="space-y-4">
@@ -252,17 +277,6 @@ export const AddBranchMaintenanceModal: React.FC<AddBranchMaintenanceModalProps>
           </div>
         </div>
 
-        {spanDays > 0 && (
-          <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-orange-50/70 dark:bg-orange-950/30 border border-orange-200/80 dark:border-orange-900/60 text-[11px] font-medium text-orange-800 dark:text-orange-200">
-            <CalendarRange className="w-3.5 h-3.5 text-orange-600 shrink-0" />
-            <span>
-              {spanDays === 1
-                ? `Single day · ${formatShortDate(startDate)}`
-                : `${spanDays} days · ${formatShortDate(startDate)} → ${formatShortDate(endDate)}`}
-            </span>
-          </div>
-        )}
-
         <div>
           <label
             htmlFor="cal-pm-tech"
@@ -273,16 +287,55 @@ export const AddBranchMaintenanceModal: React.FC<AddBranchMaintenanceModalProps>
           <select
             id="cal-pm-tech"
             value={technician}
-            onChange={(e) => setTechnician(e.target.value as Technician)}
+            onChange={(e) => {
+              setTechnician(e.target.value as Technician);
+              setErrorMsg('');
+            }}
             className="w-full px-3 py-2 text-xs rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-950 text-stone-900 dark:text-stone-100 focus:outline-none focus:ring-2 focus:ring-orange-500/40"
           >
             {TECHNICIANS.map((tech) => (
               <option key={tech} value={tech}>
                 {tech}
+                {getDayOffSummary(tech) ? ` (Off: ${getDayOffSummary(tech)})` : ''}
               </option>
             ))}
           </select>
         </div>
+
+        {totalCalendarDays > 0 && !allDaysBlocked && (
+          <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-orange-50/70 dark:bg-orange-950/30 border border-orange-200/80 dark:border-orange-900/60 text-[11px] font-medium text-orange-800 dark:text-orange-200">
+            <CalendarRange className="w-3.5 h-3.5 text-orange-600 shrink-0" />
+            <span>
+              {totalCalendarDays === 1
+                ? `Single day · ${formatShortDate(startDate)}`
+                : `${availability.workingDates.length} working ${availability.workingDates.length === 1 ? 'day' : 'days'} · ${formatShortDate(startDate)} → ${formatShortDate(effectiveEnd)}`}
+            </span>
+          </div>
+        )}
+
+        {availability.offDates.length > 0 && (
+          <div
+            className={`flex items-start gap-2 px-3 py-2 rounded-lg border text-[11px] ${
+              allDaysBlocked
+                ? 'border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300'
+                : 'border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200'
+            }`}
+          >
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+            <div>
+              {allDaysBlocked ? (
+                <p>
+                  <strong>Restricted:</strong> {technician} is off on {dayOffSummary}. Pick another date or technician.
+                </p>
+              ) : (
+                <p>
+                  <strong>{technician} day off skipped ({dayOffSummary}):</strong>{' '}
+                  {availability.offDates.map(formatDayWithWeekday).join(', ')}
+                </p>
+              )}
+            </div>
+          </div>
+        )}
 
         <div>
           <label
@@ -311,8 +364,8 @@ export const AddBranchMaintenanceModal: React.FC<AddBranchMaintenanceModalProps>
           </button>
           <button
             type="submit"
-            disabled={saving}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-orange-600 text-white hover:bg-orange-700 disabled:opacity-60"
+            disabled={saving || allDaysBlocked}
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-orange-600 text-white hover:bg-orange-700 disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <CalendarPlus className="w-3.5 h-3.5" />
             <span>{saving ? 'Adding...' : 'Add to Calendar'}</span>

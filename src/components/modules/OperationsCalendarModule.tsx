@@ -2,24 +2,35 @@ import React, { useMemo, useState } from 'react';
 import { CalendarDays, ClipboardCheck, ExternalLink, Plus, X } from 'lucide-react';
 import type {
   ActiveModule,
+  CalendarActivity,
   CmmsDatabase,
   CmmsDelta,
   ItNote,
   MaintenanceTask,
   WifiVoucherSubmission,
 } from '../../types/cmms';
-import { buildUnifiedCalendarEvents } from '../../utils/calendarEvents';
+import {
+  buildUnifiedCalendarEvents,
+  removeDateFromCalendarActivity,
+  removeDateFromMaintenanceTask,
+} from '../../utils/calendarEvents';
 import { UnifiedCalendarView } from '../calendar/UnifiedCalendarView';
-import { AddBranchMaintenanceModal } from '../modals/AddBranchMaintenanceModal';
+import { AddScheduleModal } from '../modals/AddScheduleModal';
 
 interface OperationsCalendarModuleProps {
   db: CmmsDatabase;
   voucherSubmissions: WifiVoucherSubmission[];
   itNotes: ItNote[];
   cmmsDeltas: CmmsDelta[];
+  authorName?: string;
   onNavigateModule: (module: ActiveModule, subTab?: string) => void;
   onAssignPmFromCalendar: (dateStr: string) => void;
   onSaveMaintenanceTask?: (task: MaintenanceTask) => void;
+  onDeleteMaintenanceTask?: (taskId: string) => void;
+  onSaveActivity?: (activity: CalendarActivity) => void;
+  onDeleteActivity?: (activityId: string) => void;
+  onSaveNote?: (note: ItNote) => void;
+  onDeleteNote?: (noteId: string) => void;
 }
 
 export const OperationsCalendarModule: React.FC<OperationsCalendarModuleProps> = ({
@@ -27,14 +38,20 @@ export const OperationsCalendarModule: React.FC<OperationsCalendarModuleProps> =
   voucherSubmissions,
   itNotes,
   cmmsDeltas,
+  authorName,
   onNavigateModule,
   onAssignPmFromCalendar,
   onSaveMaintenanceTask,
+  onDeleteMaintenanceTask,
+  onSaveActivity,
+  onDeleteActivity,
+  onSaveNote,
+  onDeleteNote,
 }) => {
   const [calendarYear, setCalendarYear] = useState(() => new Date().getFullYear());
   const [calendarMonth, setCalendarMonth] = useState(() => new Date().getMonth());
-  const [addBranchOpen, setAddBranchOpen] = useState(false);
-  const [addBranchDate, setAddBranchDate] = useState<string | undefined>(undefined);
+  const [scheduleModalOpen, setScheduleModalOpen] = useState(false);
+  const [scheduleModalDate, setScheduleModalDate] = useState<string | undefined>(undefined);
   const [notice, setNotice] = useState<string | null>(null);
 
   const events = useMemo(
@@ -48,9 +65,9 @@ export const OperationsCalendarModule: React.FC<OperationsCalendarModuleProps> =
     [db, voucherSubmissions, itNotes, cmmsDeltas]
   );
 
-  const openAddBranch = (dateStr?: string) => {
-    setAddBranchDate(dateStr);
-    setAddBranchOpen(true);
+  const openAddSchedule = (dateStr?: string) => {
+    setScheduleModalDate(dateStr);
+    setScheduleModalOpen(true);
   };
 
   return (
@@ -61,18 +78,18 @@ export const OperationsCalendarModule: React.FC<OperationsCalendarModuleProps> =
             Operations Master Calendar
           </h1>
           <p className="text-sm text-stone-500 dark:text-stone-400 mt-0.5 tabular-nums">
-            Live color-coded timeline across PM schedules, helpdesk tickets, asset bundles, disposals, Wi-Fi vouchers, IT notes, and alerts ({events.length} total dated records)
+            Live color-coded timeline across PM schedules, activities, helpdesk tickets, asset bundles, disposals, Wi-Fi vouchers, IT notes, and alerts ({events.length} total dated records)
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() => openAddBranch()}
+            onClick={() => openAddSchedule()}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-orange-600 text-white hover:bg-orange-700 transition-colors whitespace-nowrap shrink-0"
           >
             <Plus className="w-3.5 h-3.5" />
-            <span>Add Branch</span>
+            <span>Add Schedule</span>
           </button>
           <a
             href={`${import.meta.env.BASE_URL}calendar.html`}
@@ -130,20 +147,95 @@ export const OperationsCalendarModule: React.FC<OperationsCalendarModuleProps> =
         onChangeMonth={setCalendarMonth}
         showSearchInput
         onAssignPm={onAssignPmFromCalendar}
-        onAddBranchPm={(dateStr) => openAddBranch(dateStr)}
+        onAddSchedule={(dateStr) => openAddSchedule(dateStr)}
+        onDeletePmDate={
+          onSaveMaintenanceTask || onDeleteMaintenanceTask
+            ? (task, dateStr) => {
+                const updated = removeDateFromMaintenanceTask(task, dateStr);
+                if (!updated) {
+                  onDeleteMaintenanceTask?.(task.id);
+                  setNotice(
+                    `Deleted ${task.branchLocation} maintenance schedule (${dateStr} was the last remaining date).`
+                  );
+                } else {
+                  onSaveMaintenanceTask?.(updated);
+                  setNotice(
+                    `Removed ${dateStr} from ${task.branchLocation} maintenance schedule.`
+                  );
+                }
+              }
+            : undefined
+        }
+        onDeletePmTask={
+          onDeleteMaintenanceTask
+            ? (task) => {
+                onDeleteMaintenanceTask(task.id);
+                setNotice(
+                  `Deleted ${task.branchLocation} maintenance schedule (${task.scheduledDate}${
+                    task.endDate && task.endDate > task.scheduledDate ? ` → ${task.endDate}` : ''
+                  }).`
+                );
+              }
+            : undefined
+        }
+        onDeleteActivityDate={
+          onSaveActivity || onDeleteActivity
+            ? (act, dateStr) => {
+                const updated = removeDateFromCalendarActivity(act, dateStr);
+                if (!updated) {
+                  onDeleteActivity?.(act.id);
+                  setNotice(
+                    `Deleted activity "${act.title}" (${dateStr} was the last remaining date).`
+                  );
+                } else {
+                  onSaveActivity?.(updated);
+                  setNotice(`Removed ${dateStr} from activity "${act.title}".`);
+                }
+              }
+            : undefined
+        }
+        onDeleteActivity={
+          onDeleteActivity
+            ? (act) => {
+                onDeleteActivity(act.id);
+                setNotice(`Deleted activity "${act.title}".`);
+              }
+            : undefined
+        }
+        onDeleteNote={
+          onDeleteNote
+            ? (note) => {
+                onDeleteNote(note.id);
+                setNotice(`Deleted note "${note.title}".`);
+              }
+            : undefined
+        }
         onNavigateModule={onNavigateModule}
       />
 
-      <AddBranchMaintenanceModal
-        isOpen={addBranchOpen}
-        initialDate={addBranchDate}
-        onClose={() => setAddBranchOpen(false)}
-        onSave={(task) => {
+      <AddScheduleModal
+        isOpen={scheduleModalOpen}
+        initialDate={scheduleModalDate}
+        authorName={authorName}
+        onClose={() => setScheduleModalOpen(false)}
+        onSaveMaintenance={(task) => {
           onSaveMaintenanceTask?.(task);
           setNotice(
             task.endDate && task.endDate > task.scheduledDate
-              ? `Added ${task.branchLocation} branch maintenance from ${task.scheduledDate} to ${task.endDate} (${task.technician}).`
-              : `Added ${task.branchLocation} branch maintenance on ${task.scheduledDate} (${task.technician}).`
+              ? `Added ${task.branchLocation} maintenance from ${task.scheduledDate} to ${task.endDate} (${task.technician}).`
+              : `Added ${task.branchLocation} maintenance on ${task.scheduledDate} (${task.technician}).`
+          );
+        }}
+        onSaveNote={(note) => {
+          onSaveNote?.(note);
+          setNotice(`Added note "${note.title}" on ${note.createdAt}.`);
+        }}
+        onSaveActivity={(act) => {
+          onSaveActivity?.(act);
+          setNotice(
+            act.endDate && act.endDate > act.startDate
+              ? `Added activity "${act.title}" from ${act.startDate} to ${act.endDate}.`
+              : `Added activity "${act.title}" on ${act.startDate}.`
           );
         }}
       />

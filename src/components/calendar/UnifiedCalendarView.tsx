@@ -6,8 +6,14 @@ import {
   ChevronRight,
   Plus,
   Search,
+  Trash2,
 } from 'lucide-react';
-import type { ActiveModule, MaintenanceTask } from '../../types/cmms';
+import type {
+  ActiveModule,
+  CalendarActivity,
+  ItNote,
+  MaintenanceTask,
+} from '../../types/cmms';
 import {
   CALENDAR_CATEGORIES,
   CALENDAR_CATEGORY_MAP,
@@ -15,6 +21,10 @@ import {
   type UnifiedCalendarEvent,
   getLocalIsoDate,
 } from '../../utils/calendarEvents';
+import {
+  isCalendarVacantDate,
+  isCalendarVacantDayIndex,
+} from '../../utils/technicianSchedule';
 import { Modal } from '../ui/Modal';
 
 interface UnifiedCalendarViewProps {
@@ -27,7 +37,13 @@ interface UnifiedCalendarViewProps {
   showSearchInput?: boolean;
   onAssignPm?: (dateStr: string) => void;
   onAddBranchPm?: (dateStr: string) => void;
+  onAddSchedule?: (dateStr: string) => void;
   onSelectPmTask?: (task: MaintenanceTask) => void;
+  onDeletePmDate?: (task: MaintenanceTask, dateStr: string) => void | Promise<void>;
+  onDeletePmTask?: (task: MaintenanceTask) => void | Promise<void>;
+  onDeleteActivityDate?: (activity: CalendarActivity, dateStr: string) => void | Promise<void>;
+  onDeleteActivity?: (activity: CalendarActivity) => void | Promise<void>;
+  onDeleteNote?: (note: ItNote) => void | Promise<void>;
   onNavigateModule?: (module: ActiveModule, subTab?: string) => void;
 }
 
@@ -56,7 +72,13 @@ export const UnifiedCalendarView: React.FC<UnifiedCalendarViewProps> = ({
   showSearchInput = false,
   onAssignPm,
   onAddBranchPm,
+  onAddSchedule,
   onSelectPmTask,
+  onDeletePmDate,
+  onDeletePmTask,
+  onDeleteActivityDate,
+  onDeleteActivity,
+  onDeleteNote,
   onNavigateModule,
 }) => {
   const [activeCategories, setActiveCategories] = useState<Set<CalendarCategoryId>>(
@@ -65,6 +87,7 @@ export const UnifiedCalendarView: React.FC<UnifiedCalendarViewProps> = ({
   const [localSearch, setLocalSearch] = useState('');
   const [inspectedDay, setInspectedDay] = useState<string | null>(null);
   const [focusedEventId, setFocusedEventId] = useState<string | null>(null);
+  const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
 
   const effectiveQuery = (showSearchInput ? localSearch : externalSearchQuery)
     .trim()
@@ -99,6 +122,7 @@ export const UnifiedCalendarView: React.FC<UnifiedCalendarViewProps> = ({
     const counts: Record<CalendarCategoryId, number> = {
       pm_done: 0,
       pm_pending: 0,
+      activity: 0,
       helpdesk: 0,
       assets: 0,
       disposal: 0,
@@ -361,22 +385,37 @@ export const UnifiedCalendarView: React.FC<UnifiedCalendarViewProps> = ({
 
       {/* Weekday Headers */}
       <div className="grid grid-cols-7 border-b border-stone-200 dark:border-stone-800 bg-stone-50 dark:bg-stone-800/50 text-[11px] font-semibold uppercase tracking-wider text-stone-500 dark:text-stone-400">
-        {['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map((d) => (
-          <div
-            key={d}
-            className="px-3 py-2 text-center border-r last:border-r-0 border-stone-200 dark:border-stone-800"
-          >
-            {d}
-          </div>
-        ))}
+        {['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map((d, idx) => {
+          const isVacantCol = isCalendarVacantDayIndex(idx);
+          return (
+            <div
+              key={d}
+              title={isVacantCol ? 'Vacant / Day Off — scheduling is disabled' : undefined}
+              className={`px-2 py-2 text-center border-r last:border-r-0 border-stone-200 dark:border-stone-800 flex flex-col items-center justify-center gap-0.5 ${
+                isVacantCol
+                  ? 'bg-rose-50/70 dark:bg-rose-950/25 text-rose-700 dark:text-rose-300'
+                  : ''
+              }`}
+            >
+              <span>{d}</span>
+              {isVacantCol && (
+                <span className="text-[9px] font-medium tracking-normal normal-case opacity-85">
+                  Vacant
+                </span>
+              )}
+            </div>
+          );
+        })}
       </div>
 
       {/* Calendar Cells */}
       <div className="grid grid-cols-7">
-        {calendarData.cells.map((cell) => {
+        {calendarData.cells.map((cell, idx) => {
           const isToday = cell.dateStr === todayStr;
+          const isVacantCol = isCalendarVacantDayIndex(idx % 7);
           const visibleDayEvents = cell.dayEvents.slice(0, MAX_EVENTS_PER_CELL);
           const hiddenCount = Math.max(0, cell.dayEvents.length - MAX_EVENTS_PER_CELL);
+          const triggerAdd = onAddSchedule || onAddBranchPm || onAssignPm;
 
           return (
             <div
@@ -385,19 +424,25 @@ export const UnifiedCalendarView: React.FC<UnifiedCalendarViewProps> = ({
                 if (cell.dayEvents.length > 0) {
                   setFocusedEventId(null);
                   setInspectedDay(cell.dateStr);
-                } else if (onAssignPm) {
-                  onAssignPm(cell.dateStr);
+                } else if (!isVacantCol && triggerAdd) {
+                  triggerAdd(cell.dateStr);
                 }
               }}
               title={
                 cell.dayEvents.length > 0
                   ? `View ${cell.dayEvents.length} event(s) on ${cell.dateStr}`
-                  : `Assign PM work order on ${cell.dateStr}`
+                  : isVacantCol
+                  ? `${cell.dateStr} (Vacant · Day off — no schedule allowed)`
+                  : `Add schedule on ${cell.dateStr}`
               }
-              className={`min-h-[132px] p-2 border-r border-b border-stone-200 dark:border-stone-800 flex flex-col gap-1.5 transition-colors cursor-pointer ${
-                cell.inCurrentMonth
-                  ? 'bg-white dark:bg-stone-900 hover:bg-orange-50/30 dark:hover:bg-stone-800/40'
-                  : 'bg-stone-50/70 dark:bg-stone-950/60 text-stone-400 dark:text-stone-600 hover:bg-stone-100/70 dark:hover:bg-stone-900/60'
+              className={`min-h-[132px] p-2 border-r border-b border-stone-200 dark:border-stone-800 flex flex-col gap-1.5 transition-colors ${
+                isVacantCol ? 'cursor-default' : 'cursor-pointer'
+              } ${
+                !cell.inCurrentMonth
+                  ? 'bg-stone-50/70 dark:bg-stone-950/60 text-stone-400 dark:text-stone-600 hover:bg-stone-100/70 dark:hover:bg-stone-900/60'
+                  : isVacantCol
+                  ? 'bg-rose-50/30 dark:bg-rose-950/15'
+                  : 'bg-white dark:bg-stone-900 hover:bg-orange-50/30 dark:hover:bg-stone-800/40'
               }`}
             >
               <div className="flex items-center justify-between gap-1">
@@ -425,18 +470,25 @@ export const UnifiedCalendarView: React.FC<UnifiedCalendarViewProps> = ({
                       {cell.dayEvents.length}
                     </span>
                   )}
-                  {onAssignPm && (
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onAssignPm(cell.dateStr);
-                      }}
-                      title={`Assign PM on ${cell.dateStr}`}
-                      className="text-[11px] font-medium text-stone-400 hover:text-orange-600 dark:hover:text-orange-400 px-1 rounded hover:bg-orange-50 dark:hover:bg-orange-950/40 transition-colors whitespace-nowrap"
-                    >
-                      + PM
-                    </button>
+                  {isVacantCol ? (
+                    <span className="text-[9px] font-medium uppercase tracking-wide text-rose-500/80 dark:text-rose-400/80 px-1 py-0.5 rounded bg-rose-100/60 dark:bg-rose-950/40">
+                      Vacant
+                    </span>
+                  ) : (
+                    triggerAdd && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          triggerAdd(cell.dateStr);
+                        }}
+                        title={`Add schedule on ${cell.dateStr}`}
+                        className="inline-flex items-center gap-0.5 text-[10px] font-semibold text-stone-500 dark:text-stone-400 hover:text-orange-600 dark:hover:text-orange-400 px-1.5 py-0.5 rounded border border-stone-200/80 dark:border-stone-700/80 bg-white/80 dark:bg-stone-900/80 hover:border-orange-300 dark:hover:border-orange-700 hover:bg-orange-50 dark:hover:bg-orange-950/40 transition-colors whitespace-nowrap"
+                      >
+                        <Plus className="w-2.5 h-2.5" />
+                        <span>Schedule</span>
+                      </button>
+                    )
                   )}
                 </div>
               </div>
@@ -504,47 +556,70 @@ export const UnifiedCalendarView: React.FC<UnifiedCalendarViewProps> = ({
         onClose={() => {
           setInspectedDay(null);
           setFocusedEventId(null);
+          setConfirmDeleteKey(null);
         }}
         title={inspectedDay ? `Schedule & Activity · ${inspectedDay}` : 'Day Schedule'}
         subtitle={`${inspectedEvents.length} synced CMMS record${inspectedEvents.length === 1 ? '' : 's'} matching active filters`}
         maxWidthClass="max-w-2xl"
       >
         <div className="space-y-3">
-          {(onAddBranchPm || onAssignPm) && inspectedDay && (
+          {inspectedDay && (
             <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-stone-200 dark:border-stone-800">
-              <span className="text-xs text-stone-500 dark:text-stone-400">
-                Click any item to inspect or open its source module.
-              </span>
-              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                {onAddBranchPm && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const target = inspectedDay;
-                      setInspectedDay(null);
-                      onAddBranchPm(target);
-                    }}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-orange-300 dark:border-orange-800 bg-orange-50 dark:bg-orange-950/40 text-orange-700 dark:text-orange-300 hover:bg-orange-100 dark:hover:bg-orange-950/70 transition-colors whitespace-nowrap shrink-0"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>Add Branch</span>
-                  </button>
-                )}
-                {onAssignPm && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const target = inspectedDay;
-                      setInspectedDay(null);
-                      onAssignPm(target);
-                    }}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-orange-600 text-white hover:bg-orange-700 transition-colors whitespace-nowrap shrink-0"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>Assign PM Work Order</span>
-                  </button>
-                )}
-              </div>
+              {isCalendarVacantDate(inspectedDay) ? (
+                <span className="text-xs font-medium text-rose-700 dark:text-rose-300">
+                  Vacant / Day Off — scheduling is restricted on Thursdays & Sundays.
+                </span>
+              ) : (
+                <>
+                  <span className="text-xs text-stone-500 dark:text-stone-400">
+                    Click any item to inspect or open its source module.
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    {onAddSchedule && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const target = inspectedDay;
+                          setInspectedDay(null);
+                          onAddSchedule(target);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-orange-600 text-white hover:bg-orange-700 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>Add Schedule</span>
+                      </button>
+                    )}
+                    {!onAddSchedule && onAddBranchPm && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const target = inspectedDay;
+                          setInspectedDay(null);
+                          onAddBranchPm(target);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-orange-300 dark:border-orange-800 bg-orange-50 dark:bg-orange-950/40 text-orange-700 dark:text-orange-300 hover:bg-orange-100 dark:hover:bg-orange-950/70 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>Add Branch</span>
+                      </button>
+                    )}
+                    {onAssignPm && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const target = inspectedDay;
+                          setInspectedDay(null);
+                          onAssignPm(target);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>Full PM Form</span>
+                      </button>
+                    )}
+                  </div>
+                </>
+              )}
             </div>
           )}
 
@@ -577,7 +652,7 @@ export const UnifiedCalendarView: React.FC<UnifiedCalendarViewProps> = ({
                       <p className="text-[11px] opacity-85 break-words">{ev.subtitle}</p>
                     </div>
 
-                    <div className="flex items-center gap-1.5 shrink-0">
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0 sm:justify-end">
                       {ev.pmTask && onSelectPmTask && (
                         <button
                           type="button"
@@ -591,7 +666,167 @@ export const UnifiedCalendarView: React.FC<UnifiedCalendarViewProps> = ({
                           Open Checklist
                         </button>
                       )}
-                      {onNavigateModule && (
+                      {ev.pmTask && ev.isRangeDay && onDeletePmDate && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const task = ev.pmTask!;
+                            const key = `day:${task.id}:${ev.date}`;
+                            if (confirmDeleteKey === key) {
+                              setConfirmDeleteKey(null);
+                              await onDeletePmDate(task, ev.date);
+                            } else {
+                              setConfirmDeleteKey(key);
+                            }
+                          }}
+                          title={
+                            confirmDeleteKey === `day:${ev.pmTask.id}:${ev.date}`
+                              ? `Click again to remove ${ev.date}`
+                              : `Remove only ${ev.date} from this schedule`
+                          }
+                          className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold rounded-md border transition-colors whitespace-nowrap ${
+                            confirmDeleteKey === `day:${ev.pmTask.id}:${ev.date}`
+                              ? 'bg-amber-600 border-amber-600 text-white hover:bg-amber-700'
+                              : 'bg-white/90 dark:bg-stone-900 text-amber-700 dark:text-amber-300 border-amber-300 dark:border-amber-800 hover:bg-amber-50 dark:hover:bg-amber-950/40'
+                          }`}
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span>
+                            {confirmDeleteKey === `day:${ev.pmTask.id}:${ev.date}`
+                              ? 'Confirm day?'
+                              : 'Delete day'}
+                          </span>
+                        </button>
+                      )}
+                      {ev.pmTask && onDeletePmTask && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const task = ev.pmTask!;
+                            const key = `all:${task.id}`;
+                            if (confirmDeleteKey === key) {
+                              setConfirmDeleteKey(null);
+                              await onDeletePmTask(task);
+                            } else {
+                              setConfirmDeleteKey(key);
+                            }
+                          }}
+                          title={
+                            confirmDeleteKey === `all:${ev.pmTask.id}`
+                              ? 'Click again to confirm delete'
+                              : ev.isRangeDay
+                                ? `Delete entire schedule (${ev.pmTask.scheduledDate} → ${ev.pmTask.endDate})`
+                                : 'Delete maintenance schedule'
+                          }
+                          className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold rounded-md border transition-colors whitespace-nowrap ${
+                            confirmDeleteKey === `all:${ev.pmTask.id}`
+                              ? 'bg-rose-600 border-rose-600 text-white hover:bg-rose-700'
+                              : 'bg-white/90 dark:bg-stone-900 text-rose-600 dark:text-rose-400 border-rose-200 dark:border-rose-800 hover:bg-rose-50 dark:hover:bg-rose-950/40'
+                          }`}
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span>
+                            {confirmDeleteKey === `all:${ev.pmTask.id}`
+                              ? ev.isRangeDay
+                                ? 'Confirm all?'
+                                : 'Confirm?'
+                              : ev.isRangeDay
+                                ? 'Delete all'
+                                : 'Delete'}
+                          </span>
+                        </button>
+                      )}
+                      {ev.activity && ev.isRangeDay && onDeleteActivityDate && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const act = ev.activity!;
+                            const key = `act-day:${act.id}:${ev.date}`;
+                            if (confirmDeleteKey === key) {
+                              setConfirmDeleteKey(null);
+                              await onDeleteActivityDate(act, ev.date);
+                            } else {
+                              setConfirmDeleteKey(key);
+                            }
+                          }}
+                          title={`Remove only ${ev.date} from this activity`}
+                          className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold rounded-md border transition-colors whitespace-nowrap ${
+                            confirmDeleteKey === `act-day:${ev.activity.id}:${ev.date}`
+                              ? 'bg-amber-600 border-amber-600 text-white hover:bg-amber-700'
+                              : 'bg-white/90 dark:bg-stone-900 text-amber-700 dark:text-amber-300 border-amber-300 dark:border-amber-800 hover:bg-amber-50 dark:hover:bg-amber-950/40'
+                          }`}
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span>
+                            {confirmDeleteKey === `act-day:${ev.activity.id}:${ev.date}`
+                              ? 'Confirm day?'
+                              : 'Delete day'}
+                          </span>
+                        </button>
+                      )}
+                      {ev.activity && onDeleteActivity && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const act = ev.activity!;
+                            const key = `act-all:${act.id}`;
+                            if (confirmDeleteKey === key) {
+                              setConfirmDeleteKey(null);
+                              await onDeleteActivity(act);
+                            } else {
+                              setConfirmDeleteKey(key);
+                            }
+                          }}
+                          title={
+                            ev.isRangeDay
+                              ? `Delete entire activity (${ev.activity.startDate} → ${ev.activity.endDate})`
+                              : 'Delete activity'
+                          }
+                          className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold rounded-md border transition-colors whitespace-nowrap ${
+                            confirmDeleteKey === `act-all:${ev.activity.id}`
+                              ? 'bg-rose-600 border-rose-600 text-white hover:bg-rose-700'
+                              : 'bg-white/90 dark:bg-stone-900 text-rose-600 dark:text-rose-400 border-rose-200 dark:border-rose-800 hover:bg-rose-50 dark:hover:bg-rose-950/40'
+                          }`}
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span>
+                            {confirmDeleteKey === `act-all:${ev.activity.id}`
+                              ? ev.isRangeDay
+                                ? 'Confirm all?'
+                                : 'Confirm?'
+                              : ev.isRangeDay
+                                ? 'Delete all'
+                                : 'Delete'}
+                          </span>
+                        </button>
+                      )}
+                      {ev.note && onDeleteNote && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const note = ev.note!;
+                            const key = `note:${note.id}`;
+                            if (confirmDeleteKey === key) {
+                              setConfirmDeleteKey(null);
+                              await onDeleteNote(note);
+                            } else {
+                              setConfirmDeleteKey(key);
+                            }
+                          }}
+                          title="Delete note"
+                          className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold rounded-md border transition-colors whitespace-nowrap ${
+                            confirmDeleteKey === `note:${ev.note.id}`
+                              ? 'bg-rose-600 border-rose-600 text-white hover:bg-rose-700'
+                              : 'bg-white/90 dark:bg-stone-900 text-rose-600 dark:text-rose-400 border-rose-200 dark:border-rose-800 hover:bg-rose-50 dark:hover:bg-rose-950/40'
+                          }`}
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span>
+                            {confirmDeleteKey === `note:${ev.note.id}` ? 'Confirm?' : 'Delete'}
+                          </span>
+                        </button>
+                      )}
+                      {onNavigateModule && ev.targetModule !== 'calendar' && (
                         <button
                           type="button"
                           onClick={() => {
